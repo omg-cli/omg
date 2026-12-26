@@ -4176,35 +4176,27 @@ impl AurClient {
         dest: &Path,
         sudo_user: Option<(&str, Option<&Path>)>,
     ) -> Result<Command> {
-        const HARDENED_GIT_FLAGS: &[&str] = &[
-            "-c",
-            "core.hooksPath=/dev/null",
-            "-c",
-            "core.fsmonitor=false",
-            "-c",
-            "protocol.ext.allow=never",
-            "clone",
-            "--depth=1",
-            "--filter=blob:none",
-            "--",
-        ];
         let mut command = if let Some((user, home)) = sudo_user {
-            let dest_str = dest.to_string_lossy();
             let mut cmd = Command::from(sudo_as_user_program(user, "git")?);
             if let Some(home_path) = home {
                 cmd.env("HOME", home_path);
             }
-            cmd.args(HARDENED_GIT_FLAGS).args([url, dest_str.as_ref()]);
+            super::git_process::apply_hardened_git_profile(
+                &mut cmd,
+                super::git_process::HardenedGitProfile::Local,
+            );
             cmd
         } else {
             let git = crate::core::privilege::root_controlled_program_path("git")?;
-            let mut cmd = Command::new(git);
-            cmd.args(HARDENED_GIT_FLAGS).arg(url).arg(dest);
-            cmd
+            super::git_process::hardened_git_command(
+                &git,
+                super::git_process::HardenedGitProfile::Local,
+            )
         };
         command
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .stdin(std::process::Stdio::null());
+            .args(["clone", "--depth=1", "--filter=blob:none", "--"])
+            .arg(url)
+            .arg(dest);
         Ok(command)
     }
 

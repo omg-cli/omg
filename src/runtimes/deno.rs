@@ -126,7 +126,7 @@ impl DenoManager {
         );
         let download = begin_download(&self.versions_dir)?;
         let download_path = download.path().join(&filename);
-        download_with_progress(&self.client, url, &download_path, &checksum).await?;
+        download_with_progress(url, &download_path, &checksum).await?;
 
         println!("{} Extracting...", style::informative("→"));
         self.publish_download(&download_path, url, &version).await?;

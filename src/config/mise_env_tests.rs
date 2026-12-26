@@ -467,23 +467,6 @@ fn chain_parent_source_supplies_child_templates_and_requirements() {
 }
 
 #[test]
-fn child_assignment_replaces_parent_removal() {
-    let mut accumulated = ResolvedEnv {
-        unset: vec!["A".to_string()],
-        ..ResolvedEnv::default()
-    };
-    merge_chain(
-        &mut accumulated,
-        ResolvedEnv {
-            set: vec![("A".to_string(), "child".to_string())],
-            ..ResolvedEnv::default()
-        },
-    );
-    assert_eq!(get(&accumulated, "A").as_deref(), Some("child"));
-    assert!(accumulated.unset.is_empty());
-}
-
-#[test]
 fn ordered_env_map_preserves_order_across_assign_remove_and_reassign() {
     let mut env = OrderedEnvMap::default();
     env.assign("A".into(), "1".into());
@@ -701,19 +684,17 @@ fn reviewed_dependency_ops_block_dangerous_env_overrides_and_path_directives() {
         )
         .expect("write mise.toml");
 
-        let err =
-            load_mise_env_chain_with_sources(dir.path(), &base(&[]), Strictness::Strict, false)
-                .err()
-                .unwrap_or_else(|| panic!("reviewed op must block {key}"));
+        let err = load_mise_env_chain_with_sources(dir.path(), &base(&[]), false)
+            .err()
+            .unwrap_or_else(|| panic!("reviewed op must block {key}"));
         assert!(
             err.to_string()
                 .contains("blocked during reviewed dependency operations"),
             "unexpected error for {key}: {err:#}"
         );
 
-        let allowed =
-            load_mise_env_chain_with_sources(dir.path(), &base(&[]), Strictness::Strict, true)
-                .unwrap_or_else(|error| panic!("unreviewed op should allow {key}: {error:#}"));
+        let allowed = load_mise_env_chain_with_sources(dir.path(), &base(&[]), true)
+            .unwrap_or_else(|error| panic!("unreviewed op should allow {key}: {error:#}"));
         assert_eq!(get(&allowed, key).as_deref(), Some(value));
     }
 
@@ -724,17 +705,13 @@ fn reviewed_dependency_ops_block_dangerous_env_overrides_and_path_directives() {
         "[env._]\npath = [\"./bin\"]\n",
     )
     .expect("write _.path mise.toml");
-    let err =
-        load_mise_env_chain_with_sources(path_dir.path(), &base(&[]), Strictness::Strict, false)
-            .expect_err("reviewed op must block _.path");
+    let err = load_mise_env_chain_with_sources(path_dir.path(), &base(&[]), false)
+        .expect_err("reviewed op must block _.path");
     assert!(
         err.to_string().contains("_.path"),
         "unexpected error for _.path: {err:#}"
     );
-    assert!(
-        load_mise_env_chain_with_sources(path_dir.path(), &base(&[]), Strictness::Strict, true)
-            .is_ok()
-    );
+    assert!(load_mise_env_chain_with_sources(path_dir.path(), &base(&[]), true).is_ok());
 
     // Dangerous keys inside _.file are also blocked when allow_sources == false.
     let file_dir = tempfile::TempDir::new().expect("tempdir");
@@ -744,9 +721,8 @@ fn reviewed_dependency_ops_block_dangerous_env_overrides_and_path_directives() {
         "[env._]\nfile = \".env\"\n",
     )
     .expect("write _.file mise.toml");
-    let err =
-        load_mise_env_chain_with_sources(file_dir.path(), &base(&[]), Strictness::Strict, false)
-            .expect_err("reviewed op must block dangerous keys in _.file");
+    let err = load_mise_env_chain_with_sources(file_dir.path(), &base(&[]), false)
+        .expect_err("reviewed op must block dangerous keys in _.file");
     assert!(
         err.to_string()
             .contains("blocked during reviewed dependency operations"),
@@ -760,9 +736,8 @@ fn reviewed_dependency_ops_block_dangerous_env_overrides_and_path_directives() {
         "[env]\nAPP_ENV = \"test\"\nNODE_ENV = \"development\"\nFOO = \"bar\"\n",
     )
     .expect("write safe mise.toml");
-    let resolved =
-        load_mise_env_chain_with_sources(safe_dir.path(), &base(&[]), Strictness::Strict, false)
-            .expect("safe env keys must be allowed");
+    let resolved = load_mise_env_chain_with_sources(safe_dir.path(), &base(&[]), false)
+        .expect("safe env keys must be allowed");
     assert_eq!(get(&resolved, "APP_ENV").as_deref(), Some("test"));
     assert_eq!(get(&resolved, "NODE_ENV").as_deref(), Some("development"));
     assert_eq!(get(&resolved, "FOO").as_deref(), Some("bar"));
@@ -786,9 +761,8 @@ fn parser_rejects_unsupported_shapes_and_handles_file_arrays_and_expand() {
     )
     .expect("write mise.toml");
 
-    let resolved =
-        load_mise_env_chain_with_sources(dir.path(), &HashMap::new(), Strictness::Strict, false)
-            .expect("safe _.file array with expand succeeds");
+    let resolved = load_mise_env_chain_with_sources(dir.path(), &HashMap::new(), false)
+        .expect("safe _.file array with expand succeeds");
     assert!(
         resolved
             .set
@@ -805,16 +779,13 @@ fn required_entries_enforce_presence_and_redaction() {
     )
     .expect("write mise.toml");
 
-    assert!(
-        load_mise_env_chain_with_sources(dir.path(), &HashMap::new(), Strictness::Strict, true)
-            .is_err()
-    );
+    assert!(load_mise_env_chain_with_sources(dir.path(), &HashMap::new(), true).is_err());
 
     let base = HashMap::from([
         ("SECRET_TOKEN".to_owned(), "s3cr3t".to_owned()),
         ("SECOND_REQUIRED".to_owned(), "ok".to_owned()),
     ]);
-    let present = load_mise_env_chain_with_sources(dir.path(), &base, Strictness::Strict, true)
+    let present = load_mise_env_chain_with_sources(dir.path(), &base, true)
         .expect("present required succeeds");
     assert!(present.redacted.contains("SECRET_TOKEN"));
 }

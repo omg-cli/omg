@@ -70,6 +70,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::serial]
     fn test_is_elevated_with_env() {
         temp_env::with_var("OMG_ELEVATED", Some("1"), || {
             assert_eq!(
@@ -81,6 +82,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn test_is_elevated_without_env_explicit() {
         temp_env::with_var_unset("OMG_ELEVATED", || {
             assert!(!is_elevated());
@@ -88,6 +90,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn test_is_elevated_rejects_non_one_values() {
         for val in ["", "0", "false", "true"] {
             temp_env::with_var("OMG_ELEVATED", Some(val), || {

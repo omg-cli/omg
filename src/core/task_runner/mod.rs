@@ -510,7 +510,6 @@ fn execute_process_in(
     let mise_env = crate::config::mise_env::load_mise_env_chain_with_sources(
         current_dir,
         &overlaid,
-        crate::config::mise_env::Strictness::Strict,
         !reviewed_operation,
     )?;
 

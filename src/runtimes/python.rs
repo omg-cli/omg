@@ -189,13 +189,7 @@ impl PythonManager {
         println!("{} Downloading {}...", style::informative("→"), asset_name);
         let download_owner = begin_download(&self.versions_dir)?;
         let download_path = download_owner.path().join(asset_name);
-        download_with_progress(
-            &self.client,
-            &download.url,
-            &download_path,
-            &download.checksum,
-        )
-        .await?;
+        download_with_progress(&download.url, &download_path, &download.checksum).await?;
 
         println!("{} Extracting (pure Rust)...", style::informative("→"));
         self.publish_download(&download_path, &download.url, &version)

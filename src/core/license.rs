@@ -101,183 +101,6 @@ impl FromStr for Tier {
     }
 }
 
-/// Named CLI capabilities. Every known feature is available without an account.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Feature {
-    // Free features
-    Packages,
-    Runtimes,
-    Container,
-    EnvCapture,
-    EnvShare,
-    // Pro features
-    Sbom,
-    Audit,
-    Secrets,
-    // Team features
-    Fleet,
-    TeamSync,
-    TeamConfig,
-    AuditLog,
-    // Enterprise features
-    Policy,
-    Slsa,
-    Sso,
-    PrioritySupport,
-    EnterpriseReports,
-    AuditExport,
-    LicenseScan,
-    Compliance,
-    SelfHosted,
-}
-
-impl Feature {
-    /// Historical plan label associated with this feature. Unused for gating.
-    #[must_use]
-    pub const fn required_tier(&self) -> Tier {
-        match self {
-            // Free
-            Self::Packages
-            | Self::Runtimes
-            | Self::Container
-            | Self::EnvCapture
-            | Self::EnvShare => Tier::Free,
-            // Pro
-            Self::Sbom | Self::Audit | Self::Secrets => Tier::Pro,
-            // Team
-            Self::Fleet | Self::TeamSync | Self::TeamConfig | Self::AuditLog => Tier::Team,
-            // Enterprise
-            Self::Policy
-            | Self::Slsa
-            | Self::Sso
-            | Self::PrioritySupport
-            | Self::EnterpriseReports
-            | Self::AuditExport
-            | Self::LicenseScan
-            | Self::Compliance
-            | Self::SelfHosted => Tier::Enterprise,
-        }
-    }
-
-    #[expect(
-        clippy::should_implement_trait,
-        reason = "Returns Option instead of Result for convenience"
-    )]
-    #[must_use]
-    pub fn from_str(s: &str) -> Option<Self> {
-        match s.to_lowercase().as_str() {
-            "packages" => Some(Self::Packages),
-            "runtimes" => Some(Self::Runtimes),
-            "container" => Some(Self::Container),
-            "env-capture" | "env_capture" => Some(Self::EnvCapture),
-            "env-share" | "env_share" => Some(Self::EnvShare),
-            "sbom" => Some(Self::Sbom),
-            "audit" => Some(Self::Audit),
-            "secrets" => Some(Self::Secrets),
-            "fleet" => Some(Self::Fleet),
-            "team-sync" | "team_sync" => Some(Self::TeamSync),
-            "team-config" | "team_config" => Some(Self::TeamConfig),
-            "audit-log" | "audit_log" => Some(Self::AuditLog),
-            "policy" | "enterprise-policy" | "enterprise_policy" => Some(Self::Policy),
-            "slsa" => Some(Self::Slsa),
-            "sso" => Some(Self::Sso),
-            "priority-support" | "priority_support" => Some(Self::PrioritySupport),
-            "enterprise-reports" | "enterprise_reports" => Some(Self::EnterpriseReports),
-            "audit-export" | "audit_export" => Some(Self::AuditExport),
-            "license-scan" | "license_scan" => Some(Self::LicenseScan),
-            "compliance" => Some(Self::Compliance),
-            "self-hosted" | "self_hosted" => Some(Self::SelfHosted),
-            _ => None,
-        }
-    }
-
-    /// Returns the string representation of this feature
-    #[must_use]
-    pub const fn as_str(&self) -> &'static str {
-        match self {
-            Self::Packages => "packages",
-            Self::Runtimes => "runtimes",
-            Self::Container => "container",
-            Self::EnvCapture => "env-capture",
-            Self::EnvShare => "env-share",
-            Self::Sbom => "sbom",
-            Self::Audit => "audit",
-            Self::Secrets => "secrets",
-            Self::Fleet => "fleet",
-            Self::TeamSync => "team-sync",
-            Self::TeamConfig => "team-config",
-            Self::AuditLog => "audit-log",
-            Self::Policy => "policy",
-            Self::Slsa => "slsa",
-            Self::Sso => "sso",
-            Self::PrioritySupport => "priority-support",
-            Self::EnterpriseReports => "enterprise-reports",
-            Self::AuditExport => "audit-export",
-            Self::LicenseScan => "license-scan",
-            Self::Compliance => "compliance",
-            Self::SelfHosted => "self-hosted",
-        }
-    }
-
-    /// Returns the display name of this feature
-    #[must_use]
-    pub const fn display_name(&self) -> &'static str {
-        match self {
-            Self::Packages => "Package Management",
-            Self::Runtimes => "Runtime Version Switching",
-            Self::Container => "Container Integration",
-            Self::EnvCapture => "Environment Fingerprinting",
-            Self::EnvShare => "Gist Sharing",
-            Self::Sbom => "SBOM Generation (CycloneDX)",
-            Self::Audit => "Vulnerability Scanning",
-            Self::Secrets => "Secret Detection",
-            Self::Fleet => "Fleet Management",
-            Self::TeamSync => "Team Environment Sync",
-            Self::TeamConfig => "Shared Team Configs",
-            Self::AuditLog => "Tamper-evident Audit Logs",
-            Self::Policy => "Policy Enforcement",
-            Self::Slsa => "SLSA Provenance Verification",
-            Self::Sso => "SSO/SAML Integration",
-            Self::PrioritySupport => "Priority Support",
-            Self::EnterpriseReports => "Executive Reports",
-            Self::AuditExport => "Compliance Audit Export",
-            Self::LicenseScan => "License Compliance Scan",
-            Self::Compliance => "Compliance Evidence Export",
-            Self::SelfHosted => "Self-Hosted Server",
-        }
-    }
-}
-
-/// All features grouped by tier
-pub const FREE_FEATURES: &[Feature] = &[
-    Feature::Packages,
-    Feature::Runtimes,
-    Feature::Container,
-    Feature::EnvCapture,
-    Feature::EnvShare,
-];
-
-pub const PRO_FEATURES: &[Feature] = &[Feature::Sbom, Feature::Audit, Feature::Secrets];
-
-pub const TEAM_FEATURES: &[Feature] = &[
-    Feature::Fleet,
-    Feature::TeamSync,
-    Feature::TeamConfig,
-    Feature::AuditLog,
-];
-
-pub const ENTERPRISE_FEATURES: &[Feature] = &[
-    Feature::Policy,
-    Feature::Slsa,
-    Feature::Sso,
-    Feature::PrioritySupport,
-    Feature::EnterpriseReports,
-    Feature::AuditExport,
-    Feature::LicenseScan,
-    Feature::Compliance,
-    Feature::SelfHosted,
-];
-
 /// License response from the validation API
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LicenseResponse {
@@ -992,44 +815,10 @@ pub fn current_tier() -> Tier {
     load_license().map_or(Tier::Free, |l| l.tier_enum())
 }
 
-/// Whether `feature_name` is a known CLI capability. Accounts never gate this.
-#[must_use]
-pub fn has_feature(feature_name: &str) -> bool {
-    Feature::from_str(feature_name).is_some()
-}
-
-/// Accept a known feature name. Unknown names are input errors, not paywalls.
-pub fn require_feature(feature_name: &str) -> Result<()> {
-    if Feature::from_str(feature_name).is_some() {
-        return Ok(());
-    }
-    anyhow::bail!("Unknown feature '{feature_name}'")
-}
-
 /// Get current license status
 #[must_use]
 pub fn status() -> Option<StoredLicense> {
     load_license()
-}
-
-/// Get features available for a tier
-#[must_use]
-pub fn features_for_tier(tier: Tier) -> Vec<&'static Feature> {
-    let mut features: Vec<&Feature> = FREE_FEATURES.iter().collect();
-
-    if tier >= Tier::Pro {
-        features.extend(PRO_FEATURES.iter());
-    }
-
-    if tier >= Tier::Team {
-        features.extend(TEAM_FEATURES.iter());
-    }
-
-    if tier >= Tier::Enterprise {
-        features.extend(ENTERPRISE_FEATURES.iter());
-    }
-
-    features
 }
 
 #[cfg(test)]
@@ -1346,14 +1135,6 @@ mod tests {
     }
 
     #[test]
-    fn feature_tiers_match_tier_levels() {
-        assert_eq!(Feature::Packages.required_tier(), Tier::Free);
-        assert_eq!(Feature::Sbom.required_tier(), Tier::Pro);
-        assert_eq!(Feature::TeamSync.required_tier(), Tier::Team);
-        assert_eq!(Feature::Policy.required_tier(), Tier::Enterprise);
-    }
-
-    #[test]
     fn unsigned_stored_tier_is_not_a_dashboard_identity() {
         let stored = StoredLicense {
             key: "editable-key".to_string(),
@@ -1465,27 +1246,6 @@ mod tests {
             )
             .expect("create fifo");
             assert!(load_license_from(&fifo).is_none());
-        }
-    }
-
-    #[test]
-    fn known_features_are_available_without_an_account() {
-        assert!(has_feature("packages"));
-        assert!(has_feature("runtimes"));
-        assert!(has_feature("container"));
-        assert!(has_feature("sbom"));
-        assert!(has_feature("team-sync"));
-        assert!(has_feature("policy"));
-        assert!(require_feature("sbom").is_ok());
-        assert!(require_feature("sso").is_ok());
-    }
-
-    #[test]
-    fn unknown_feature_is_denied() {
-        assert!(!has_feature("not-a-real-feature"));
-        match require_feature("not-a-real-feature") {
-            Ok(()) => panic!("unknown feature must be denied"),
-            Err(err) => assert!(err.to_string().contains("Unknown feature"), "got: {err}"),
         }
     }
 

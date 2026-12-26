@@ -228,6 +228,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn card_does_not_emit_ansi_when_no_color_is_set() {
         temp_env::with_var("NO_COLOR", Some("1"), || {
             let mut cursor = Cursor::new(Vec::new());
@@ -243,6 +244,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn header_uses_a_bar_instead_of_a_filled_badge() {
         temp_env::with_var("NO_COLOR", Some("1"), || {
             let mut cursor = Cursor::new(Vec::new());

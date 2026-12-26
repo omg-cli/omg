@@ -22,6 +22,81 @@ pub(in crate::package_managers) struct GitLimits {
     pub poll_interval: Duration,
 }
 
+/// Hardening profile for AUR Git subprocesses.
+#[derive(Clone, Copy, Debug)]
+pub(in crate::package_managers) enum HardenedGitProfile<'a> {
+    /// Local and trusted AUR Git operations: disables hooks, fsmonitor,
+    /// external transport, and interactive prompts while keeping local
+    /// repository paths usable.
+    Local,
+    /// Untrusted remote PKGBUILD source mirrors: clears ambient Git
+    /// configuration and environment, optionally pins DNS resolution,
+    /// disables redirects/proxies, and blocks every non-HTTP(S) transport.
+    NetworkOnly { pinned_address: Option<&'a str> },
+}
+
+/// Apply a [`HardenedGitProfile`] to an existing Git command (including
+/// commands wrapped in `sudo`).
+pub(in crate::package_managers) fn apply_hardened_git_profile(
+    command: &mut Command,
+    profile: HardenedGitProfile<'_>,
+) {
+    match profile {
+        HardenedGitProfile::Local => {
+            command
+                .args([
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                    "-c",
+                    "core.fsmonitor=false",
+                    "-c",
+                    "protocol.ext.allow=never",
+                ])
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .stdin(Stdio::null());
+        }
+        HardenedGitProfile::NetworkOnly { pinned_address } => {
+            if let Some(pinned) = pinned_address {
+                command
+                    .arg("-c")
+                    .arg(format!("http.curloptResolve={pinned}"));
+            }
+            command
+                .args([
+                    "-c",
+                    "http.followRedirects=false",
+                    "-c",
+                    "http.proxy=",
+                    "-c",
+                    "protocol.file.allow=never",
+                    "-c",
+                    "protocol.ssh.allow=never",
+                    "-c",
+                    "protocol.git.allow=never",
+                    "-c",
+                    "protocol.ext.allow=never",
+                ])
+                .env_clear()
+                .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .stdin(Stdio::null());
+        }
+    }
+}
+
+/// Build a hardened `git` subprocess configured with `profile`.
+pub(in crate::package_managers) fn hardened_git_command(
+    program: &Path,
+    profile: HardenedGitProfile<'_>,
+) -> Command {
+    let mut command = Command::new(program);
+    apply_hardened_git_profile(&mut command, profile);
+    command
+}
+
 fn read_dir_if_present(path: &Path) -> Result<Option<std::fs::ReadDir>> {
     match std::fs::read_dir(path) {
         Ok(dir_entries) => Ok(Some(dir_entries)),
@@ -363,6 +438,81 @@ pub(in crate::package_managers) async fn run_bounded_git(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hardened_git_command_applies_local_and_network_only_profiles() {
+        let local = hardened_git_command(Path::new("/usr/bin/git"), HardenedGitProfile::Local);
+        let local_args: Vec<_> = local
+            .as_std()
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            local_args,
+            [
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                "protocol.ext.allow=never",
+            ]
+        );
+        assert!(
+            local.as_std().get_envs().any(|(k, v)| {
+                k == "GIT_TERMINAL_PROMPT" && v == Some(std::ffi::OsStr::new("0"))
+            })
+        );
+
+        let pinned = hardened_git_command(
+            Path::new("/usr/bin/git"),
+            HardenedGitProfile::NetworkOnly {
+                pinned_address: Some("1.1.1.1:443:1.1.1.1"),
+            },
+        );
+        let pinned_args: Vec<_> = pinned
+            .as_std()
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            pinned_args,
+            [
+                "-c",
+                "http.curloptResolve=1.1.1.1:443:1.1.1.1",
+                "-c",
+                "http.followRedirects=false",
+                "-c",
+                "http.proxy=",
+                "-c",
+                "protocol.file.allow=never",
+                "-c",
+                "protocol.ssh.allow=never",
+                "-c",
+                "protocol.git.allow=never",
+                "-c",
+                "protocol.ext.allow=never",
+            ]
+        );
+        assert!(
+            pinned.as_std().get_envs().any(|(k, v)| {
+                k == "GIT_CONFIG_NOSYSTEM" && v == Some(std::ffi::OsStr::new("1"))
+            })
+        );
+
+        let unpinned = hardened_git_command(
+            Path::new("/usr/bin/git"),
+            HardenedGitProfile::NetworkOnly {
+                pinned_address: None,
+            },
+        );
+        let unpinned_args: Vec<_> = unpinned
+            .as_std()
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(unpinned_args, &pinned_args[2..]);
+    }
 
     #[tokio::test]
     async fn pending_observation_waits_then_interruption_yields_before_exit() {

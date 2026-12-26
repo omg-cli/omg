@@ -7,8 +7,8 @@ pub mod common;
 
 use common::*;
 use omg_lib::core::license::{
-    Feature, StoredLicense, Tier, current_tier, features_for_tier, get_machine_id, has_feature,
-    load_license, remove_license, require_feature, save_license, status,
+    StoredLicense, Tier, current_tier, get_machine_id, load_license, remove_license, save_license,
+    status,
 };
 
 // ══════════════════════════════════════════════════════════════════════════
@@ -42,169 +42,6 @@ fn tier_names_round_trip_and_unknown_input_is_rejected() {
     assert_eq!(Tier::parse(""), None);
     let err = "premium".parse::<Tier>().expect_err("unknown tier");
     assert_eq!(err.to_string(), "unknown account plan label");
-}
-
-// ══════════════════════════════════════════════════════════════════════════
-// Pure contracts: feature catalog and tier composition
-// ══════════════════════════════════════════════════════════════════════════
-
-const ALL_FEATURES: [Feature; 21] = [
-    Feature::Packages,
-    Feature::Runtimes,
-    Feature::Container,
-    Feature::EnvCapture,
-    Feature::EnvShare,
-    Feature::Sbom,
-    Feature::Audit,
-    Feature::Secrets,
-    Feature::Fleet,
-    Feature::TeamSync,
-    Feature::TeamConfig,
-    Feature::AuditLog,
-    Feature::Policy,
-    Feature::Slsa,
-    Feature::Sso,
-    Feature::PrioritySupport,
-    Feature::EnterpriseReports,
-    Feature::AuditExport,
-    Feature::LicenseScan,
-    Feature::Compliance,
-    Feature::SelfHosted,
-];
-
-/// Contract: every canonical feature name round-trips through
-/// `Feature::from_str`, snake_case/kebab-case aliases map to the same
-/// feature, and unknown names return `None`.
-#[test]
-fn feature_names_round_trip_and_aliases_resolve() {
-    for feature in ALL_FEATURES {
-        let name = feature.as_str();
-        assert_eq!(
-            Feature::from_str(name),
-            Some(feature),
-            "from_str({name:?}) must recover the feature"
-        );
-        let upper = name.to_uppercase();
-        assert_eq!(
-            Feature::from_str(&upper),
-            Some(feature),
-            "from_str must be case-insensitive for {upper:?}"
-        );
-    }
-
-    // Alias forms resolve to the intended features (not just to *some* tier).
-    assert_eq!(Feature::from_str("env_capture"), Some(Feature::EnvCapture));
-    assert_eq!(Feature::from_str("env-share"), Some(Feature::EnvShare));
-    assert_eq!(
-        Feature::from_str("team_sync"),
-        Some(Feature::TeamSync),
-        "snake_case alias must not fall back to a different feature"
-    );
-    assert_eq!(
-        Feature::from_str("enterprise_policy"),
-        Some(Feature::Policy),
-        "'enterprise_policy' must be Policy, not a distinct feature"
-    );
-
-    assert_eq!(Feature::from_str("sbom-plus"), None);
-    assert_eq!(Feature::from_str(""), None);
-}
-
-/// Contract: `features_for_tier` is cumulative — each paid tier includes
-/// every feature of the tiers below it, with the exact expected sizes
-/// (5 free / 3 pro / 4 team / 9 enterprise = 21 total).
-#[test]
-fn features_for_tier_composition_is_cumulative() {
-    let free = features_for_tier(Tier::Free);
-    let pro = features_for_tier(Tier::Pro);
-    let team = features_for_tier(Tier::Team);
-    let enterprise = features_for_tier(Tier::Enterprise);
-
-    assert_eq!(free.len(), 5, "free tier grants exactly 5 features");
-    assert_eq!(pro.len(), 8, "pro = 5 free + 3 pro features");
-    assert_eq!(team.len(), 12, "team = 5 free + 3 pro + 4 team features");
-    assert_eq!(enterprise.len(), 21, "enterprise grants all 21 features");
-
-    // Cumulative superset property.
-    for f in &free {
-        assert!(pro.contains(f), "pro must include free feature {f:?}");
-        assert!(team.contains(f), "team must include free feature {f:?}");
-        assert!(
-            enterprise.contains(f),
-            "enterprise must include free feature {f:?}"
-        );
-    }
-    for &f in features_for_tier(Tier::Pro).iter().skip(5) {
-        assert!(team.contains(&f), "team must include pro feature {f:?}");
-        assert!(
-            enterprise.contains(&f),
-            "enterprise must include pro feature {f:?}"
-        );
-    }
-    for &f in features_for_tier(Tier::Team).iter().skip(8) {
-        assert!(
-            enterprise.contains(&f),
-            "enterprise must include team feature {f:?}"
-        );
-    }
-
-    // Downgrade direction: lower tiers must NOT leak higher-tier features.
-    assert!(
-        !free.contains(&&Feature::Sbom),
-        "free must not include sbom"
-    );
-    assert!(
-        !pro.contains(&&Feature::TeamSync),
-        "pro must not include team-sync"
-    );
-    assert!(
-        !team.contains(&&Feature::Sso),
-        "team must not include enterprise-only sso"
-    );
-
-    // Enterprise-specific anchors survive catalog edits.
-    for name in ["self-hosted", "sso", "slsa", "compliance"] {
-        let parsed = Feature::from_str(name).expect("anchor feature must exist");
-        assert!(
-            enterprise.contains(&&parsed),
-            "enterprise must include {name}"
-        );
-    }
-}
-
-/// Contract: full feature → minimum-tier mapping as advertised in docs.
-#[test]
-fn every_feature_requires_its_documented_tier() {
-    let cases: [(Feature, Tier); 21] = [
-        (Feature::Packages, Tier::Free),
-        (Feature::Runtimes, Tier::Free),
-        (Feature::Container, Tier::Free),
-        (Feature::EnvCapture, Tier::Free),
-        (Feature::EnvShare, Tier::Free),
-        (Feature::Sbom, Tier::Pro),
-        (Feature::Audit, Tier::Pro),
-        (Feature::Secrets, Tier::Pro),
-        (Feature::Fleet, Tier::Team),
-        (Feature::TeamSync, Tier::Team),
-        (Feature::TeamConfig, Tier::Team),
-        (Feature::AuditLog, Tier::Team),
-        (Feature::Policy, Tier::Enterprise),
-        (Feature::Slsa, Tier::Enterprise),
-        (Feature::Sso, Tier::Enterprise),
-        (Feature::PrioritySupport, Tier::Enterprise),
-        (Feature::EnterpriseReports, Tier::Enterprise),
-        (Feature::AuditExport, Tier::Enterprise),
-        (Feature::LicenseScan, Tier::Enterprise),
-        (Feature::Compliance, Tier::Enterprise),
-        (Feature::SelfHosted, Tier::Enterprise),
-    ];
-    for (feature, tier) in cases {
-        assert_eq!(
-            feature.required_tier(),
-            tier,
-            "{feature:?} must require {tier:?}"
-        );
-    }
 }
 
 /// Contract: machine fingerprint is stable within a process, exactly 16
@@ -317,35 +154,9 @@ fn corrupt_license_file_degrades_to_no_license() {
     });
 }
 
-/// Contract: with no account linked, every known feature is available.
-/// Unknown names are still rejected.
-#[test]
-#[serial]
-fn no_account_still_exposes_every_known_feature() {
-    let dir = tempfile::TempDir::new().expect("data dir");
-    let data_dir = dir.path().to_string_lossy().into_owned();
-
-    with_test_env(&[("OMG_DATA_DIR", &data_dir)], || {
-        assert_eq!(current_tier(), Tier::Free, "no account means Free identity");
-
-        assert!(has_feature("packages"));
-        assert!(require_feature("packages").is_ok());
-        assert!(has_feature("sbom"), "sbom is not paywalled");
-        assert!(require_feature("sbom").is_ok());
-
-        assert!(!has_feature("teleport"));
-        let err = require_feature("teleport").expect_err("unknown feature must error");
-        assert!(
-            err.to_string().contains("Unknown feature 'teleport'"),
-            "got: {err}"
-        );
-    });
-}
-
 /// Contract: a stored account whose JWT was not produced by the production
 /// signing key is not a valid dashboard identity (`is_token_valid` is false,
-/// `current_tier` stays Free). Features stay available; the token cannot
-/// attribute usage to the dashboard.
+/// `current_tier` stays Free).
 #[test]
 #[serial]
 fn stored_enterprise_claim_without_verifiable_token_is_not_a_dashboard_identity() {
@@ -382,11 +193,5 @@ fn stored_enterprise_claim_without_verifiable_token_is_not_a_dashboard_identity(
             Tier::Free,
             "identity follows the verified token, not the plaintext tier"
         );
-        assert!(
-            has_feature("policy"),
-            "a forged token must not paywall local features"
-        );
-        assert!(has_feature("packages"));
-        assert!(require_feature("sso").is_ok());
     });
 }

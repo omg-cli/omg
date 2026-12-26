@@ -410,36 +410,18 @@ async fn mirror_git_repository_with(
     .with_context(|| format!("Failed to stage a mirror in {}", parent.display()))?;
     let staging_path = staging.path().join("mirror");
 
-    let mut command = tokio::process::Command::new(git_program);
+    // The URL comes from an untrusted PKGBUILD: never read ambient or
+    // repository configuration and never prompt for credentials.
+    let mut command = super::aur::git_process::hardened_git_command(
+        git_program,
+        super::aur::git_process::HardenedGitProfile::NetworkOnly {
+            pinned_address: Some(&pinned_address),
+        },
+    );
     command
-        .arg("-c")
-        .arg(format!("http.curloptResolve={pinned_address}"))
-        .arg("-c")
-        .arg("http.followRedirects=false")
-        .arg("-c")
-        .arg("http.proxy=")
-        .arg("-c")
-        .arg("protocol.file.allow=never")
-        .arg("-c")
-        .arg("protocol.ssh.allow=never")
-        .arg("-c")
-        .arg("protocol.git.allow=never")
-        .arg("-c")
-        .arg("protocol.ext.allow=never")
-        .arg("clone")
-        .arg("--mirror")
-        .arg("--origin=origin")
-        .arg("--")
+        .args(["clone", "--mirror", "--origin=origin", "--"])
         .arg(url)
-        .arg(&staging_path)
-        // The URL comes from an untrusted PKGBUILD: never read ambient or
-        // repository configuration and never prompt for credentials.
-        .env_clear()
-        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_SYSTEM", "/dev/null");
+        .arg(&staging_path);
 
     let output = run_bounded_git(
         &mut command,

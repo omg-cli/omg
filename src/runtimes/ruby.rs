@@ -20,10 +20,7 @@ use crate::{cli::style, core::http::download_client};
 const RUBY_VERSIONS_URL: &str = "https://api.github.com/repos/ruby/ruby-builder/releases";
 
 /// Ruby version info
-#[derive(Debug, Clone)]
-pub(crate) struct RubyVersion {
-    pub version: String,
-}
+pub(crate) type RubyVersion = super::common::ReleaseVersion;
 
 pub(crate) struct RubyManager {
     security: super::security::RuntimeSecurity,
@@ -57,7 +54,10 @@ impl RubyManager {
 
         let mut result: Vec<_> = versions
             .into_iter()
-            .map(|version| RubyVersion { version })
+            .map(|version| RubyVersion {
+                version,
+                prerelease: false,
+            })
             .collect();
 
         sort_versions_desc_by(&mut result, |v| v.version.as_str());
@@ -158,7 +158,7 @@ impl RubyManager {
         )?;
         let download_err =
             format!("Failed to download pre-built Ruby {version}. Try: omg list ruby --available");
-        download_with_progress(&self.client, download_url, &download_path, &checksum)
+        download_with_progress(download_url, &download_path, &checksum)
             .await
             .context(download_err)?;
 

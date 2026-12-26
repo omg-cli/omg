@@ -933,7 +933,10 @@ mod tests {
             "%NAME%\ndemo\n\n%VERSION%\n2.0-1\n\n%ARCH%\nx86_64\n\n%SIZE%\n1024\n\n",
         )
         .expect("desc");
-        for repo in crate::core::pacman_conf::get_configured_repos().expect("configured repos") {
+        let configured =
+            crate::core::pacman_conf::PacmanConfig::parse(crate::core::paths::pacman_conf_path())
+                .expect("configured pacman.conf");
+        for repo in configured.repos.into_iter().map(|repo| repo.name) {
             let file =
                 std::fs::File::create(sync.join(format!("{repo}.db"))).expect("create sync db");
             let encoder = flate2::write::GzEncoder::new(file, flate2::Compression::fast());

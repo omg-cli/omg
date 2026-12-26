@@ -4,14 +4,15 @@
 //! reading the cache into an owned, aligned snapshot before accessing entries.
 
 use std::fs::File;
-use std::io::{BufReader, Read, Write as _};
+#[cfg(test)]
+use std::io::Write as _;
+use std::io::{BufReader, Read};
 use std::path::Path;
 
 use anyhow::{Context, Result};
 use flate2::read::GzDecoder;
 use rkyv::util::AlignedVec;
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
-use tempfile::NamedTempFile;
 
 use crate::package_managers::parse_version;
 use crate::package_managers::types::{Version, compare_versions};
@@ -264,16 +265,7 @@ pub fn build_index(json_path: &Path, output_path: &Path) -> Result<()> {
     let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&archive)
         .map_err(|e| anyhow::anyhow!("Serialization error: {e}"))?;
 
-    let parent = output_path.parent().unwrap_or_else(|| Path::new("."));
-    let mut temp =
-        NamedTempFile::new_in(parent).context("Failed to create temporary index file")?;
-    temp.write_all(&bytes)
-        .context("Failed to write index data")?;
-    temp.as_file_mut()
-        .sync_all()
-        .context("Failed to sync AUR index")?;
-    temp.persist(output_path)
-        .map_err(|error| error.error)
+    crate::core::safe_ops::atomic_write_file_sync(output_path, &bytes)
         .context("Failed to persist index file")?;
 
     Ok(())

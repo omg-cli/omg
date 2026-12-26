@@ -613,22 +613,26 @@ impl Settings {
         )
     }
 
+    pub(crate) fn parse_and_validate(content: &str, config_path: &Path) -> Result<Self> {
+        let table = Self::validate_known_keys(content).with_context(|| {
+            format!(
+                "Invalid config: {} (unknown keys are rejected to catch typos)",
+                config_path.display()
+            )
+        })?;
+        let settings: Self = toml::Value::Table(table)
+            .try_into()
+            .with_context(|| format!("Failed to parse config: {}", config_path.display()))?;
+
+        settings.validate()?;
+        Ok(settings.with_runtime_overrides())
+    }
+
     pub fn load() -> Result<Self> {
         let config_path = Self::config_path()?;
 
         if let Some(content) = Self::read_config_file(&config_path)? {
-            let table = Self::validate_known_keys(&content).with_context(|| {
-                format!(
-                    "Invalid config: {} (unknown keys are rejected to catch typos)",
-                    config_path.display()
-                )
-            })?;
-            let settings: Self = toml::Value::Table(table)
-                .try_into()
-                .with_context(|| format!("Failed to parse config: {}", config_path.display()))?;
-
-            settings.validate()?;
-            Ok(settings.with_runtime_overrides())
+            Self::parse_and_validate(&content, &config_path)
         } else {
             if let Some(dir) = std::env::var_os("OMG_CONFIG_DIR").filter(|v| !v.is_empty()) {
                 tracing::warn!(

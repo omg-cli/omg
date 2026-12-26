@@ -14,7 +14,7 @@ pub mod mocks;
 
 #[cfg(test)]
 #[path = "../../src/core/testing/isolated.rs"]
-pub(crate) mod isolated_fixture;
+pub mod isolated_fixture;
 
 use anyhow::Result;
 use std::env;
@@ -127,17 +127,24 @@ impl TestConfig {
     }
 
     pub fn is_arch(&self) -> bool {
-        self.target_distro.as_deref() == Some("arch") || Path::new("/etc/arch-release").exists()
+        match self.target_distro.as_deref() {
+            Some(distro) => distro == "arch",
+            None => Path::new("/etc/arch-release").exists(),
+        }
     }
 
     pub fn is_debian(&self) -> bool {
-        self.target_distro.as_deref() == Some("debian")
-            || (Path::new("/etc/debian_version").exists() && !self.is_ubuntu())
+        match self.target_distro.as_deref() {
+            Some(distro) => distro == "debian",
+            None => Path::new("/etc/debian_version").exists() && !self.is_ubuntu(),
+        }
     }
 
     pub fn is_ubuntu(&self) -> bool {
-        self.target_distro.as_deref() == Some("ubuntu")
-            || fs::read_to_string("/etc/os-release").is_ok_and(|s| s.contains("Ubuntu"))
+        match self.target_distro.as_deref() {
+            Some(distro) => distro == "ubuntu",
+            None => fs::read_to_string("/etc/os-release").is_ok_and(|s| s.contains("Ubuntu")),
+        }
     }
 }
 
@@ -428,7 +435,7 @@ pub fn run_omg_with_env(args: &[&str], env_vars: &[(&str, &str)]) -> CommandResu
 }
 
 /// Run an OMG command with full options
-fn command_timeout(env_vars: &[(&str, &str)]) -> Duration {
+pub fn command_timeout(env_vars: &[(&str, &str)]) -> Duration {
     let configured = env_vars
         .iter()
         .find(|(key, _)| *key == "OMG_TEST_COMMAND_TIMEOUT_SECS")
@@ -626,23 +633,6 @@ fn run_omg_with_home_without_env(
         exit_code: output_status.code().unwrap_or(-1),
         stdout: String::from_utf8_lossy(&stdout_bytes).to_string(),
         stderr,
-    }
-}
-
-/// Run a raw shell command
-fn run_shell(cmd: &str) -> CommandResult {
-    let output = Command::new("sh")
-        .args(["-c", cmd])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .expect("Failed to execute shell command");
-
-    CommandResult {
-        success: output.status.success(),
-        exit_code: output.status.code().unwrap_or(-1),
-        stdout: String::from_utf8_lossy(&output.stdout).to_string(),
-        stderr: String::from_utf8_lossy(&output.stderr).to_string(),
     }
 }
 
@@ -1457,32 +1447,6 @@ impl Default for TestProject {
     }
 }
 
-// ═══════════════════════════════════════════════════════════════════════════════
-// PACKAGE MANAGER DETECTION
-// ═══════════════════════════════════════════════════════════════════════════════
-
-/// Detect the current distro's package manager
-fn detect_package_manager() -> Option<&'static str> {
-    if Path::new("/usr/bin/pacman").exists() {
-        Some("pacman")
-    } else if Path::new("/usr/bin/apt").exists() {
-        Some("apt")
-    } else if Path::new("/usr/bin/dnf").exists() {
-        Some("dnf")
-    } else {
-        None
-    }
-}
-
-/// Check if a package is installed (distro-agnostic)
-pub fn is_package_installed(name: &str) -> bool {
-    match detect_package_manager() {
-        Some("pacman") => run_shell(&format!("pacman -Q {name} 2>/dev/null")).success,
-        Some("apt") => run_shell(&format!("dpkg -l {name} 2>/dev/null | grep -q '^ii'")).success,
-        _ => false,
-    }
-}
-
 fn update_mock_state(
     data_dir: &Path,
     distro: &str,
@@ -1564,30 +1528,6 @@ macro_rules! require_arch {
     };
 }
 
-/// Require Debian
-#[macro_export]
-macro_rules! require_debian {
-    () => {
-        let config = $crate::common::TestConfig::default();
-        if !config.is_debian() {
-            $crate::common::report_skip("requires Debian");
-            return;
-        }
-    };
-}
-
-/// Require Ubuntu
-#[macro_export]
-macro_rules! require_ubuntu {
-    () => {
-        let config = $crate::common::TestConfig::default();
-        if !config.is_ubuntu() {
-            $crate::common::report_skip("requires Ubuntu");
-            return;
-        }
-    };
-}
-
 /// Exact status expected from a fresh, empty, unscanned daemon fixture.
 #[cfg(unix)]
 pub fn assert_empty_daemon_status(response: omg_lib::daemon::protocol::Response, expected_id: u64) {
@@ -1648,25 +1588,5 @@ impl DaemonTestFixture {
         request: omg_lib::daemon::protocol::Request,
     ) -> omg_lib::daemon::protocol::Response {
         omg_lib::daemon::handlers::handle_request(std::sync::Arc::clone(&self.state), request).await
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::command_timeout;
-    use std::time::Duration;
-
-    #[test]
-    fn explicit_timeout_overrides_inherited_timeout() {
-        if super::isolated_fixture::run_isolated_test(
-            "common::tests::explicit_timeout_overrides_inherited_timeout",
-        ) {
-            return;
-        }
-        temp_env::with_var("OMG_TEST_COMMAND_TIMEOUT_SECS", Some("7"), || {
-            let timeout = command_timeout(&[("OMG_TEST_COMMAND_TIMEOUT_SECS", "2")]);
-            assert_eq!(timeout, Duration::from_secs(2));
-            assert_eq!(command_timeout(&[]), Duration::from_secs(7));
-        });
     }
 }

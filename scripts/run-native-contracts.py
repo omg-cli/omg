@@ -268,8 +268,7 @@ def cargo_test_args(features):
         suites.append('security_daemon_optional')
     if active & {'debian', 'debian-pure'}:
         suites.extend(['debian_tests', 'debian_daemon_tests', 'debian_ipc_tests',
-                       'debian_search_integration', 'debian_cache_tests', 'debian_e2e_tests',
-                       'ubuntu_compatibility_tests'])
+                       'debian_search_integration', 'debian_cache_tests', 'debian_e2e_tests'])
     if 'debian-pure' in active:
         suites.append('debian_pure_integration')
     if 'debian' in active:
@@ -363,7 +362,7 @@ def fedora_source_tests():
     for index, module in enumerate(modules):
         section = source[module.end():modules[index + 1].start() if index + 1 < len(modules) else len(source)]
         for attributes, name in re.findall(pattern, section):
-            require(all(re.fullmatch(r'    #\[(?:ignore = "[^"]+"|serial_test::serial\(history_ownership\))\]', line)
+            require(all(re.fullmatch(r'    #\[(?:ignore = "[^"]+"|serial_test::serial\((?:history_ownership|daemon_socket)\))\]', line)
                         for line in attributes.splitlines()), 'unreviewed Fedora test attributes')
             identity = module[1] + '::' + name
             require(identity not in declared, 'duplicate Fedora source test')
@@ -372,13 +371,12 @@ def fedora_source_tests():
             'unaccounted Fedora source test')
     common = Path('tests/common/mod.rs').read_text()
     helper_tests = re.findall(pattern, common)
-    require(helper_tests == [('', 'explicit_timeout_overrides_inherited_timeout')],
+    require(helper_tests == [],
             'unreviewed Fedora helper tests')
     require(len(helper_tests) == len(re.findall(r'#\[(?:test|tokio::test)\]', common)),
             'unaccounted Fedora helper test')
     require(not re.search(r'#\[(?:test|tokio::test)\]', Path('tests/platform_semantics.rs').read_text()),
             'unreviewed Fedora platform helper tests')
-    declared['common::tests::explicit_timeout_overrides_inherited_timeout'] = False
     return declared
 
 

@@ -6,10 +6,8 @@
 //! ## Modules
 //!
 //! - [`db`]: Core package database parsing and caching
-//! - [`sources`]: APT sources.list and deb822 sources parser
 //! - [`resolver`]: Dependency resolution with version comparison
-//! - [`transaction`]: Pure Rust transaction engine for .deb installation
-//! - [`validation`]: Pre-flight checks and error validation
+//! - [`transaction`]: Transaction planning and dpkg preflight checks
 //!
 //! ## Error-type decision
 //!
@@ -23,9 +21,7 @@ use super::types::PackageStatus;
 
 pub mod db;
 pub mod resolver;
-pub mod sources;
 pub mod transaction;
-pub mod validation;
 
 pub use db::{
     DebianMmapIndex, DebianPackage, DebianPackageIndex, DpkgPackageEntry, clean_package_cache,
@@ -39,12 +35,7 @@ pub use db::{
 };
 
 pub use resolver::{DependencyResolver, ResolutionResult, compare_versions};
-pub use sources::{
-    RepoType, Repository, get_enabled_binary_repos, parse_all_sources, parse_deb822_content,
-    parse_sources_list_content,
-};
 pub use transaction::{PackageAction, Transaction, TransactionState};
-pub use validation::{check_disk_space, require_verified_deb};
 
 /// Fast status may omit orphans/updates. A failed accurate query must not
 /// look like zero orphans and zero updates.

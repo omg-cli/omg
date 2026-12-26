@@ -76,19 +76,7 @@ fn parse_cat_file_header<'a>(
 }
 
 fn git_command_for(program: &Path) -> Command {
-    let mut command = Command::new(program);
-    command
-        .args([
-            "-c",
-            "core.hooksPath=/dev/null",
-            "-c",
-            "core.fsmonitor=false",
-            "-c",
-            "protocol.ext.allow=never",
-        ])
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .stdin(Stdio::null());
-    command
+    super::git_process::hardened_git_command(program, super::git_process::HardenedGitProfile::Local)
 }
 
 fn resolve_git_program() -> Result<std::path::PathBuf> {

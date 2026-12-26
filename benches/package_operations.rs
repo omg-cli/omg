@@ -46,7 +46,7 @@ fn bench_unified_search(c: &mut Criterion) {
     let search_terms = vec!["rust", "python", "vim"];
 
     for term in search_terms {
-        let baseline = package_managers::search_sync(term).unwrap_or_else(|e| {
+        let baseline = package_managers::alpm_direct::search_sync(term).unwrap_or_else(|e| {
             panic!("search_sync({term:?}) must succeed before benchmarking: {e}")
         });
         assert!(
@@ -59,8 +59,9 @@ fn bench_unified_search(c: &mut Criterion) {
             &term,
             |b, &term| {
                 b.iter(|| {
-                    let results = package_managers::search_sync(std::hint::black_box(term))
-                        .expect("search_sync failed during benchmark");
+                    let results =
+                        package_managers::alpm_direct::search_sync(std::hint::black_box(term))
+                            .expect("search_sync failed during benchmark");
                     std::hint::black_box(results);
                 });
             },

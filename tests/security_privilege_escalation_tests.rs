@@ -1253,6 +1253,7 @@ install_from_release
     }
 
     #[test]
+    #[serial_test::serial]
     fn test_yes_flag_global_state() {
         use omg_lib::core::privilege::{get_yes_flag, set_yes_flag};
 

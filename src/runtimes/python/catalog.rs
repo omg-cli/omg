@@ -82,17 +82,14 @@ fn parse_catalog(value: serde_json::Value, target: &str) -> Result<Vec<Download>
             entry.sha256.len() == 64 && entry.sha256.bytes().all(|c| c.is_ascii_hexdigit()),
             "Invalid Python catalog SHA-256: {key}"
         );
-        let url = reqwest::Url::parse(&entry.url).context("Invalid Python catalog URL")?;
-        ensure!(
-            url.scheme() == "https"
-                && url.host_str() == Some("github.com")
-                && url.username().is_empty()
-                && url.password().is_none()
-                && url.port().is_none()
-                && url.query().is_none()
-                && url.fragment().is_none(),
-            "Untrusted Python catalog URL: {key}"
-        );
+        let url = crate::runtimes::common::validate_pinned_https_url(
+            &entry.url,
+            "github.com",
+            None,
+            false,
+            "Python catalog",
+        )
+        .with_context(|| format!("Untrusted Python catalog URL: {key}"))?;
         let prefix = format!(
             "/astral-sh/python-build-standalone/releases/download/{}/",
             entry.build

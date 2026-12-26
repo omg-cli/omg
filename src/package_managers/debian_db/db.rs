@@ -37,7 +37,6 @@ use apt_lists::{
     extract_component_from_path, extract_source_key_from_path, extract_suite_from_path,
     is_packages_index_name, parse_packages_paragraph_with_scratch,
 };
-pub(super) use native::read_native_bytes;
 use native::{read_packages_file_snapshot, status_paragraphs};
 
 pub(crate) use apt_lists::validate_native_packages;

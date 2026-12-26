@@ -1179,6 +1179,7 @@ mod tests {
         {
             let _guard = AvailableTestGuard::with(vec![crate::runtimes::ruby::RubyVersion {
                 version: "3.3.0".to_string(),
+                prerelease: false,
             }]);
             super::RuntimeDispatch::from_canonical("ruby")
                 .expect("ruby")
@@ -1215,6 +1216,7 @@ mod tests {
         {
             let _guard = AvailableTestGuard::with(vec![crate::runtimes::zig::ZigVersion {
                 version: "0.13.0".to_string(),
+                prerelease: false,
             }]);
             super::RuntimeDispatch::from_canonical("zig")
                 .expect("zig")

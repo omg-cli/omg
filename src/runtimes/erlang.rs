@@ -25,8 +25,6 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-#[cfg(test)]
-use super::common::os_release_field;
 use super::common::{
     activate_version_with_linked_binary_with_lease, begin_download, begin_staged_install,
     complete_staged_install, download_with_progress, host_arch_tag, is_valid_version_dir,
@@ -449,7 +447,7 @@ impl ErlangManager {
         println!("{} Downloading {filename}...", style::informative("→"));
         let downloads = begin_download(&self.versions_dir)?;
         let download_path = downloads.path().join(filename);
-        download_with_progress(&self.client, &url, &download_path, &checksum).await?;
+        download_with_progress(&url, &download_path, &checksum).await?;
 
         println!("{} Extracting (pure Rust)...", style::informative("→"));
         self.publish_download(&download_path, &url, &version, &entry.version)
@@ -956,14 +954,6 @@ mod tests {
                 assert!(diagnostic.contains("22.04, 24.04, 26.04"), "{diagnostic}");
             }
         });
-    }
-
-    #[test]
-    fn os_release_fields_parse_quoted_values() {
-        let content = "ID=ubuntu\nVERSION_ID=\"24.04\"\n";
-        assert_eq!(os_release_field(content, "ID"), "ubuntu");
-        assert_eq!(os_release_field(content, "VERSION_ID"), "24.04");
-        assert_eq!(os_release_field(content, "MISSING"), "");
     }
 
     #[test]

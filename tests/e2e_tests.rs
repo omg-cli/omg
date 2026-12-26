@@ -88,35 +88,6 @@ mod license_tests {
         assert!(free < enterprise, "Free should be less than Enterprise");
     }
 
-    /// Verify feature gating based on tier
-    #[test]
-    fn test_feature_gating_by_tier() {
-        use omg_lib::core::license::{Feature, Tier};
-
-        // Given: Features and their required tiers
-        let test_cases = [
-            (Feature::Packages, Tier::Free),
-            (Feature::Runtimes, Tier::Free),
-            (Feature::Sbom, Tier::Pro),
-            (Feature::Audit, Tier::Pro),
-            (Feature::TeamSync, Tier::Team),
-            (Feature::Fleet, Tier::Team),
-            (Feature::Policy, Tier::Enterprise),
-            (Feature::Slsa, Tier::Enterprise),
-        ];
-
-        for (feature, expected_tier) in test_cases {
-            // When: We check the required tier
-            let required = feature.required_tier();
-
-            // Then: It should match expected
-            assert_eq!(
-                required, expected_tier,
-                "Feature {feature:?} should require {expected_tier:?} tier"
-            );
-        }
-    }
-
     /// Verify machine ID generation is deterministic
     #[test]
     fn test_machine_id_is_deterministic() {
@@ -912,7 +883,7 @@ mod integration_tests {
     #[test]
     #[serial]
     fn test_license_activation_flow_mocked() -> Result<()> {
-        use omg_lib::core::license::{Tier, current_tier, load_license, require_feature};
+        use omg_lib::core::license::{Tier, current_tier, load_license};
 
         // Given: An isolated data dir with an activated pro license
         let env = E2ETestEnv::new()?;
@@ -944,9 +915,6 @@ mod integration_tests {
             Tier::Free,
             "an unverifiable token is not a linked dashboard identity"
         );
-        with_test_env(&[("OMG_DATA_DIR", &data_dir)], || {
-            require_feature("sbom").expect("sbom must work without a verified token")
-        });
 
         Ok(())
     }

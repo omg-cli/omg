@@ -6,7 +6,9 @@
 use std::fs::File;
 #[cfg(test)]
 use std::io::BufReader;
-use std::io::{Read, Write};
+use std::io::Read;
+#[cfg(test)]
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -460,7 +462,10 @@ pub(crate) fn index_path() -> PathBuf {
 }
 
 fn commit_manifest(root: &Path, manifest: &Manifest) -> Result<()> {
-    persist_file_atomically(&root.join("manifest.json"), &serde_json::to_vec(manifest)?)
+    crate::core::safe_ops::atomic_write_file_sync(
+        root.join("manifest.json"),
+        serde_json::to_vec(manifest)?,
+    )
 }
 
 fn refresh_generation(root: &Path, requested: &Manifest) -> Result<()> {
@@ -597,29 +602,6 @@ pub(crate) fn publish_test_metadata(archive: &Path) -> Result<()> {
         &std::fs::read(archive)?,
         AurMetaCache::default(),
     )
-}
-
-fn persist_file_atomically(dest: &Path, data: &[u8]) -> Result<()> {
-    let parent = dest.parent().unwrap_or_else(|| Path::new("."));
-    std::fs::create_dir_all(parent).with_context(|| {
-        format!(
-            "Failed to create AUR metadata directory: {}",
-            parent.display()
-        )
-    })?;
-    let mut file = tempfile::NamedTempFile::new_in(parent).with_context(|| {
-        format!(
-            "Failed to create temporary AUR metadata in {}",
-            parent.display()
-        )
-    })?;
-    file.write_all(data)?;
-    file.as_file_mut().sync_all()?;
-    file.persist(dest)
-        .map_err(|error| error.error)
-        .with_context(|| format!("Failed to persist AUR metadata at {}", dest.display()))?;
-    crate::core::safe_ops::sync_parent_directory_sync(dest)?;
-    Ok(())
 }
 
 #[cfg(test)]
@@ -1450,7 +1432,7 @@ mod tests {
     fn aur_metadata_persist_round_trips() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("nested").join("manifest");
-        persist_file_atomically(&path, b"data").unwrap();
+        crate::core::safe_ops::atomic_write_file_sync(&path, b"data").unwrap();
         assert_eq!(std::fs::read(path).unwrap(), b"data");
     }
 
@@ -1459,7 +1441,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("manifest");
         std::fs::create_dir(&path).unwrap();
-        assert!(persist_file_atomically(&path, b"data").is_err());
+        assert!(crate::core::safe_ops::atomic_write_file_sync(&path, b"data").is_err());
         assert!(path.is_dir());
     }
 

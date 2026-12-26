@@ -676,6 +676,7 @@ mod unit_coverage_tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn build_with_options_rejects_control_args_parent_context_and_missing_paths() {
         let manager = ContainerManager::with_runtime(ContainerRuntime::Docker);
         let dir = tempfile::tempdir().expect("temp dir");

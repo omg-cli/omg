@@ -1648,10 +1648,11 @@ elif case.startswith('audit-'):
             selected=entries if mutant=='filter' else [entry for entry in entries if entry['severity'] in ('error','critical')][:3]
             path=pathlib.Path('audit-log-export.json');save(path,json.dumps(selected));path.chmod(0o600);print('OMG Exporting audit log to '+str(pathlib.Path.cwd()/path)+'...\n✓ Export successful')
         else:
+            total=len(entries)
             entries=entries if mutant=='filter' else entries[:3]
             print('OMG Security Audit Log')
             for entry in entries: print(entry['timestamp']+' ['+entry['severity'].upper()+'] PackageInstall - '+entry['description']+'\nResource: '+entry['resource'])
-            print('Showing '+str(len(entries))+' of '+str(len(entries))+' entries')
+            print('Showing '+str(len(entries))+' of '+str(total)+' entries')
 elif case.startswith('history'):
     entries=list(reversed(json.loads(text(data/'history.json'))))
     if case=='history-flags' and mutant!='filter': entries=[entry for entry in entries if entry['transaction_type']=='Install' and 'pacman' in entry['changes'][0]['name'] and entry['timestamp'].startswith('2025')]
