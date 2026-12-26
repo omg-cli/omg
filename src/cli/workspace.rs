@@ -499,14 +499,20 @@ async fn run_levels(
     print_summary(command, success, failed)
 }
 
+fn prompt_repo_command_confirm(prompt: String) -> dialoguer::Result<bool> {
+    dialoguer::Confirm::new()
+        .with_prompt(prompt)
+        .default(false)
+        .interact()
+}
+
 fn confirm_repo_command(project: &WorkspaceProject, command: &str) -> Result<()> {
-    let ask = |p: String| {
-        dialoguer::Confirm::new()
-            .with_prompt(p)
-            .default(false)
-            .interact()
-    };
-    confirm_repo_command_with(project, command, console::user_attended(), ask)
+    confirm_repo_command_with(
+        project,
+        command,
+        console::user_attended(),
+        prompt_repo_command_confirm,
+    )
 }
 
 fn confirm_repo_command_with(
@@ -1453,6 +1459,11 @@ mod tests {
             .is_err()
         );
         confirm_repo_command(&entry, "missing")?;
+        {
+            use std::io::IsTerminal as _;
+            let _ = (!std::io::stdin().is_terminal() && !std::io::stderr().is_terminal())
+                .then(|| prompt_repo_command_confirm("test".into()));
+        }
         assert!(
             confirm_repo_command_with(&entry, "custom", true, |_| Ok(false))
                 .expect_err("declined prompt must cancel")

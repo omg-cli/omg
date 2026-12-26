@@ -114,6 +114,9 @@ type TuiWriter = Box<dyn io::Write + Send>;
 type TuiTerminal = Terminal<CrosstermBackend<TuiWriter>>;
 type ActionFuture<'a> =
     std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>>;
+type TeamStatusFuture =
+    std::pin::Pin<Box<dyn Future<Output = Option<crate::core::env::team::TeamStatus>> + Send>>;
+type AuditFuture = std::pin::Pin<Box<dyn Future<Output = Result<usize>> + Send>>;
 
 trait TerminalActionRunner: Send {
     fn run<'a>(
@@ -137,6 +140,17 @@ impl TerminalActionRunner for LiveTerminalActionRunner {
     }
 }
 
+struct AppHooks {
+    spawn_input: Box<dyn FnOnce() -> io::Result<TerminalInputWorker> + Send>,
+    spawn_history: Box<
+        dyn FnMut(&tokio::sync::mpsc::Sender<HistoryResult>) -> std::result::Result<(), String>
+            + Send,
+    >,
+    fetch_team: Box<dyn FnMut() -> TeamStatusFuture + Send>,
+    run_audit: Box<dyn FnMut() -> AuditFuture + Send>,
+    run_action: Box<dyn TerminalActionRunner>,
+}
+
 struct TerminalHooks {
     enable_raw: Box<dyn FnOnce() -> io::Result<()> + Send>,
     disable_raw: Box<dyn Fn() -> io::Result<()> + Send>,
@@ -147,6 +161,8 @@ struct TerminalHooks {
         dyn FnMut(&tokio::sync::mpsc::Sender<HistoryResult>) -> std::result::Result<(), String>
             + Send,
     >,
+    fetch_team: Box<dyn FnMut() -> TeamStatusFuture + Send>,
+    run_audit: Box<dyn FnMut() -> AuditFuture + Send>,
     run_action: Box<dyn TerminalActionRunner>,
     restore: Box<dyn FnMut(&mut TuiTerminal) -> Result<()> + Send>,
 }
@@ -160,6 +176,8 @@ async fn run_tui_with_app(mut app: app::App) -> Result<()> {
         create_terminal: Box::new(Terminal::new),
         spawn_input: Box::new(TerminalInputWorker::spawn),
         spawn_history: Box::new(spawn_history_refresh),
+        fetch_team: Box::new(|| Box::pin(app::App::fetch_remote_team_status())),
+        run_audit: Box::new(|| Box::pin(app::App::run_security_audit())),
         run_action: Box::new(LiveTerminalActionRunner),
         restore: Box::new(restore_terminal),
     };
@@ -178,9 +196,9 @@ async fn run_tui_with(app: &mut app::App, attended: bool, mut hooks: TerminalHoo
     let mut stdout = (hooks.make_writer)();
     if let Err(err) = execute!(stdout, EnterAlternateScreen) {
         if let Err(cleanup_err) = first_cleanup_error([(hooks.disable_raw)()]) {
-            tracing::warn!(
-                "Failed to restore terminal after alternate screen error: {cleanup_err}"
-            );
+            let msg =
+                format!("Failed to restore terminal after alternate screen error: {cleanup_err}");
+            tracing::warn!("{msg}");
         }
         return Err(err.into());
     }
@@ -194,9 +212,9 @@ async fn run_tui_with(app: &mut app::App, attended: bool, mut hooks: TerminalHoo
                 (hooks.disable_raw)(),
                 execute!((hooks.make_writer)(), LeaveAlternateScreen),
             ]) {
-                tracing::warn!(
-                    "Failed to restore terminal after initialization error: {cleanup_err}"
-                );
+                let msg =
+                    format!("Failed to restore terminal after initialization error: {cleanup_err}");
+                tracing::warn!("{msg}");
             }
             return Err(err.into());
         }
@@ -204,15 +222,16 @@ async fn run_tui_with(app: &mut app::App, attended: bool, mut hooks: TerminalHoo
 
     // Catch panics from the event loop so raw mode and the alternate screen
     // are restored before the panic resumes.
-    let app_result = std::panic::AssertUnwindSafe(run_app(
-        &mut terminal,
-        app,
-        hooks.spawn_input,
-        hooks.spawn_history,
-        hooks.run_action,
-    ))
-    .catch_unwind()
-    .await;
+    let app_hooks = AppHooks {
+        spawn_input: hooks.spawn_input,
+        spawn_history: hooks.spawn_history,
+        fetch_team: hooks.fetch_team,
+        run_audit: hooks.run_audit,
+        run_action: hooks.run_action,
+    };
+    let app_result = std::panic::AssertUnwindSafe(run_app(&mut terminal, app, app_hooks))
+        .catch_unwind()
+        .await;
     let cleanup_result = (hooks.restore)(&mut terminal);
 
     match app_result {
@@ -546,14 +565,9 @@ async fn execute_confirmed_action(
 async fn run_app(
     terminal: &mut TuiTerminal,
     app: &mut app::App,
-    spawn_input: Box<dyn FnOnce() -> io::Result<TerminalInputWorker> + Send>,
-    mut spawn_history: Box<
-        dyn FnMut(&tokio::sync::mpsc::Sender<HistoryResult>) -> std::result::Result<(), String>
-            + Send,
-    >,
-    mut run_action: Box<dyn TerminalActionRunner>,
+    mut hooks: AppHooks,
 ) -> Result<()> {
-    let mut input = spawn_input()?;
+    let mut input = (hooks.spawn_input)()?;
     let mut last_search = String::new();
     let mut next_search_id = 0;
     let mut search_request = None;
@@ -644,7 +658,7 @@ async fn run_app(
             && shows_package_history(app.current_tab)
         {
             history_refresh_requested = false;
-            match spawn_history(&history_tx) {
+            match (hooks.spawn_history)(&history_tx) {
                 Ok(()) => history_refresh_in_flight = true,
                 Err(error) => {
                     app.apply_history_error(error);
@@ -669,7 +683,7 @@ async fn run_app(
             &mut team_refresh_in_flight,
             &mut last_team_refresh,
             &team_tx,
-            app::App::fetch_remote_team_status,
+            || (hooks.fetch_team)(),
         );
 
         if needs_redraw {
@@ -726,7 +740,9 @@ async fn run_app(
                             app.handle_key(key.code);
                             None
                         } else {
-                            handle_special_key_actions(app, key.code, &action_tx)
+                            handle_special_key_actions_with(app, key.code, &action_tx, || {
+                                (hooks.run_audit)()
+                            })
                         };
 
                         if search_session_started(was_search_mode, app.search_mode) {
@@ -773,7 +789,7 @@ async fn run_app(
                                 terminal,
                                 app,
                                 action,
-                                run_action.as_mut(),
+                                hooks.run_action.as_mut(),
                             )
                             .await?;
                         }
@@ -959,6 +975,7 @@ fn spawn_action(
     });
 }
 
+#[cfg(test)]
 fn handle_special_key_actions(
     app: &mut app::App,
     key_code: KeyCode,
@@ -1477,19 +1494,12 @@ mod tests {
         )
     }
 
-    struct NoopActionRunner;
-    impl TerminalActionRunner for NoopActionRunner {
-        fn run<'a>(
-            &'a mut self,
-            _terminal: &'a mut TuiTerminal,
-            _app: &'a mut app::App,
-            _action: app::ConfirmationAction,
-        ) -> ActionFuture<'a> {
-            Box::pin(async { Ok(()) })
+    struct CountingActionRunner(Arc<std::sync::atomic::AtomicUsize>);
+    impl CountingActionRunner {
+        fn noop() -> Self {
+            Self(Arc::new(std::sync::atomic::AtomicUsize::new(0)))
         }
     }
-
-    struct CountingActionRunner(Arc<std::sync::atomic::AtomicUsize>);
     impl TerminalActionRunner for CountingActionRunner {
         fn run<'a>(
             &'a mut self,
@@ -1543,6 +1553,7 @@ mod tests {
     #[tokio::test]
     async fn run_tui_with_handles_setup_cleanup_and_panic_paths() {
         let mut app = app::App::new_detached();
+        io::Write::flush(&mut FailingWriter).expect_err("flush must fail");
 
         let err = run_tui_with(
             &mut app,
@@ -1554,7 +1565,9 @@ mod tests {
                 create_terminal: Box::new(test_terminal),
                 spawn_input: Box::new(|| Err(io::Error::other("unused"))),
                 spawn_history: Box::new(|_: &tokio::sync::mpsc::Sender<HistoryResult>| Ok(())),
-                run_action: Box::new(NoopActionRunner),
+                fetch_team: Box::new(|| Box::pin(async { None })),
+                run_audit: Box::new(|| Box::pin(async { Ok(0) })),
+                run_action: Box::new(CountingActionRunner::noop()),
                 restore: Box::new(|_: &mut TuiTerminal| Ok(())),
             },
         )
@@ -1572,7 +1585,9 @@ mod tests {
                 create_terminal: Box::new(|_| Err(io::Error::other("unreachable"))),
                 spawn_input: Box::new(|| Err(io::Error::other("unreachable"))),
                 spawn_history: Box::new(|_: &tokio::sync::mpsc::Sender<HistoryResult>| Ok(())),
-                run_action: Box::new(NoopActionRunner),
+                fetch_team: Box::new(|| Box::pin(async { None })),
+                run_audit: Box::new(|| Box::pin(async { Ok(0) })),
+                run_action: Box::new(CountingActionRunner::noop()),
                 restore: Box::new(|_: &mut TuiTerminal| Ok(())),
             },
         )
@@ -1590,7 +1605,9 @@ mod tests {
                 create_terminal: Box::new(|_| Err(io::Error::other("terminal init failed"))),
                 spawn_input: Box::new(|| Err(io::Error::other("unreachable"))),
                 spawn_history: Box::new(|_: &tokio::sync::mpsc::Sender<HistoryResult>| Ok(())),
-                run_action: Box::new(NoopActionRunner),
+                fetch_team: Box::new(|| Box::pin(async { None })),
+                run_audit: Box::new(|| Box::pin(async { Ok(0) })),
+                run_action: Box::new(CountingActionRunner::noop()),
                 restore: Box::new(|_: &mut TuiTerminal| Ok(())),
             },
         )
@@ -1608,7 +1625,9 @@ mod tests {
                 create_terminal: Box::new(test_terminal),
                 spawn_input: Box::new(|| -> io::Result<TerminalInputWorker> { panic!("tui boom") }),
                 spawn_history: Box::new(|_: &tokio::sync::mpsc::Sender<HistoryResult>| Ok(())),
-                run_action: Box::new(NoopActionRunner),
+                fetch_team: Box::new(|| Box::pin(async { None })),
+                run_audit: Box::new(|| Box::pin(async { Ok(0) })),
+                run_action: Box::new(CountingActionRunner::noop()),
                 restore: Box::new(|_: &mut TuiTerminal| Err(anyhow::anyhow!("restore failed"))),
             },
         ))
@@ -1619,13 +1638,16 @@ mod tests {
 
     #[tokio::test]
     async fn terminal_input_worker_handles_events_pause_resume_and_poll_errors() {
+        #[expect(clippy::unnecessary_wraps)]
+        fn resize_event() -> io::Result<Event> {
+            Ok(Event::Resize(1, 1))
+        }
+
         let _ = TerminalInputWorker::spawn();
 
-        let mut err_worker = TerminalInputWorker::spawn_with(
-            |_| Err(io::Error::other("poll failed")),
-            || Ok(Event::Resize(1, 1)),
-        )
-        .expect("spawn poll-error worker");
+        let mut err_worker =
+            TerminalInputWorker::spawn_with(|_| Err(io::Error::other("poll failed")), resize_event)
+                .expect("spawn poll-error worker");
         let err = err_worker
             .event_rx
             .recv()
@@ -1634,6 +1656,26 @@ mod tests {
             .expect_err("poll error");
         assert!(err.to_string().contains("poll failed"));
         err_worker.pause().await;
+
+        let (buffered_ready_tx, buffered_ready_rx) = std::sync::mpsc::channel();
+        let buffered_polls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let buffered_polls_poll = Arc::clone(&buffered_polls);
+        let mut buffered_worker = TerminalInputWorker::spawn_with(
+            move |_| {
+                if buffered_polls_poll.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Ok(true)
+                } else {
+                    let _ = buffered_ready_tx.send(());
+                    std::thread::sleep(Duration::from_millis(30));
+                    Ok(false)
+                }
+            },
+            resize_event,
+        )
+        .expect("spawn buffered worker");
+        buffered_ready_rx.recv().expect("buffered event queued");
+        buffered_worker.pause().await;
+        drop(buffered_worker);
 
         let (tx, rx) = std::sync::mpsc::channel();
         let mut worker = scripted_input_worker(rx).expect("scripted worker");
@@ -1647,8 +1689,7 @@ mod tests {
         worker.pause().await;
         drop(worker);
 
-        let noisy =
-            TerminalInputWorker::spawn_with(|_| Ok(true), || Ok(Event::Resize(1, 1))).expect("ok");
+        let noisy = TerminalInputWorker::spawn_with(|_| Ok(true), resize_event).expect("ok");
         drop(noisy);
     }
 
@@ -1717,15 +1758,24 @@ mod tests {
         let feeder = tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(40)).await;
             let _ = event_tx.send(Event::Resize(80, 24));
+            let _ = event_tx.send(Event::FocusGained);
+            let _ = event_tx.send(Event::Key(KeyEvent::new(
+                KeyCode::Char('x'),
+                KeyModifiers::CONTROL,
+            )));
             let _ = event_tx.send(press(KeyCode::Char('u')));
             let _ = event_tx.send(press(KeyCode::Enter));
             tokio::time::sleep(Duration::from_millis(20)).await;
             let _ = event_tx.send(press(KeyCode::Char('4')));
             let _ = event_tx.send(press(KeyCode::Char('r')));
+            let _ = event_tx.send(press(KeyCode::Char('a')));
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            let _ = event_tx.send(press(KeyCode::Char('6')));
             tokio::time::sleep(Duration::from_millis(40)).await;
             let _ = event_tx.send(press(KeyCode::Char('2')));
             let _ = event_tx.send(press(KeyCode::Char('/')));
             let _ = event_tx.send(press(KeyCode::Char('a')));
+            tokio::time::sleep(Duration::from_millis(SEARCH_DEBOUNCE_MS + 60)).await;
             let _ = event_tx.send(press(KeyCode::Esc));
             let _ = event_tx.send(press(KeyCode::Char('5')));
             tokio::time::sleep(Duration::from_millis(40)).await;
@@ -1749,6 +1799,23 @@ mod tests {
                         Ok(())
                     }
                 }),
+                fetch_team: Box::new(|| {
+                    Box::pin(async {
+                        Some(crate::core::env::team::TeamStatus {
+                            format_version:
+                                crate::core::env::team::TeamStatus::STATUS_FORMAT_VERSION,
+                            config: crate::core::env::team::TeamConfig {
+                                team_id: "fleet".to_string(),
+                                name: "Test Fleet".to_string(),
+                                ..Default::default()
+                            },
+                            lock_hash: String::new(),
+                            members: Vec::new(),
+                            updated_at: 0,
+                        })
+                    })
+                }),
+                run_audit: Box::new(|| Box::pin(async { Ok(0) })),
                 run_action: Box::new(CountingActionRunner(action_count_hook)),
                 restore: Box::new(|_: &mut TuiTerminal| Ok(())),
             },
@@ -1759,6 +1826,11 @@ mod tests {
 
         assert!(app.history_loaded);
         assert!(app.security_policy.is_some());
+        assert!(app.team_status_is_remote);
+        assert_eq!(
+            app.action_summary.as_deref(),
+            Some("security audit: 0 reported vulnerabilities")
+        );
         assert!(history_calls.load(Ordering::SeqCst) >= 2);
         assert_eq!(action_count.load(Ordering::SeqCst), 1);
 
@@ -1778,7 +1850,9 @@ mod tests {
                 create_terminal: Box::new(test_terminal),
                 spawn_input: Box::new(move || scripted_input_worker(idle_rx)),
                 spawn_history: Box::new(|_: &tokio::sync::mpsc::Sender<HistoryResult>| Ok(())),
-                run_action: Box::new(NoopActionRunner),
+                fetch_team: Box::new(|| Box::pin(async { None })),
+                run_audit: Box::new(|| Box::pin(async { Ok(0) })),
+                run_action: Box::new(CountingActionRunner::noop()),
                 restore: Box::new(|_: &mut TuiTerminal| Ok(())),
             },
         )

@@ -1060,14 +1060,12 @@ mod tests {
         }
         let data_dir = tempfile::tempdir()?;
         let pacman_conf = data_dir.path().join("pacman.conf");
-        std::fs::write(
-            &pacman_conf,
-            format!(
-                "[options]\nRootDir = {}\nDBPath = {}\nSigLevel = Never\n\n[core]\nServer = file:///nonexistent\n",
-                root.display(),
-                db.display()
-            ),
-        )?;
+        let pacman_conf_body = format!(
+            "[options]\nRootDir = {}\nDBPath = {}\nSigLevel = Never\n\n[core]\nServer = file:///nonexistent\n",
+            root.display(),
+            db.display()
+        );
+        std::fs::write(&pacman_conf, pacman_conf_body)?;
         let _restore = super::super::test_support::RestoreAlpm;
         crate::package_managers::alpm_direct::clear_alpm_cache();
         crate::core::paths::set_test_overrides(Some(root), Some(db));
@@ -1126,5 +1124,31 @@ mod tests {
                 })
             },
         )
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn info_direct_async_returns_false_for_non_pacman_manager() -> anyhow::Result<()> {
+        let data_dir = tempfile::tempdir()?;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let found = temp_env::with_vars(
+            [
+                ("OMG_TEST_MODE", Some(std::ffi::OsStr::new("1"))),
+                ("OMG_TEST_DISTRO", Some(std::ffi::OsStr::new("fedora"))),
+                ("OMG_DISABLE_DAEMON", Some(std::ffi::OsStr::new("1"))),
+                ("OMG_DATA_DIR", Some(data_dir.path().as_os_str())),
+                ("OMG_NATIVE_TEST_DATA_DIR", Some(std::ffi::OsStr::new("1"))),
+            ],
+            || {
+                runtime.block_on(super::info_direct_async(
+                    "absent-info-fixture",
+                    crate::package_managers::Backend::Arch,
+                ))
+            },
+        );
+        assert!(!found?);
+        Ok(())
     }
 }

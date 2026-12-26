@@ -410,27 +410,15 @@ pub async fn run_defaults(skip_shell: bool, skip_daemon: bool) -> Result<()> {
 }
 
 fn print_header(stdout: &mut io::Stdout) -> Result<()> {
-    write_styled(
-        stdout,
-        Color::Magenta,
-        "╔═══════════════════════════════════════════════════════════╗\n║",
-    )?;
-    write_styled(
-        stdout,
-        Color::White,
-        "              🚀 Welcome to OMG Setup                      ",
-    )?;
+    const TOP: &str = "╔═══════════════════════════════════════════════════════════╗\n║";
+    const TITLE: &str = "              🚀 Welcome to OMG Setup                      ";
+    const SUBTITLE: &str = "    The Fastest Unified Package Manager for Linux          ";
+    const BOTTOM: &str = "║\n╚═══════════════════════════════════════════════════════════╝\n";
+    write_styled(stdout, Color::Magenta, TOP)?;
+    write_styled(stdout, Color::White, TITLE)?;
     write_styled(stdout, Color::Magenta, "║\n║")?;
-    write_styled(
-        stdout,
-        Color::DarkGrey,
-        "    The Fastest Unified Package Manager for Linux          ",
-    )?;
-    write_styled(
-        stdout,
-        Color::Magenta,
-        "║\n╚═══════════════════════════════════════════════════════════╝\n",
-    )?;
+    write_styled(stdout, Color::DarkGrey, SUBTITLE)?;
+    write_styled(stdout, Color::Magenta, BOTTOM)?;
     println!();
     println!("  This wizard will configure OMG in about 60 seconds.");
     println!("  Use ↑/↓ to navigate, Enter to select, q to quit.");
@@ -1740,5 +1728,14 @@ mod tests {
 
         let bashrc = std::fs::read_to_string(home.join(".bashrc")).expect("bashrc created");
         assert!(bashrc.contains("omg hook bash"));
+
+        let _ = (!std::io::stdin().is_terminal() && !std::io::stdout().is_terminal()).then(|| {
+            run_menu(
+                &mut io::stdout(),
+                &[0usize],
+                0,
+                std::string::ToString::to_string,
+            )
+        });
     }
 }

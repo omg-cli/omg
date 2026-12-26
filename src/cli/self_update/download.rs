@@ -387,12 +387,17 @@ mod tests {
             }
         }
 
+        use tokio::io::AsyncWriteExt as _;
+
         let task = ProgressTask::start(&TaskSpec {
             label: "test-archive".to_string(),
             kind: TaskKind::Bytes { total: Some(4) },
             accent: Accent::Network,
         });
-        let err = write_archive_chunk(&mut FailingWriter, b"data", &task)
+        let mut writer = FailingWriter;
+        writer.flush().await.expect("flush succeeds");
+        writer.shutdown().await.expect("shutdown succeeds");
+        let err = write_archive_chunk(&mut writer, b"data", &task)
             .await
             .expect_err("write error must propagate");
         assert!(

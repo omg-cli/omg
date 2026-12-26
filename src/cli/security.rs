@@ -4655,6 +4655,13 @@ mod tests {
             assert!(view_audit_log(Some(5), None, Some(json_str), &human_ctx).is_ok());
             assert!(view_audit_log(Some(5), None, None, &json_ctx).is_ok());
 
+            let vanished_dir = dir.path().join("vanished-audit");
+            let vanished_logger = AuditLogger::new_in(vanished_dir.join("audit.jsonl"))?;
+            std::fs::remove_dir_all(&vanished_dir)?;
+            let (vanished_entries, vanished_total) =
+                read_audit_entries(&vanished_logger, 10, None)?;
+            assert!(vanished_entries.is_empty() && vanished_total == 0);
+
             let empty_str = empty_scan_dir.to_string_lossy().into_owned();
             assert!(scan_secrets(Some(empty_str.clone()), &human_ctx).is_ok());
             assert!(scan_secrets(Some(empty_str), &json_ctx).is_ok());

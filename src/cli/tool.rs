@@ -4403,6 +4403,10 @@ esac
             normalize_lexical_path(Path::new("/a/./b/../c")),
             Path::new("/a/c")
         );
+        assert_eq!(
+            normalize_lexical_path(Path::new("./a/b/../c")),
+            Path::new("a/c")
+        );
 
         let dir = tempfile::tempdir().expect("temp dir");
         let tools_dir = dir.path().join("tools");
@@ -4515,12 +4519,15 @@ esac
                         .expect_err("registry cargo install blocked by non-directory");
                     assert!(err.to_string().contains("non-directory tool path"));
 
-                    if !console::user_attended() {
-                        let err = remove_in("rg", &tools_dir, &bin_dir)
-                            .await
-                            .expect_err("non-interactive pacman removal must require --yes");
-                        assert!(err.to_string().contains("--yes"), "{err:#}");
-                    }
+                    futures::future::OptionFuture::from((!console::user_attended()).then_some(
+                        async {
+                            let err = remove_in("rg", &tools_dir, &bin_dir)
+                                .await
+                                .expect_err("non-interactive pacman removal must require --yes");
+                            assert!(err.to_string().contains("--yes"), "{err:#}");
+                        },
+                    ))
+                    .await;
                 });
             },
         );

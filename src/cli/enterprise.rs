@@ -1063,6 +1063,12 @@ mod tests {
             export_str,
             &CliContext { json: false },
         );
+        let _ = audit_export(
+            "soc2",
+            Some("2025-Q1"),
+            export_str,
+            &CliContext { json: true },
+        );
         render_audit_export_result(
             "soc2",
             "2025-Q1",

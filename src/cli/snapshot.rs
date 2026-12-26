@@ -340,8 +340,29 @@ fn load_snapshot_file(id: &str, snapshot_path: &Path) -> Result<Snapshot> {
     parse_snapshot(id, &content, snapshot_path)
 }
 
+fn prompt_snapshot_restore_confirm() -> dialoguer::Result<bool> {
+    dialoguer::Confirm::new()
+        .with_prompt("Do you want to apply all snapshot changes?")
+        .default(false)
+        .interact()
+}
+
 /// Restore a snapshot
 pub async fn restore(id: &str, dry_run: bool, yes: bool) -> Result<()> {
+    restore_with(
+        id,
+        dry_run,
+        yes,
+        console::user_attended(),
+        prompt_snapshot_restore_confirm,
+    )
+    .await
+}
+
+async fn restore_with<F>(id: &str, dry_run: bool, yes: bool, attended: bool, ask: F) -> Result<()>
+where
+    F: FnOnce() -> dialoguer::Result<bool> + Send + 'static,
+{
     validate_snapshot_id(id)?;
 
     println!(
@@ -482,14 +503,7 @@ pub async fn restore(id: &str, dry_run: bool, yes: bool) -> Result<()> {
             to_remove.len()
         );
 
-        let msg = "Do you want to apply all snapshot changes?";
-        let ask = move || {
-            dialoguer::Confirm::new()
-                .with_prompt(msg)
-                .default(false)
-                .interact()
-        };
-        if !confirm_snapshot_restore(id, console::user_attended(), ask).await? {
+        if !confirm_snapshot_restore(id, attended, ask).await? {
             return Ok(());
         }
     }
@@ -753,5 +767,50 @@ mod tests {
             .await
             .expect_err("unattended restore without --yes must fail");
         assert!(err.to_string().contains("--yes"));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn restore_with_cancelled_prompt_returns_ok_without_mutating() -> Result<()> {
+        use std::io::IsTerminal as _;
+        let _ = (!std::io::stdin().is_terminal() && !std::io::stderr().is_terminal())
+            .then(prompt_snapshot_restore_confirm);
+
+        let dir = tempfile::tempdir()?;
+        let snaps = dir.path().join("snapshots");
+        fs::create_dir_all(&snaps)?;
+        let mut state = EnvironmentState {
+            schema_version: EnvironmentState::SCHEMA_VERSION,
+            runtimes: std::collections::BTreeMap::new(),
+            packages: vec!["zzz-snapshot-cancel-fixture".to_string()],
+            timestamp: 0,
+            hash: String::new(),
+        };
+        state.hash = state.calculate_hash();
+        let snapshot = Snapshot {
+            id: "snap-cancel".to_string(),
+            message: None,
+            created_at: 0,
+            state,
+        };
+        let payload = serde_json::to_string(&snapshot)?;
+        fs::write(snaps.join("snap-cancel.json"), payload)?;
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        temp_env::with_vars(
+            [
+                ("OMG_DATA_DIR", Some(dir.path().as_os_str())),
+                ("OMG_NATIVE_TEST_DATA_DIR", Some(std::ffi::OsStr::new("1"))),
+                ("OMG_TEST_MODE", Some(std::ffi::OsStr::new("1"))),
+                ("OMG_TEST_DISTRO", Some(std::ffi::OsStr::new("arch"))),
+            ],
+            || {
+                runtime.block_on(restore_with("snap-cancel", false, false, true, || {
+                    Ok(false)
+                }))
+            },
+        )
     }
 }

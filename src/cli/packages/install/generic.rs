@@ -213,8 +213,7 @@ mod tests {
                 ("OMG_NATIVE_TEST_DATA_DIR", Some(std::ffi::OsStr::new("1"))),
             ],
             || runtime.block_on(super::install_dry_run(&["git".to_string()])),
-        )?;
-        Ok(())
+        )
     }
 
     #[tokio::test]

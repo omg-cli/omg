@@ -1490,13 +1490,17 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn aur_dry_run_missing_package_and_handler_cover_offline_paths() -> Result<()> {
-        use std::io::Write as _;
         const NAME: &str = "cli::packages::install::arch::tests::aur_dry_run_missing_package_and_handler_cover_offline_paths";
-        if crate::config::Settings::rerun_test_unprivileged(NAME)
-            || crate::core::testing::run_isolated_test(NAME)
-        {
-            return Ok(());
-        }
+        (!crate::config::Settings::rerun_test_unprivileged(NAME)
+            && !crate::core::testing::run_isolated_test(NAME))
+        .then(aur_dry_run_missing_package_and_handler_cover_offline_paths_inner)
+        .transpose()?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn aur_dry_run_missing_package_and_handler_cover_offline_paths_inner() -> Result<()> {
+        use std::io::Write as _;
 
         let (_alpm_dir, root, db) = super::super::super::test_support::create_alpm_fixture();
         let mut core_db = flate2::write::GzEncoder::new(
@@ -1511,14 +1515,12 @@ mod tests {
 
         let directory = tempfile::tempdir()?;
         let pacman_conf = directory.path().join("pacman.conf");
-        std::fs::write(
-            &pacman_conf,
-            format!(
-                "[options]\nRootDir = {}\nDBPath = {}\nSigLevel = Never\n\n[core]\nServer = file:///nonexistent\n",
-                root.display(),
-                db.display()
-            ),
-        )?;
+        let pacman_conf_body = format!(
+            "[options]\nRootDir = {}\nDBPath = {}\nSigLevel = Never\n\n[core]\nServer = file:///nonexistent\n",
+            root.display(),
+            db.display()
+        );
+        std::fs::write(&pacman_conf, pacman_conf_body)?;
         let cache = directory.path().join("cache");
         let meta_dir = cache.join("aur/_meta");
         let config = directory.path().join("config");
@@ -1526,10 +1528,8 @@ mod tests {
         std::fs::create_dir_all(&meta_dir)?;
         std::fs::create_dir_all(&config)?;
         std::fs::create_dir_all(&data)?;
-        std::fs::write(
-            config.join("config.toml"),
-            "[aur]\nuse_metadata_archive = true\nmetadata_cache_ttl_secs = 300\n",
-        )?;
+        let config_body = "[aur]\nuse_metadata_archive = true\nmetadata_cache_ttl_secs = 300\n";
+        std::fs::write(config.join("config.toml"), config_body)?;
 
         let archive_path = meta_dir.join("packages-meta-ext-v1.json.gz");
         let index_path = meta_dir.join("packages-meta-ext-v1.rkyv");

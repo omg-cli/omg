@@ -782,6 +782,7 @@ mod tests {
 
         uninstall_from(&target)?;
         assert!(!target.join("pre-commit").exists());
+        uninstall_from(&dir.path().join("missing-hooks"))?;
         Ok(())
     }
 }
