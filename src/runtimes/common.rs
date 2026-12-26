@@ -23,6 +23,7 @@ const MAX_RUNTIME_DOWNLOAD_BYTES: u64 = 1024 * 1024 * 1024;
 
 /// Parse one key from `/etc/os-release` content (`ID`, `VERSION_ID`, `ID_LIKE`),
 /// delegating to `core::env::distro::parse_os_release` per `os-release(5)`.
+#[cfg(test)]
 pub(crate) fn os_release_field(content: &str, key: &str) -> String {
     crate::core::env::distro::parse_os_release(content)
         .remove(key)
@@ -336,8 +337,6 @@ pub(crate) async fn download_bounded_sidecar(
     max_bytes: usize,
     timeout: std::time::Duration,
 ) -> Result<Vec<u8>> {
-    use futures::StreamExt as _;
-
     crate::core::http::validate_download_url(url)?;
     let redacted = crate::core::http::redact_url(url);
     let response = crate::core::http::fetch_public_download_with_timeout(
@@ -351,31 +350,9 @@ pub(crate) async fn download_bounded_sidecar(
     .map_err(reqwest::Error::without_url)
     .with_context(|| format!("Sidecar request failed: {redacted}"))?;
 
-    let max_bytes_u64 = u64::try_from(max_bytes).context("Sidecar byte limit is unsupported")?;
-    if let Some(declared) = response.content_length() {
-        anyhow::ensure!(
-            declared <= max_bytes_u64,
-            "Sidecar from {redacted} declares {declared} bytes, exceeding the {max_bytes}-byte limit"
-        );
-    }
-
-    let mut body = Vec::new();
-    let mut stream = response.bytes_stream();
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk
-            .map_err(reqwest::Error::without_url)
-            .with_context(|| format!("Failed to read sidecar body from {redacted}"))?;
-        let next_len = body
-            .len()
-            .checked_add(chunk.len())
-            .context("Sidecar byte count overflowed")?;
-        anyhow::ensure!(
-            next_len <= max_bytes,
-            "Sidecar from {redacted} exceeds the {max_bytes}-byte limit"
-        );
-        body.extend_from_slice(&chunk);
-    }
-    Ok(body)
+    crate::core::http::bounded_metadata_body_with_limit(response, max_bytes)
+        .await
+        .with_context(|| format!("Failed to read sidecar body from {redacted}"))
 }
 
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -500,6 +477,7 @@ pub(crate) fn decode_xz_to<R: Read, W: Write>(input: R, output: &mut W) -> io::R
 pub(crate) struct BudgetedSink {
     buf: Vec<u8>,
     remaining: u64,
+    limit: u64,
 }
 
 impl BudgetedSink {
@@ -520,6 +498,7 @@ impl BudgetedSink {
         Self {
             buf: Vec::new(),
             remaining: budget,
+            limit: budget,
         }
     }
 
@@ -533,6 +512,7 @@ impl BudgetedSink {
 struct BorrowedBudgetedWriter<'a, W> {
     inner: W,
     remaining: &'a mut u64,
+    limit: u64,
 }
 
 impl<W: Write> Write for BorrowedBudgetedWriter<'_, W> {
@@ -544,7 +524,8 @@ impl<W: Write> Write for BorrowedBudgetedWriter<'_, W> {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 format!(
-                    "decompressed data exceeds the maximum supported size of {MAX_DECOMPRESSED_BYTES} bytes"
+                    "decompressed data exceeds the configured limit of {} bytes",
+                    self.limit
                 ),
             ));
         }
@@ -564,12 +545,14 @@ fn copy_with_budget<R: Read, W: Write>(
     reader: &mut R,
     writer: W,
     remaining: &mut u64,
+    limit: u64,
 ) -> std::io::Result<u64> {
     std::io::copy(
         reader,
         &mut BorrowedBudgetedWriter {
             inner: writer,
             remaining,
+            limit,
         },
     )
 }
@@ -581,7 +564,8 @@ impl Write for BudgetedSink {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 format!(
-                    "decompressed data exceeds the maximum supported size of {MAX_DECOMPRESSED_BYTES} bytes"
+                    "decompressed data exceeds the configured limit of {} bytes",
+                    self.limit
                 ),
             ));
         }
@@ -633,7 +617,6 @@ struct ResumeRequest {
 // Callers validate the vendor URL before entering this helper. Every request,
 // including a range retry, retains the public-address redirect policy.
 async fn request_runtime_download(
-    _client: &reqwest::Client,
     url: &str,
     resume: Option<ResumeRequest>,
 ) -> Result<reqwest::Response> {
@@ -1120,41 +1103,39 @@ where
 /// require signature verification before extraction/publication; signing-key
 /// bundles require pinned-fingerprint validation before caching.
 pub(crate) async fn download_to_temp_for_signature(
-    client: &reqwest::Client,
+    _client: &reqwest::Client,
     url: &str,
     dest: &Path,
 ) -> Result<tempfile::TempPath> {
     crate::core::http::validate_download_url(url)?;
     let (temporary_path, _) = stream_runtime_download_to_temp::<Sha256, _, _>(
         &extract_domain(url),
-        |resume| request_runtime_download(client, url, resume),
+        |resume| request_runtime_download(url, resume),
         dest,
     )
     .await?;
     Ok(temporary_path)
 }
 
-/// Download a file with progress bar and checksum verification.
-pub async fn download_with_progress(
-    client: &reqwest::Client,
+async fn download_with_progress_digest<D: Digest + Default>(
     url: &str,
     dest: &Path,
-    expected_sha256: &str,
+    expected_digest: &str,
 ) -> Result<()> {
     // Vendor metadata supplies this URL: pin it to TLS on routable hosts so
     // tampered metadata cannot aim downloads at plain HTTP or private
     // network services.
     crate::core::http::validate_download_url(url)?;
 
-    let (temporary_path, actual) = stream_runtime_download_to_temp::<Sha256, _, _>(
+    let (temporary_path, actual) = stream_runtime_download_to_temp::<D, _, _>(
         &extract_domain(url),
-        |resume| request_runtime_download(client, url, resume),
+        |resume| request_runtime_download(url, resume),
         dest,
     )
     .await?;
 
     // Verify checksum before publishing the download to its final path.
-    let expected = expected_sha256.trim();
+    let expected = expected_digest.trim();
     if !actual.eq_ignore_ascii_case(expected) {
         anyhow::bail!(
             "Checksum mismatch!\n  Expected: {expected}\n  Got: {actual}\n\nThis could indicate a corrupted download or security issue."
@@ -1166,6 +1147,16 @@ pub async fn download_with_progress(
         .map_err(|error| error.error)
         .with_context(|| format!("Failed to finalize download: {}", dest.display()))?;
     Ok(())
+}
+
+/// Download a file with progress bar and checksum verification.
+pub async fn download_with_progress(
+    _client: &reqwest::Client,
+    url: &str,
+    dest: &Path,
+    expected_sha256: &str,
+) -> Result<()> {
+    download_with_progress_digest::<Sha256>(url, dest, expected_sha256).await
 }
 
 /// Download a file with progress bar and SHA-512 verification.
@@ -1173,34 +1164,12 @@ pub async fn download_with_progress(
 /// Structural mirror of [`download_with_progress`] for vendors that publish
 /// SHA-512 hashes (Microsoft's .NET release metadata).
 pub async fn download_with_progress_sha512(
-    client: &reqwest::Client,
+    _client: &reqwest::Client,
     url: &str,
     dest: &Path,
     expected_sha512: &str,
 ) -> Result<()> {
-    // Same metadata-supplied-URL pinning as the SHA-256 hot path.
-    crate::core::http::validate_download_url(url)?;
-
-    let (temporary_path, actual) = stream_runtime_download_to_temp::<Sha512, _, _>(
-        &extract_domain(url),
-        |resume| request_runtime_download(client, url, resume),
-        dest,
-    )
-    .await?;
-
-    // Verify checksum before publishing the download to its final path.
-    let expected = expected_sha512.trim();
-    if !actual.eq_ignore_ascii_case(expected) {
-        anyhow::bail!(
-            "Checksum mismatch!\n  Expected: {expected}\n  Got: {actual}\n\nThis could indicate a corrupted download or security issue."
-        );
-    }
-
-    temporary_path
-        .persist(dest)
-        .map_err(|error| error.error)
-        .with_context(|| format!("Failed to finalize download: {}", dest.display()))?;
-    Ok(())
+    download_with_progress_digest::<Sha512>(url, dest, expected_sha512).await
 }
 
 fn bounded_download_size(downloaded: u64, chunk_size: usize) -> Result<u64> {
@@ -1560,20 +1529,10 @@ pub(crate) async fn extract_tar_gz_staged_with_budget(
 fn archive_identity(archive_path: &Path) -> (u64, String) {
     use std::io::Read as _;
 
-    let mut opts = fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        opts.custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK);
-    }
-    let mut file = match opts.open(archive_path) {
+    let mut file = match open_regular_runtime_archive(archive_path) {
         Ok(file) => file,
-        Err(error) => return (0, format!("unreadable: {error}")),
+        Err(error) => return (0, format!("unreadable: {error:#}")),
     };
-    if !file.metadata().is_ok_and(|meta| meta.is_file()) {
-        return (0, "unreadable: not a regular file".to_string());
-    }
     let mut hasher = Sha256::new();
     let mut buffer = vec![0_u8; 64 * 1024];
     let mut total: u64 = 0;
@@ -1698,7 +1657,7 @@ fn open_regular_runtime_archive(archive_path: &Path) -> Result<File> {
         .with_context(|| format!("Failed to open archive: {}", archive_path.display()))?;
     anyhow::ensure!(
         file.metadata()?.is_file(),
-        "Runtime archive must be a regular file: {}",
+        "Runtime archive is not a regular file: {}",
         archive_path.display()
     );
     Ok(file)
@@ -1723,9 +1682,10 @@ fn copy_zip_entry_with_budget<R: Read>(
     reader: &mut R,
     dest_path: &Path,
     remaining_budget: &mut u64,
+    budget: u64,
 ) -> Result<()> {
     let mut outfile = File::create(dest_path)?;
-    if let Err(error) = copy_with_budget(reader, &mut outfile, remaining_budget) {
+    if let Err(error) = copy_with_budget(reader, &mut outfile, remaining_budget, budget) {
         drop(outfile);
         let _ = fs::remove_file(dest_path);
         return Err(error).context("Runtime ZIP exceeded decompression budget");
@@ -1790,9 +1750,9 @@ fn extract_zip_sync_with_budget(
             fs::create_dir_all(dest_path.parent().unwrap_or(dest_dir))?;
             anyhow::ensure!(
                 file.size() <= remaining_budget,
-                "decompressed ZIP data exceeds the maximum supported size of {MAX_DECOMPRESSED_BYTES} bytes"
+                "decompressed ZIP data exceeds the configured limit of {budget} bytes"
             );
-            copy_zip_entry_with_budget(&mut file, &dest_path, &mut remaining_budget)?;
+            copy_zip_entry_with_budget(&mut file, &dest_path, &mut remaining_budget, budget)?;
 
             // Preserve only owner rwx and group/other rx bits on Unix; never
             // restore setuid, setgid, sticky, or group/world-write bits
@@ -1921,13 +1881,31 @@ pub(crate) fn clear_dir_contents(dir: &Path) -> Result<()> {
     {
         let entry = entry?;
         let path = entry.path();
-        if path.is_symlink() || path.is_file() {
-            fs::remove_file(&path)?;
-        } else {
+        if entry.file_type()?.is_dir() {
             fs::remove_dir_all(&path)?;
+        } else {
+            fs::remove_file(&path)?;
         }
     }
     Ok(())
+}
+
+fn is_staging_dir_entry(entry: &fs::DirEntry) -> Result<bool> {
+    const STAGING_PREFIXES: &[&str] = &[".download-", ".install-", ".rust-component-"];
+
+    let is_staging = entry.file_name().to_str().is_some_and(|name| {
+        STAGING_PREFIXES
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+    });
+    if !is_staging {
+        return Ok(false);
+    }
+    match entry.file_type() {
+        Ok(file_type) => Ok(file_type.is_dir() && !file_type.is_symlink()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
 }
 
 /// Remove stale crash-orphaned staging directories (`.download-*`, `.install-*`,
@@ -1941,12 +1919,7 @@ pub(crate) fn clear_dir_contents(dir: &Path) -> Result<()> {
 /// - Opens each candidate directory with `O_NOFOLLOW | O_DIRECTORY | O_NONBLOCK`
 ///   on Unix and verifies `fstat(2)` `is_dir() && uid == geteuid()` and mtime
 ///   age `>= max_age` before removal.
-pub(crate) fn reap_stale_staging_dirs(
-    versions_dir: &Path,
-    max_age: std::time::Duration,
-) -> Result<usize> {
-    const STAGING_PREFIXES: &[&str] = &[".download-", ".install-", ".rust-component-"];
-
+fn reap_stale_staging_dirs(versions_dir: &Path, max_age: std::time::Duration) -> Result<usize> {
     match fs::symlink_metadata(versions_dir) {
         Ok(meta) => {
             anyhow::ensure!(
@@ -1964,16 +1937,7 @@ pub(crate) fn reap_stale_staging_dirs(
     let mut has_stale_candidate = false;
     for entry in fs::read_dir(versions_dir).context("Failed to read runtime versions directory")? {
         let entry = entry?;
-        let is_staging = entry.file_name().to_str().is_some_and(|name| {
-            STAGING_PREFIXES
-                .iter()
-                .any(|prefix| name.starts_with(prefix))
-        });
-        if !is_staging {
-            continue;
-        }
-        let file_type = entry.file_type()?;
-        if !file_type.is_dir() || file_type.is_symlink() {
+        if !is_staging_dir_entry(&entry)? {
             continue;
         }
         if fs::symlink_metadata(entry.path())
@@ -2008,16 +1972,7 @@ pub(crate) fn reap_stale_staging_dirs(
     let mut reaped = 0usize;
     for entry in fs::read_dir(versions_dir).context("Failed to read runtime versions directory")? {
         let entry = entry?;
-        let is_staging = entry.file_name().to_str().is_some_and(|name| {
-            STAGING_PREFIXES
-                .iter()
-                .any(|prefix| name.starts_with(prefix))
-        });
-        if !is_staging {
-            continue;
-        }
-        let file_type = entry.file_type()?;
-        if !file_type.is_dir() || file_type.is_symlink() {
+        if !is_staging_dir_entry(&entry)? {
             continue;
         }
         let path = entry.path();
@@ -2025,23 +1980,37 @@ pub(crate) fn reap_stale_staging_dirs(
         #[cfg(unix)]
         let modified = {
             use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
-            let candidate = fs::OpenOptions::new()
+            let candidate = match fs::OpenOptions::new()
                 .read(true)
                 .custom_flags(
                     nix::libc::O_NOFOLLOW | nix::libc::O_DIRECTORY | nix::libc::O_NONBLOCK,
                 )
-                .open(&path)?;
+                .open(&path)
+            {
+                Ok(file) => file,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error.into()),
+            };
             let meta = candidate.metadata()?;
             (meta.is_dir() && meta.uid() == nix::unistd::geteuid().as_raw())
                 .then(|| meta.modified())
                 .transpose()?
         };
         #[cfg(not(unix))]
-        let modified = Some(fs::symlink_metadata(&path)?.modified()?);
+        let modified = match fs::symlink_metadata(&path) {
+            Ok(meta) => Some(meta.modified()?),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        };
 
         if modified.is_some_and(|m| m.elapsed().is_ok_and(|age| age >= max_age)) {
-            fs::remove_dir_all(&path).context("Failed to reap stale staging directory")?;
-            reaped += 1;
+            match fs::remove_dir_all(&path) {
+                Ok(()) => reaped += 1,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(error).context("Failed to reap stale staging directory");
+                }
+            }
         }
     }
     Ok(reaped)
@@ -2325,6 +2294,7 @@ enum RuntimeLockMode {
     Use,
 }
 
+#[cfg(unix)]
 fn lock_runtime_file(
     versions_dir: &Path,
     name: &str,
@@ -2350,6 +2320,27 @@ fn lock_runtime_file(
             && is_owner_only_mode(metadata.mode()),
         "Unsafe runtime install lock"
     );
+    match mode {
+        RuntimeLockMode::Mutation => RuntimeLease::try_lock(lock),
+        RuntimeLockMode::Use => RuntimeLease::try_lock_shared(lock),
+    }.context("Another runtime mutation or active use conflicts with this operation; retry when it finishes")
+}
+
+#[cfg(not(unix))]
+fn lock_runtime_file(
+    versions_dir: &Path,
+    name: &str,
+    mode: RuntimeLockMode,
+) -> Result<RuntimeLease> {
+    crate::core::paths::create_private_data_directory(versions_dir)?;
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(versions_dir.join(name))?;
+    let metadata = lock.metadata()?;
+    anyhow::ensure!(metadata.is_file(), "Unsafe runtime install lock");
     match mode {
         RuntimeLockMode::Mutation => RuntimeLease::try_lock(lock),
         RuntimeLockMode::Use => RuntimeLease::try_lock_shared(lock),
@@ -2410,10 +2401,14 @@ fn has_legacy_runtime_launcher(version_dir: &Path) -> bool {
         .is_ok_and(|(root, binary)| {
             binary.starts_with(&root)
                 && fs::metadata(binary).is_ok_and(|metadata| {
-                    use std::os::unix::fs::PermissionsExt as _;
-                    metadata.is_file()
-                        && metadata.len() > 0
-                        && metadata.permissions().mode() & 0o111 != 0
+                    #[cfg(unix)]
+                    let executable = {
+                        use std::os::unix::fs::PermissionsExt as _;
+                        metadata.permissions().mode() & 0o111 != 0
+                    };
+                    #[cfg(not(unix))]
+                    let executable = true;
+                    metadata.is_file() && metadata.len() > 0 && executable
                 })
         })
 }
@@ -2874,9 +2869,184 @@ pub(crate) fn list_installed_versions(versions_dir: &Path) -> Result<Vec<String>
         }
     }
 
-    versions.sort_by(|a, b| version_cmp(b, a).then_with(|| b.cmp(a)));
+    versions.sort_by_cached_key(|version| {
+        (
+            std::cmp::Reverse(VersionSortKey::parse(version)),
+            std::cmp::Reverse(version.clone()),
+        )
+    });
     Ok(versions)
 }
+
+fn version_numeric_parts(version: &str) -> Vec<&str> {
+    version
+        .split(|character: char| !character.is_ascii_digit())
+        .filter(|part| !part.is_empty())
+        .collect()
+}
+
+fn compare_numeric_parts(left: &str, right: &str) -> Ordering {
+    let left = left.trim_start_matches('0');
+    let right = right.trim_start_matches('0');
+    let left = if left.is_empty() { "0" } else { left };
+    let right = if right.is_empty() { "0" } else { right };
+    left.len().cmp(&right.len()).then_with(|| left.cmp(right))
+}
+
+/// Compare two numeric component lists position by position, padding the
+/// shorter list with zeroes. Components stay as digit strings, so absurdly
+/// long vendor components never overflow an integer.
+fn compare_part_lists<S: AsRef<str>>(left: &[S], right: &[S]) -> Ordering {
+    let max_len = left.len().max(right.len());
+    (0..max_len)
+        .map(|index| {
+            compare_numeric_parts(
+                left.get(index).map_or("0", AsRef::as_ref),
+                right.get(index).map_or("0", AsRef::as_ref),
+            )
+        })
+        .find(|&ordering| ordering != Ordering::Equal)
+        .unwrap_or(Ordering::Equal)
+}
+
+/// Split a version at its first character that is neither a digit nor a dot,
+/// yielding the numeric core and the trailing pre-release/build suffix.
+///
+/// `3.12.0` -> (`3.12.0`, `""`), `3.12.0rc1` -> (`3.12.0`, `rc1`),
+/// `3.12.0-1ubuntu1` -> (`3.12.0`, `-1ubuntu1`).
+fn core_and_suffix(version: &str) -> (&str, &str) {
+    match version.find(|character: char| !character.is_ascii_digit() && character != '.') {
+        Some(index) => version.split_at(index),
+        None => (version, ""),
+    }
+}
+
+// Each operand gets its own key: parsing must not depend on its partner.
+// Valid SemVer keeps dot-delimited identifiers (alpha10 is lexical).
+// Vendor grammar: numeric dot core, optional '-' then a recognized ASCII
+// stage, followed by digits or dot-separated numeric identifiers. Compact
+// rc10 becomes [rc, 10]; stage is compared before its natural sequence.
+// These keys deliberately do not equate SemVer rc10 with vendor rc10.
+// Other suffixes retain numeric packaging-revision ordering, not stage rules.
+fn parse_version_key(version: &str) -> (Vec<&str>, Option<Vec<&str>>, Vec<&str>) {
+    let version = version.trim_start_matches(['v', 'V']);
+    let version = version.split_once('+').map_or(version, |(core, _)| core);
+    let (core, suffix) = core_and_suffix(version);
+    let suffix = suffix.strip_prefix('-').unwrap_or(suffix);
+    let prerelease = if semver::Version::parse(version).is_ok() {
+        (!suffix.is_empty()).then(|| suffix.split('.').collect())
+    } else {
+        let stage_end = suffix
+            .find(|character: char| !character.is_ascii_alphabetic())
+            .unwrap_or(suffix.len());
+        let (stage, sequence) = suffix.split_at(stage_end);
+        let stage_only = sequence.is_empty();
+        let sequence = sequence.strip_prefix('.').unwrap_or(sequence);
+        let recognized = [
+            "alpha", "beta", "rc", "pre", "dev", "nightly", "snapshot", "a", "b",
+        ]
+        .contains(&stage);
+        if recognized
+            && (stage_only
+                || sequence
+                    .split('.')
+                    .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit())))
+        {
+            let mut identifiers = vec![stage];
+            if !sequence.is_empty() {
+                identifiers.extend(sequence.split('.'));
+            }
+            Some(identifiers)
+        } else {
+            None
+        }
+    };
+    (
+        version_numeric_parts(core),
+        prerelease,
+        version_numeric_parts(suffix),
+    )
+}
+
+fn compare_identifiers<S: AsRef<str>>(left: &[S], right: &[S]) -> Ordering {
+    for (left, right) in left.iter().zip(right) {
+        let left = left.as_ref();
+        let right = right.as_ref();
+        let left_numeric = left.bytes().all(|byte| byte.is_ascii_digit());
+        let right_numeric = right.bytes().all(|byte| byte.is_ascii_digit());
+        let ordering = match (left_numeric, right_numeric) {
+            (true, true) => compare_numeric_parts(left, right),
+            (true, false) => Ordering::Less,
+            (false, true) => Ordering::Greater,
+            (false, false) => left.cmp(right),
+        };
+        if ordering != Ordering::Equal {
+            return ordering;
+        }
+    }
+    left.len().cmp(&right.len())
+}
+
+fn compare_version_keys<S: AsRef<str>>(
+    a_core: &[S],
+    a_pre: Option<&[S]>,
+    a_revision: &[S],
+    b_core: &[S],
+    b_pre: Option<&[S]>,
+    b_revision: &[S],
+) -> Ordering {
+    compare_part_lists(a_core, b_core).then_with(|| match (a_pre, b_pre) {
+        (Some(a), Some(b)) => compare_identifiers(a, b),
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => compare_part_lists(a_revision, b_revision),
+    })
+}
+
+#[derive(Debug)]
+struct VersionSortKey {
+    core: Vec<String>,
+    prerelease: Option<Vec<String>>,
+    revision: Vec<String>,
+}
+
+impl VersionSortKey {
+    fn parse(version: &str) -> Self {
+        let (core, prerelease, revision) = parse_version_key(version);
+        Self {
+            core: core.into_iter().map(str::to_owned).collect(),
+            prerelease: prerelease.map(|parts| parts.into_iter().map(str::to_owned).collect()),
+            revision: revision.into_iter().map(str::to_owned).collect(),
+        }
+    }
+}
+
+impl Ord for VersionSortKey {
+    fn cmp(&self, other: &Self) -> Ordering {
+        compare_version_keys(
+            &self.core,
+            self.prerelease.as_deref(),
+            &self.revision,
+            &other.core,
+            other.prerelease.as_deref(),
+            &other.revision,
+        )
+    }
+}
+
+impl PartialOrd for VersionSortKey {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for VersionSortKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for VersionSortKey {}
 
 /// Compare version strings in ascending order.
 ///
@@ -2886,128 +3056,32 @@ pub(crate) fn list_installed_versions(versions_dir: &Path) -> Result<Vec<String>
 /// vendor suffixes retain natural numeric packaging-revision ordering.
 #[must_use]
 pub(crate) fn version_cmp(a: &str, b: &str) -> Ordering {
-    fn numeric_parts(version: &str) -> Vec<&str> {
+    let (a_core, a_pre, a_revision) = parse_version_key(a);
+    let (b_core, b_pre, b_revision) = parse_version_key(b);
+    compare_version_keys(
+        &a_core,
+        a_pre.as_deref(),
+        &a_revision,
+        &b_core,
+        b_pre.as_deref(),
+        &b_revision,
+    )
+}
+
+#[must_use]
+fn strip_v_prefix(version: &str) -> &str {
+    let bytes = version.as_bytes();
+    if matches!(bytes.first(), Some(b'v' | b'V')) && bytes.get(1).is_some_and(u8::is_ascii_digit) {
+        &version[1..]
+    } else {
         version
-            .split(|character: char| !character.is_ascii_digit())
-            .filter(|part| !part.is_empty())
-            .collect()
     }
-
-    fn compare_numeric_parts(left: &str, right: &str) -> Ordering {
-        let left = left.trim_start_matches('0');
-        let right = right.trim_start_matches('0');
-        let left = if left.is_empty() { "0" } else { left };
-        let right = if right.is_empty() { "0" } else { right };
-        left.len().cmp(&right.len()).then_with(|| left.cmp(right))
-    }
-
-    /// Compare two numeric component lists position by position, padding the
-    /// shorter list with zeroes. Components stay as digit strings, so absurdly
-    /// long vendor components never overflow an integer.
-    fn compare_part_lists(left: &[&str], right: &[&str]) -> Ordering {
-        let max_len = left.len().max(right.len());
-        (0..max_len)
-            .map(|index| {
-                compare_numeric_parts(
-                    left.get(index).copied().unwrap_or("0"),
-                    right.get(index).copied().unwrap_or("0"),
-                )
-            })
-            .find(|&ordering| ordering != Ordering::Equal)
-            .unwrap_or(Ordering::Equal)
-    }
-
-    /// Split a version at its first character that is neither a digit nor a dot,
-    /// yielding the numeric core and the trailing pre-release/build suffix.
-    ///
-    /// `3.12.0` -> (`3.12.0`, `""`), `3.12.0rc1` -> (`3.12.0`, `rc1`),
-    /// `3.12.0-1ubuntu1` -> (`3.12.0`, `-1ubuntu1`).
-    fn core_and_suffix(version: &str) -> (&str, &str) {
-        match version.find(|character: char| !character.is_ascii_digit() && character != '.') {
-            Some(index) => version.split_at(index),
-            None => (version, ""),
-        }
-    }
-
-    // Each operand gets its own key: parsing must not depend on its partner.
-    // Valid SemVer keeps dot-delimited identifiers (alpha10 is lexical).
-    // Vendor grammar: numeric dot core, optional '-' then a recognized ASCII
-    // stage, followed by digits or dot-separated numeric identifiers. Compact
-    // rc10 becomes [rc, 10]; stage is compared before its natural sequence.
-    // These keys deliberately do not equate SemVer rc10 with vendor rc10.
-    // Other suffixes retain numeric packaging-revision ordering, not stage rules.
-    fn key(version: &str) -> (Vec<&str>, Option<Vec<&str>>, Vec<&str>) {
-        let version = version.trim_start_matches(['v', 'V']);
-        let version = version.split_once('+').map_or(version, |(core, _)| core);
-        let (core, suffix) = core_and_suffix(version);
-        let suffix = suffix.strip_prefix('-').unwrap_or(suffix);
-        let prerelease = if semver::Version::parse(version).is_ok() {
-            (!suffix.is_empty()).then(|| suffix.split('.').collect())
-        } else {
-            let stage_end = suffix
-                .find(|character: char| !character.is_ascii_alphabetic())
-                .unwrap_or(suffix.len());
-            let (stage, sequence) = suffix.split_at(stage_end);
-            let stage_only = sequence.is_empty();
-            let sequence = sequence.strip_prefix('.').unwrap_or(sequence);
-            let recognized = [
-                "alpha", "beta", "rc", "pre", "dev", "nightly", "snapshot", "a", "b",
-            ]
-            .contains(&stage);
-            if recognized
-                && (stage_only
-                    || sequence.split('.').all(|part| {
-                        !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit())
-                    }))
-            {
-                let mut identifiers = vec![stage];
-                if !sequence.is_empty() {
-                    identifiers.extend(sequence.split('.'));
-                }
-                Some(identifiers)
-            } else {
-                None
-            }
-        };
-        (numeric_parts(core), prerelease, numeric_parts(suffix))
-    }
-
-    fn compare_identifiers(left: &[&str], right: &[&str]) -> Ordering {
-        for (left, right) in left.iter().zip(right) {
-            let left_numeric = left.bytes().all(|byte| byte.is_ascii_digit());
-            let right_numeric = right.bytes().all(|byte| byte.is_ascii_digit());
-            let ordering = match (left_numeric, right_numeric) {
-                (true, true) => compare_numeric_parts(left, right),
-                (true, false) => Ordering::Less,
-                (false, true) => Ordering::Greater,
-                (false, false) => left.cmp(right),
-            };
-            if ordering != Ordering::Equal {
-                return ordering;
-            }
-        }
-        left.len().cmp(&right.len())
-    }
-
-    let (a_core, a_pre, a_revision) = key(a);
-    let (b_core, b_pre, b_revision) = key(b);
-    compare_part_lists(&a_core, &b_core).then_with(|| match (a_pre, b_pre) {
-        (Some(a), Some(b)) => compare_identifiers(&a, &b),
-        (Some(_), None) => Ordering::Less,
-        (None, Some(_)) => Ordering::Greater,
-        (None, None) => compare_part_lists(&a_revision, &b_revision),
-    })
 }
 
 /// Normalize a version string by stripping a single leading 'v' prefix.
 #[must_use]
 pub(crate) fn normalize_version(version: &str) -> String {
-    let bytes = version.as_bytes();
-    if matches!(bytes.first(), Some(b'v' | b'V')) && bytes.get(1).is_some_and(u8::is_ascii_digit) {
-        version[1..].to_owned()
-    } else {
-        version.to_owned()
-    }
+    strip_v_prefix(version).to_owned()
 }
 
 /// Return whether a requested version is a partial semver request — one or
@@ -3017,12 +3091,15 @@ pub(crate) fn normalize_version(version: &str) -> String {
 /// aliases (`latest`, `lts/iron`, `1.22rc1`) pass through untouched.
 #[must_use]
 pub(crate) fn is_partial_version(requested: &str) -> bool {
-    let requested = normalize_version(requested);
-    let parts: Vec<&str> = requested.split('.').collect();
-    (1..=2).contains(&parts.len())
-        && parts
-            .iter()
-            .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
+    let requested = strip_v_prefix(requested);
+    let mut count = 0usize;
+    for part in requested.split('.') {
+        count += 1;
+        if count > 2 || part.is_empty() || !part.bytes().all(|byte| byte.is_ascii_digit()) {
+            return false;
+        }
+    }
+    count > 0
 }
 
 /// Resolve a partial version request against a vendor's available list.
@@ -3036,21 +3113,20 @@ pub(crate) fn is_partial_version(requested: &str) -> bool {
 /// existing not-found UX applies unchanged.
 #[must_use]
 pub(crate) fn resolve_partial_version(available: &[String], requested: &str) -> Option<String> {
-    let requested = normalize_version(requested);
-    let parts: Vec<&str> = requested.split('.').collect();
-    if parts.len() > 3
-        || parts
-            .iter()
-            .any(|part| part.is_empty() || !part.bytes().all(|byte| byte.is_ascii_digit()))
-    {
-        return None;
+    let requested = strip_v_prefix(requested);
+    let mut part_count = 0usize;
+    for part in requested.split('.') {
+        part_count += 1;
+        if part_count > 3 || part.is_empty() || !part.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
     }
     let extends_request = |candidate: &str| -> bool {
-        let candidate = normalize_version(candidate);
+        let candidate = strip_v_prefix(candidate);
         candidate == requested
-            || (parts.len() < 3
+            || (part_count < 3
                 && candidate
-                    .strip_prefix(requested.as_str())
+                    .strip_prefix(requested)
                     .is_some_and(|suffix| suffix.starts_with('.')))
     };
     available
@@ -3066,10 +3142,12 @@ pub(crate) fn resolve_partial_version(available: &[String], requested: &str) -> 
 
 /// Sort version records newest-first with a deterministic tie-breaker.
 pub(crate) fn sort_versions_desc_by<T>(items: &mut [T], mut version: impl FnMut(&T) -> &str) {
-    items.sort_by(|left, right| {
-        let left_version = version(left);
-        let right_version = version(right);
-        version_cmp(right_version, left_version).then_with(|| left_version.cmp(right_version))
+    items.sort_by_cached_key(|item| {
+        let version = version(item);
+        (
+            std::cmp::Reverse(VersionSortKey::parse(version)),
+            version.to_owned(),
+        )
     });
 }
 
@@ -3092,30 +3170,36 @@ pub(crate) fn checksum_for_filename(text: &str, filename: &str, source: &str) ->
     parse_sha256_digest(digest, source)
 }
 
+fn parse_hex_digest(
+    value: &str,
+    prefix: &str,
+    expected_len: usize,
+    algorithm: &str,
+    source: &str,
+) -> Result<String> {
+    let digest = value
+        .split_whitespace()
+        .next()
+        .and_then(|digest| digest.strip_prefix(prefix).or(Some(digest)))
+        .filter(|digest| {
+            digest.len() == expected_len && digest.chars().all(|c| c.is_ascii_hexdigit())
+        })
+        .ok_or_else(|| anyhow::anyhow!("Invalid {algorithm} digest returned by {source}"))?;
+    Ok(digest.to_ascii_lowercase())
+}
+
 /// Parse and validate a SHA-256 digest returned by a runtime vendor.
 ///
 /// Vendors may serve the digest alone or as `"<hex>  <filename>"`; only the
 /// digest is returned. Rejects anything that is not exactly 64 hex characters.
 pub(crate) fn parse_sha256_digest(value: &str, source: &str) -> Result<String> {
-    let digest = value
-        .split_whitespace()
-        .next()
-        .and_then(|digest| digest.strip_prefix("sha256:").or(Some(digest)))
-        .filter(|digest| digest.len() == 64 && digest.chars().all(|c| c.is_ascii_hexdigit()))
-        .ok_or_else(|| anyhow::anyhow!("Invalid SHA-256 digest returned by {source}"))?;
-    Ok(digest.to_ascii_lowercase())
+    parse_hex_digest(value, "sha256:", 64, "SHA-256", source)
 }
 
 /// Validate a vendor-supplied SHA-512 checksum (128 lowercase hex digits),
 /// accepting an optional `sha512:` prefix and manifest-style trailing text.
 pub(crate) fn parse_sha512_digest(value: &str, source: &str) -> Result<String> {
-    let digest = value
-        .split_whitespace()
-        .next()
-        .and_then(|digest| digest.strip_prefix("sha512:").or(Some(digest)))
-        .filter(|digest| digest.len() == 128 && digest.chars().all(|c| c.is_ascii_hexdigit()))
-        .ok_or_else(|| anyhow::anyhow!("Invalid SHA-512 digest returned by {source}"))?;
-    Ok(digest.to_ascii_lowercase())
+    parse_hex_digest(value, "sha512:", 128, "SHA-512", source)
 }
 
 /// Extract only the parsed host for diagnostics, never URL credentials or tokens.
@@ -3170,6 +3254,7 @@ macro_rules! impl_runtime_common {
             /// Get the currently active version
             #[cfg(test)]
             #[must_use]
+            #[allow(dead_code)]
             pub fn current_version(&self) -> Option<String> {
                 $crate::runtimes::common::get_current_version(&self.versions_dir)
             }
@@ -4429,12 +4514,6 @@ mod tests {
     #[tokio::test]
     async fn runtime_download_request_ignores_caller_proxy_and_rejects_private_target()
     -> anyhow::Result<()> {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-        let proxy = reqwest::Proxy::all(format!("http://{}", listener.local_addr()?))?;
-        let client = reqwest::Client::builder()
-            .proxy(proxy)
-            .timeout(std::time::Duration::from_secs(1))
-            .build()?;
         for resume in [
             None,
             Some(ResumeRequest {
@@ -4443,18 +4522,11 @@ mod tests {
                 validator: reqwest::header::HeaderValue::from_static("\"stable\""),
             }),
         ] {
-            let error =
-                super::request_runtime_download(&client, "https://127.0.0.1/archive", resume)
-                    .await
-                    .expect_err("private target must be rejected before any connection");
+            let error = super::request_runtime_download("https://127.0.0.1/archive", resume)
+                .await
+                .expect_err("private target must be rejected before any connection");
             assert!(format!("{error:#}").contains("private or local"));
         }
-        assert!(
-            tokio::time::timeout(std::time::Duration::from_millis(100), listener.accept())
-                .await
-                .is_err(),
-            "the caller's proxy must never see the request"
-        );
         Ok(())
     }
     use super::*;
@@ -6598,20 +6670,27 @@ mod tests {
                 &mut std::io::Cursor::new(b"archive-"),
                 &mut output,
                 &mut remaining,
+                16,
             )
             .expect("first payload fits the shared budget");
             let second = copy_with_budget(
                 &mut std::io::Cursor::new(b"payload!"),
                 &mut output,
                 &mut remaining,
+                16,
             )
             .expect("second payload fits the remaining budget exactly");
             assert_eq!((first, second, remaining), (8, 8, 0));
             assert_eq!(output, b"archive-payload!");
-            let error =
-                copy_with_budget(&mut std::io::Cursor::new(b"x"), &mut output, &mut remaining)
-                    .expect_err("a later copy must share the exhausted budget");
+            let error = copy_with_budget(
+                &mut std::io::Cursor::new(b"x"),
+                &mut output,
+                &mut remaining,
+                16,
+            )
+            .expect_err("a later copy must share the exhausted budget");
             assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+            assert!(error.to_string().contains("configured limit of 16 bytes"));
             assert_eq!(output, b"archive-payload!");
         }
         let mut remaining = 16;
@@ -6620,10 +6699,12 @@ mod tests {
             &mut std::io::Cursor::new(vec![0_u8; 17]),
             &mut output,
             &mut remaining,
+            16,
         )
         .expect_err("budget must abort before writing excess bytes");
 
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("configured limit of 16 bytes"));
         assert!(output.len() <= 16);
     }
 
@@ -6636,10 +6717,16 @@ mod tests {
             .write(b"1234567")
             .expect_err("a write must fit the remaining budget");
         assert_eq!(cumulative.kind(), std::io::ErrorKind::InvalidData);
+        assert!(
+            cumulative
+                .to_string()
+                .contains("configured limit of 16 bytes")
+        );
         let error = sink.write(&[0u8; 32]).expect_err("budget must abort");
 
         assert_eq!(ok, 10);
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("configured limit of 16 bytes"));
         let payload = sink.into_inner();
         assert_eq!(payload.len(), 10);
         assert_eq!(payload, b"payload123");
@@ -7351,16 +7438,24 @@ ID_LIKE=\"debian\"
             archive.write_all(&[b'x'; 32])?;
             archive.finish()?;
         }
-        assert!(extract_zip_sync_with_budget(&zip_path, &dir.path().join("out"), 0, 16).is_err());
+        let zip_err = extract_zip_sync_with_budget(&zip_path, &dir.path().join("out"), 0, 16)
+            .expect_err("ZIP entry exceeding custom budget must fail");
+        assert!(
+            format!("{zip_err:#}").contains("configured limit of 16 bytes"),
+            "unexpected ZIP budget error: {zip_err:#}"
+        );
         let stream_dest = dir.path().join("stream-over-budget.bin");
         let mut budget = 16;
+        let stream_err = copy_zip_entry_with_budget(
+            &mut std::io::Cursor::new([b'x'; 32]),
+            &stream_dest,
+            &mut budget,
+            16,
+        )
+        .expect_err("streaming copy exceeding custom budget must fail");
         assert!(
-            copy_zip_entry_with_budget(
-                &mut std::io::Cursor::new([b'x'; 32]),
-                &stream_dest,
-                &mut budget,
-            )
-            .is_err()
+            format!("{stream_err:#}").contains("configured limit of 16 bytes"),
+            "unexpected streaming budget error: {stream_err:#}"
         );
         assert!(!stream_dest.exists());
 
@@ -7493,5 +7588,59 @@ ID_LIKE=\"debian\"
         assert!(ensure_removable_version_dir(&sym_sub).is_err());
         assert!(ensure_removable_version_dir(&real_sub).is_ok());
         Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clear_dir_contents_removes_files_dirs_and_symlinks_without_following() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let staging = dir.path().join("staging");
+        let outside = dir.path().join("outside");
+        fs::create_dir_all(staging.join("nested/sub"))?;
+        fs::create_dir_all(&outside)?;
+        fs::write(staging.join("file.txt"), b"hello")?;
+        fs::write(staging.join("nested/sub/deep.txt"), b"deep")?;
+        fs::write(outside.join("keep.txt"), b"safe")?;
+        std::os::unix::fs::symlink(&outside, staging.join("link-to-dir"))?;
+
+        clear_dir_contents(&staging)?;
+        assert!(staging.is_dir());
+        assert_eq!(fs::read_dir(&staging)?.count(), 0);
+        assert!(
+            outside.join("keep.txt").is_file(),
+            "clear_dir_contents must unlink directory symlinks without deleting targets"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn version_sort_key_and_partial_version_helpers_match_semantics() {
+        assert_eq!(
+            VersionSortKey::parse("1.01.0"),
+            VersionSortKey::parse("v1.1.0")
+        );
+        assert!(VersionSortKey::parse("1.2.0-rc.1") < VersionSortKey::parse("1.2.0"));
+        let mut items = vec!["1.2.0", "v1.2.0", "1.10.0", "1.2.0-rc.1"];
+        sort_versions_desc_by(&mut items, |item| item);
+        assert_eq!(items, vec!["1.10.0", "1.2.0", "v1.2.0", "1.2.0-rc.1"]);
+
+        assert!(is_partial_version("20"));
+        assert!(is_partial_version("v3.12"));
+        assert!(is_partial_version("V3.12"));
+        assert!(!is_partial_version(""));
+        assert!(!is_partial_version("3.12.1"));
+        assert!(!is_partial_version("latest"));
+
+        let available = vec![
+            "v3.12.1".to_owned(),
+            "3.12.7".to_owned(),
+            "3.120.0".to_owned(),
+        ];
+        assert_eq!(
+            resolve_partial_version(&available, "V3.12"),
+            Some("3.12.7".to_owned())
+        );
+        assert_eq!(resolve_partial_version(&available, "3.12.1.0"), None);
+        assert_eq!(resolve_partial_version(&available, ""), None);
     }
 }

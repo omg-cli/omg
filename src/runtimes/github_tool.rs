@@ -16,8 +16,8 @@ use super::common::{
     GithubAsset, GithubRelease, activate_version_with_linked_binary_with_lease, begin_download,
     begin_staged_install, complete_staged_install, download_with_progress, fetch_github_releases,
     find_staged_binary, make_staged_executable, normalize_version, parse_sha256_digest,
-    pathdiff_relative, print_already_installed, print_installed, print_using,
-    remove_file_best_effort, require_regular_file, validate_download_filename,
+    pathdiff_relative, pick_latest_stable_release, print_already_installed, print_installed,
+    print_using, remove_file_best_effort, require_regular_file, validate_download_filename,
 };
 use super::tool_registry::RegistryTool;
 use crate::{cli::style, core::http::download_client};
@@ -54,24 +54,21 @@ fn version_for_tool(tag: &str, tool: &str) -> Option<String> {
     version_from_tag(tag)
 }
 
-fn parse_registry_versions(releases: Vec<GithubRelease>, tool: &str) -> Vec<RegistryVersion> {
-    releases
-        .into_iter()
+fn parse_registry_versions(releases: &[GithubRelease], tool: &str) -> Vec<RegistryVersion> {
+    let mut versions: Vec<RegistryVersion> = releases
+        .iter()
         .filter_map(|release| {
-            version_for_tool(&release.tag_name, tool).map(|version| RegistryVersion {
-                version,
-                prerelease: release.prerelease,
+            version_for_tool(&release.tag_name, tool).map(|version| {
+                let prerelease = release.prerelease || version.contains('-');
+                RegistryVersion {
+                    version,
+                    prerelease,
+                }
             })
         })
-        .collect()
-}
-
-fn pick_latest_stable(versions: Vec<RegistryVersion>) -> Option<String> {
+        .collect();
+    super::common::sort_versions_desc_by(&mut versions, |v| v.version.as_str());
     versions
-        .into_iter()
-        .filter(|version| !version.prerelease)
-        .max_by(|a, b| super::common::version_cmp(&a.version, &b.version))
-        .map(|version| version.version)
 }
 
 /// Host OS token candidates, most specific first.
@@ -313,7 +310,7 @@ pub(crate) struct GenericToolManager {
     security: super::security::RuntimeSecurity,
     spec: &'static RegistryTool,
     versions_dir: PathBuf,
-    client: &'static reqwest::Client,
+    client: reqwest::Client,
 }
 
 /// Pin a GitHub-hosted tool release asset or checksum sidecar URL to
@@ -379,7 +376,7 @@ impl GenericToolManager {
             security: super::security::RuntimeSecurity::default(),
             spec,
             versions_dir,
-            client: download_client(),
+            client: download_client().clone(),
         }
     }
 
@@ -409,7 +406,7 @@ impl GenericToolManager {
     /// List available upstream versions (newest first).
     pub async fn list_available(&self) -> Result<Vec<RegistryVersion>> {
         let releases = fetch_github_releases(
-            self.client,
+            &self.client,
             &self.releases_url(),
             LIST_PER_PAGE,
             LIST_MAX_PAGES,
@@ -417,13 +414,13 @@ impl GenericToolManager {
         )
         .await
         .with_context(|| format!("Failed to fetch {} releases from GitHub", self.spec.name))?;
-        Ok(parse_registry_versions(releases, self.spec.name))
+        Ok(parse_registry_versions(&releases, self.spec.name))
     }
 
     /// Fetch the release whose derived version equals `version`.
     async fn release_for_version(&self, version: &str) -> Result<GithubRelease> {
         let releases = fetch_github_releases(
-            self.client,
+            &self.client,
             &self.releases_url(),
             LIST_PER_PAGE,
             LIST_MAX_PAGES,
@@ -555,7 +552,7 @@ impl GenericToolManager {
             || super::common::is_partial_version(&version)
         {
             let releases = fetch_github_releases(
-                self.client,
+                &self.client,
                 &self.releases_url(),
                 LIST_PER_PAGE,
                 LIST_MAX_PAGES,
@@ -563,17 +560,9 @@ impl GenericToolManager {
             )
             .await
             .with_context(|| format!("Failed to fetch {} releases from GitHub", self.spec.name))?;
-            let versions: Vec<RegistryVersion> = releases
-                .iter()
-                .filter_map(|release| {
-                    version_for_tool(&release.tag_name, self.spec.name).map(|v| RegistryVersion {
-                        version: v,
-                        prerelease: release.prerelease,
-                    })
-                })
-                .collect();
+            let versions = parse_registry_versions(&releases, self.spec.name);
             let resolved = if version == "latest" {
-                pick_latest_stable(versions)
+                pick_latest_stable_release(versions)
                     .with_context(|| format!("No {} versions found upstream", self.spec.name))?
             } else {
                 let names: Vec<String> = versions
@@ -641,7 +630,7 @@ impl GenericToolManager {
         println!("{} Downloading {}...", style::informative("→"), asset.name);
         let downloads = begin_download(&self.versions_dir)?;
         let download_path = downloads.path().join(&asset.name);
-        download_with_progress(self.client, &url, &download_path, &checksum).await?;
+        download_with_progress(&self.client, &url, &download_path, &checksum).await?;
         self.publish_download(&download_path, &url, &version, kind)
             .await?;
 
@@ -788,11 +777,7 @@ impl GenericToolManager {
     }
 }
 
-impl GenericToolManager {
-    pub fn list_installed(&self) -> Result<Vec<String>> {
-        super::common::list_installed_versions(&self.versions_dir)
-    }
-}
+super::common::impl_runtime_common!(GenericToolManager);
 
 fn staging_link_exists(link: &Path) -> Result<bool> {
     match fs::symlink_metadata(link) {
@@ -919,7 +904,7 @@ mod tests {
             security: super::super::security::RuntimeSecurity::fixture(),
             spec: &INSTALL_FIXTURE,
             versions_dir: fixture.versions.clone(),
-            client: download_client(),
+            client: download_client().clone(),
         };
         manager
             .install(version)
@@ -1018,7 +1003,7 @@ mod tests {
                 security,
                 spec: &INSTALL_FIXTURE,
                 versions_dir: versions.to_path_buf(),
-                client: Box::leak(Box::new(fixture.client(true)?)),
+                client: fixture.client(true)?,
             },
             fixture,
         ))
@@ -1254,7 +1239,7 @@ mod tests {
             security: super::super::security::RuntimeSecurity::fixture(),
             spec,
             versions_dir: versions.clone(),
-            client: download_client(),
+            client: download_client().clone(),
         };
         assert!(manager.use_version("1.2.3").is_err());
         assert!(!versions.join("current").exists());
@@ -1404,20 +1389,34 @@ mod tests {
             version_for_tool("kustomize/v5.8.1", "kustomize").as_deref(),
             Some("5.8.1")
         );
-        assert_eq!(
-            pick_latest_stable(vec![
-                RegistryVersion {
-                    version: "1.0.9".into(),
-                    prerelease: false
+        let parsed = parse_registry_versions(
+            &[
+                GithubRelease {
+                    tag_name: "v1.0.9".into(),
+                    prerelease: false,
+                    assets: Vec::new(),
                 },
-                RegistryVersion {
-                    version: "2.0.0".into(),
-                    prerelease: false
-                }
-            ])
-            .as_deref(),
-            Some("2.0.0")
+                GithubRelease {
+                    tag_name: "v2.1.0-rc.1".into(),
+                    prerelease: false,
+                    assets: Vec::new(),
+                },
+                GithubRelease {
+                    tag_name: "v2.0.0".into(),
+                    prerelease: false,
+                    assets: Vec::new(),
+                },
+            ],
+            "kustomize",
         );
+        assert_eq!(
+            parsed
+                .iter()
+                .map(|entry| (entry.version.as_str(), entry.prerelease))
+                .collect::<Vec<_>>(),
+            vec![("2.1.0-rc.1", true), ("2.0.0", false), ("1.0.9", false)]
+        );
+        assert_eq!(pick_latest_stable_release(parsed).as_deref(), Some("2.0.0"));
     }
 
     #[test]
@@ -1470,7 +1469,10 @@ mod tests {
                 prerelease: false,
             },
         ];
-        assert_eq!(pick_latest_stable(versions).as_deref(), Some("1.9.0"));
+        assert_eq!(
+            pick_latest_stable_release(versions).as_deref(),
+            Some("1.9.0")
+        );
     }
 
     #[test]
@@ -1928,7 +1930,7 @@ mod tests {
             security: super::super::security::RuntimeSecurity::fixture(),
             spec: &INSTALL_FIXTURE,
             versions_dir: fresh_versions,
-            client: Box::leak(Box::new(bad_digest_fixture.client(true)?)),
+            client: bad_digest_fixture.client(true)?,
         };
         assert!(fresh_mgr.install("1.2.3").await.is_err());
 
@@ -1955,7 +1957,7 @@ mod tests {
             security: super::super::security::RuntimeSecurity::fixture(),
             spec: &INSTALL_FIXTURE,
             versions_dir: file,
-            client: Box::leak(Box::new(valid_digest_fixture.client(true)?)),
+            client: valid_digest_fixture.client(true)?,
         };
         assert!(blocked_mgr.install("1.2.3").await.is_err());
 

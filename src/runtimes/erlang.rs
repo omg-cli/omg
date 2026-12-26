@@ -25,10 +25,12 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+#[cfg(test)]
+use super::common::os_release_field;
 use super::common::{
     activate_version_with_linked_binary_with_lease, begin_download, begin_staged_install,
-    complete_staged_install, download_with_progress, is_valid_version_dir, make_staged_executable,
-    normalize_version, os_release_field, parse_sha256_digest, print_already_installed,
+    complete_staged_install, download_with_progress, host_arch_tag, is_valid_version_dir,
+    make_staged_executable, normalize_version, parse_sha256_digest, print_already_installed,
     print_installed, print_using, remove_file_best_effort, uninstall_version,
     validate_download_filename,
 };
@@ -55,17 +57,18 @@ pub(crate) struct OtpVersion {
 pub(crate) struct ErlangManager {
     security: super::security::RuntimeSecurity,
     versions_dir: PathBuf,
-    client: &'static reqwest::Client,
+    client: reqwest::Client,
 }
 
-/// Host addressing: `(index arch token, tarball arch token)`.
-fn host_arch_tokens() -> Result<(&'static str, &'static str)> {
-    match (std::env::consts::OS, std::env::consts::ARCH) {
-        ("linux", "x86_64") => Ok(("amd64", "amd64")),
-        ("linux", "aarch64") => Ok(("arm64", "arm64")),
-        ("macos", "x86_64") => Ok(("x86_64", "x86_64")),
-        ("macos", "aarch64") => Ok(("aarch64", "aarch64")),
-        (os, arch) => anyhow::bail!("Unsupported operating system for Erlang/OTP: {os}/{arch}"),
+/// Host architecture token used by the Hex and erlef release indexes and tarballs.
+fn host_arch_token() -> Result<&'static str> {
+    match std::env::consts::OS {
+        "linux" => host_arch_tag("Erlang/OTP", "amd64", "arm64"),
+        "macos" => host_arch_tag("Erlang/OTP", "x86_64", "aarch64"),
+        os => anyhow::bail!(
+            "Unsupported operating system for Erlang/OTP: {os}/{}",
+            std::env::consts::ARCH
+        ),
     }
 }
 
@@ -128,9 +131,10 @@ fn ubuntu_release(arch: &str) -> Result<&'static str> {
 
 fn ubuntu_release_from_os(content: &str, arch: &str) -> Result<&'static str> {
     let releases = compatible_ubuntu_builds(arch);
+    let fields = crate::core::env::distro::parse_os_release(content);
     let mapped = map_os_release(
-        &os_release_field(content, "ID"),
-        &os_release_field(content, "VERSION_ID"),
+        fields.get("ID").map_or("", String::as_str),
+        fields.get("VERSION_ID").map_or("", String::as_str),
     );
     anyhow::ensure!(
         releases.contains(&mapped),
@@ -159,7 +163,7 @@ fn index_url_for(arch: &str, ubuntu: Option<&str>) -> Result<String> {
 /// Version index URL for this host.
 #[cfg(test)]
 fn index_url() -> Result<String> {
-    let (arch, _) = host_arch_tokens()?;
+    let arch = host_arch_token()?;
     let ubuntu = (std::env::consts::OS == "linux")
         .then(|| ubuntu_release(arch))
         .transpose()?;
@@ -190,7 +194,7 @@ fn tarball_url_for(arch: &str, ubuntu: Option<&str>, upstream: &str) -> Result<S
 /// Tarball download URL for one resolved version on this host.
 #[cfg(test)]
 fn tarball_url(upstream: &str) -> Result<String> {
-    let (arch, _) = host_arch_tokens()?;
+    let arch = host_arch_token()?;
     let ubuntu = (std::env::consts::OS == "linux")
         .then(|| ubuntu_release(arch))
         .transpose()?;
@@ -319,7 +323,7 @@ impl ErlangManager {
         Self {
             security: super::security::RuntimeSecurity::default(),
             versions_dir: super::DATA_DIR.join("versions/erlang"),
-            client: download_client(),
+            client: download_client().clone(),
         }
     }
 
@@ -356,7 +360,7 @@ impl ErlangManager {
 
     /// List available upstream releases (newest first).
     pub async fn list_available(&self) -> Result<Vec<OtpVersion>> {
-        let (arch, _) = host_arch_tokens()?;
+        let arch = host_arch_token()?;
         let ubuntu = (std::env::consts::OS == "linux")
             .then(|| ubuntu_release(arch))
             .transpose()?;
@@ -365,7 +369,7 @@ impl ErlangManager {
 
     /// Install Erlang/OTP from a publisher prebuilt tarball.
     pub async fn install(&self, version: &str) -> Result<()> {
-        let (arch, _) = host_arch_tokens()?;
+        let arch = host_arch_token()?;
         let ubuntu = (std::env::consts::OS == "linux")
             .then(|| ubuntu_release(arch))
             .transpose()?;
@@ -441,7 +445,7 @@ impl ErlangManager {
         println!("{} Downloading {filename}...", style::informative("→"));
         let downloads = begin_download(&self.versions_dir)?;
         let download_path = downloads.path().join(filename);
-        download_with_progress(self.client, &url, &download_path, &checksum).await?;
+        download_with_progress(&self.client, &url, &download_path, &checksum).await?;
 
         println!("{} Extracting (pure Rust)...", style::informative("→"));
         self.publish_download(&download_path, &url, &version, &entry.version)
@@ -551,14 +555,10 @@ super::common::impl_runtime_common!(ErlangManager);
 /// The staged Linux tree must carry OTP's `Install` script as a regular file
 /// (never a symlink); without it the install can never complete, so fail before publishing.
 fn require_staged_install_script(script: &Path) -> Result<()> {
-    if fs::symlink_metadata(script).is_ok_and(|meta| meta.file_type().is_file()) {
-        Ok(())
-    } else {
-        anyhow::bail!(
-            "Installed Erlang/OTP archive but found no `Install` script inside; \
-             refusing to publish an uncompletable install"
-        )
-    }
+    super::common::require_regular_file(script).context(
+        "Installed Erlang/OTP archive but found no `Install` script inside; \
+         refusing to publish an uncompletable install",
+    )
 }
 
 /// Run OTP's `Install -minimal <dir>` in the published directory. The script
@@ -645,7 +645,7 @@ mod tests {
         let manager = ErlangManager {
             security: super::super::security::RuntimeSecurity::fixture(),
             versions_dir: fixture.versions.clone(),
-            client: download_client(),
+            client: download_client().clone(),
         };
         let interrupted = seed_interrupted_install(&fixture, version).unwrap();
         assert_eq!(manager.list_installed().unwrap(), ["1.0.0"]);
@@ -718,7 +718,7 @@ mod tests {
         let manager = ErlangManager {
             security: super::super::security::RuntimeSecurity::fixture(),
             versions_dir: fixture.versions.clone(),
-            client: download_client(),
+            client: download_client().clone(),
         };
         let version = "27.0.0";
         let path = fixture.versions.join(version);
@@ -907,7 +907,7 @@ mod tests {
         if crate::core::testing::run_isolated_test(NAME) {
             return;
         }
-        let (arch, _) = host_arch_tokens().expect("supported Linux coverage architecture");
+        let arch = host_arch_token().expect("supported Linux coverage architecture");
         for release in ["20.04", "22.04", "24.04", "26.04"] {
             temp_env::with_var(UBUNTU_RELEASE_OVERRIDE_ENV, Some(release), || {
                 assert_eq!(
@@ -996,26 +996,24 @@ mod tests {
     }
 
     #[test]
-    fn host_arch_tokens_name_the_platform() {
-        const EXPECTED: Option<(&str, &str)> =
-            if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
-                Some(("amd64", "amd64"))
-            } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
-                Some(("arm64", "arm64"))
-            } else if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
-                Some(("x86_64", "x86_64"))
-            } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-                Some(("aarch64", "aarch64"))
-            } else {
-                None
-            };
-        let (index, tarball) = host_arch_tokens().expect("host is supported");
+    fn host_arch_token_names_the_platform() {
+        const EXPECTED: Option<&str> = if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+            Some("amd64")
+        } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+            Some("arm64")
+        } else if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
+            Some("x86_64")
+        } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+            Some("aarch64")
+        } else {
+            None
+        };
+        let arch = host_arch_token().expect("host is supported");
         let expected = EXPECTED.expect("unsupported test host");
-        assert_eq!((index, tarball), expected);
-        assert_eq!(index, tarball);
+        assert_eq!(arch, expected);
         match std::env::consts::ARCH {
-            "x86_64" => assert!(index.contains("64") || index.contains("amd")),
-            "aarch64" => assert!(index.contains("arm") || index.contains("aarch")),
+            "x86_64" => assert!(arch.contains("64") || arch.contains("amd")),
+            "aarch64" => assert!(arch.contains("arm") || arch.contains("aarch")),
             arch => panic!("unexpected test host arch: {arch}"),
         }
     }
@@ -1028,7 +1026,7 @@ mod tests {
         let mut manager = ErlangManager {
             security: super::super::security::RuntimeSecurity::fixture(),
             versions_dir: fixture.versions.clone(),
-            client: download_client(),
+            client: download_client().clone(),
         };
         let url = "https://builds.hex.pm/builds/otp/amd64/ubuntu-24.04/OTP-27.0.0.tar.gz";
         assert!(
@@ -1218,7 +1216,7 @@ mod tests {
         let manager = ErlangManager {
             security: crate::runtimes::security::RuntimeSecurity::fixture(),
             versions_dir: versions.path().to_path_buf(),
-            client: Box::leak(Box::new(fixture.client(true)?)),
+            client: fixture.client(true)?,
         };
 
         let listed = manager.list_available().await?;

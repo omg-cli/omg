@@ -4,6 +4,7 @@ use std::fs;
 use std::io::Read;
 use std::path::Path;
 
+#[cfg(test)]
 use ahash::AHashSet;
 use anyhow::{Context, Result};
 
@@ -12,7 +13,7 @@ use crate::runtimes::common::{BudgetedWriter, decode_xz_to};
 
 // Native files are snapshots, not streams. O_NONBLOCK prevents a FIFO open
 // from blocking before the regular-file check; O_NOFOLLOW rejects symlinks.
-pub(super) fn read_native_bytes(path: &Path, limit: u64) -> Result<Vec<u8>> {
+pub(crate) fn read_native_bytes(path: &Path, limit: u64) -> Result<Vec<u8>> {
     use std::os::unix::fs::OpenOptionsExt;
     let mut file = fs::OpenOptions::new()
         .read(true)
@@ -155,6 +156,7 @@ pub(super) fn control_field<'a>(paragraph: &'a str, field: &str) -> Option<&'a s
         .find_map(|(name, value)| name.eq_ignore_ascii_case(field).then(|| value.trim()))
 }
 
+#[cfg(test)]
 pub(super) fn required_control_field<'a>(paragraph: &'a str, field: &str) -> Result<&'a str> {
     control_field(paragraph, field)
         .filter(|value| !value.is_empty())
@@ -175,6 +177,7 @@ pub(super) fn is_scalar_identity_field(name: &str) -> bool {
         .any(|field| name.eq_ignore_ascii_case(field))
 }
 
+#[cfg(test)]
 pub(super) fn validate_deb822_fields(paragraph: &str) -> Result<()> {
     let mut seen = AHashSet::new();
     let mut has_field = false;

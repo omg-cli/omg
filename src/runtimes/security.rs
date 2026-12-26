@@ -391,6 +391,23 @@ impl RuntimeSecurity {
         )
     }
 
+    /// Offload staged tree hashing and advisory review to a blocking thread so
+    /// async callers do not starve Tokio worker threads.
+    pub(crate) async fn prepare_staged_async(
+        &self,
+        runtime: &'static str,
+        version: String,
+        staging: PathBuf,
+        destination: PathBuf,
+    ) -> Result<RuntimeAdmission> {
+        let security = self.clone();
+        tokio::task::spawn_blocking(move || {
+            security.prepare_staged(runtime, &version, &staging, &destination)
+        })
+        .await
+        .context("Runtime advisory review task failed")?
+    }
+
     pub(crate) fn prepare_incremental(
         &self,
         base: &RuntimeAdmission,
@@ -406,6 +423,22 @@ impl RuntimeSecurity {
             self.source.as_ref(),
             Some(&base.record.local_gaps),
         )
+    }
+
+    /// Offload incremental staged tree hashing and advisory review to a
+    /// blocking thread so async callers do not starve Tokio worker threads.
+    pub(crate) async fn prepare_incremental_async(
+        &self,
+        base: RuntimeAdmission,
+        requested: String,
+        staging: PathBuf,
+    ) -> Result<RuntimeAdmission> {
+        let security = self.clone();
+        tokio::task::spawn_blocking(move || {
+            security.prepare_incremental(&base, &requested, &staging)
+        })
+        .await
+        .context("Runtime incremental advisory review task failed")?
     }
 
     #[cfg(test)]
@@ -940,7 +973,7 @@ fn assessments(report: &Envelope) -> Result<Vec<PackageAssessment>> {
     }])
 }
 
-fn fresh(checked: jiff::Timestamp, now: jiff::Timestamp) -> Result<()> {
+pub(super) fn fresh(checked: jiff::Timestamp, now: jiff::Timestamp) -> Result<()> {
     let age = now.as_nanosecond() - checked.as_nanosecond();
     let valid = (0..=i128::from(MAX_AGE_SECONDS) * 1_000_000_000).contains(&age);
     if !valid {
@@ -1541,8 +1574,18 @@ pub(crate) fn file_digest_checked(
     Ok((hex::encode(hasher.finalize()), count))
 }
 
-fn tree_digest(root: &Path) -> Result<String> {
-    use std::os::unix::fs::PermissionsExt as _;
+pub(crate) struct TreeDigestOptions<'a> {
+    pub(crate) max_bytes: u64,
+    pub(crate) max_file_bytes: u64,
+    pub(crate) max_entries: usize,
+    pub(crate) skip_top_level: &'a [&'a str],
+    pub(crate) normalize_npm_receipt: bool,
+}
+
+pub(crate) fn digest_tree_with_options(
+    root: &Path,
+    options: &TreeDigestOptions<'_>,
+) -> Result<String> {
     let metadata = fs::symlink_metadata(root)?;
     ensure!(
         metadata.is_dir() && !metadata.is_symlink(),
@@ -1554,26 +1597,41 @@ fn tree_digest(root: &Path) -> Result<String> {
     let mut bytes = 0_u64;
     let mut entries = 0_usize;
     while let Some(directory) = pending.pop() {
+        ensure!(
+            fs::symlink_metadata(&directory)?.is_dir(),
+            "Runtime advisory tree is not a real directory"
+        );
         for entry in fs::read_dir(directory)? {
             let path = entry?.path();
             let relative = path.strip_prefix(root)?.to_path_buf();
             if relative.components().count() == 1
-                && OWNED_MARKERS.iter().any(|name| relative == Path::new(name))
+                && options
+                    .skip_top_level
+                    .iter()
+                    .any(|name| relative == Path::new(name))
             {
                 continue;
             }
             entries += 1;
             ensure!(
-                entries <= MAX_TREE_ENTRIES,
+                entries <= options.max_entries && pending.len() <= options.max_entries,
                 "Runtime inventory exceeds its entry budget"
             );
             let metadata = fs::symlink_metadata(&path)?;
-            let mode = metadata.permissions().mode() & 0o7777;
+            #[cfg(unix)]
+            let mode = {
+                use std::os::unix::fs::PermissionsExt as _;
+                metadata.permissions().mode() & 0o7777
+            };
+            #[cfg(not(unix))]
+            let mode = 0_u32;
             if metadata.is_dir() {
                 rows.insert(relative, ("directory", mode, String::new(), 0));
                 pending.push(path);
             } else if metadata.is_file() {
-                let (hash, size) = if relative == Path::new(".omg-npm-advisory-review.json") {
+                let (hash, size) = if options.normalize_npm_receipt
+                    && relative == Path::new(".omg-npm-advisory-review.json")
+                {
                     let raw =
                         read_regular(&path, MAX_REPORT)?.context("Missing npm advisory review")?;
                     let mut receipt: serde_json::Value = serde_json::from_slice(&raw)?;
@@ -1592,7 +1650,10 @@ fn tree_digest(root: &Path) -> Result<String> {
                         semantic.len() as u64,
                     )
                 } else {
-                    let limit = MAX_TREE_BYTES.saturating_sub(bytes);
+                    let limit = options
+                        .max_bytes
+                        .saturating_sub(bytes)
+                        .min(options.max_file_bytes);
                     file_digest_checked(&path, limit, Some(&metadata))?
                 };
                 bytes += size;
@@ -1624,23 +1685,27 @@ fn tree_digest(root: &Path) -> Result<String> {
     Ok(hex::encode(Sha256::digest(serde_json::to_vec(&rows)?)))
 }
 
+fn tree_digest(root: &Path) -> Result<String> {
+    digest_tree_with_options(
+        root,
+        &TreeDigestOptions {
+            max_bytes: MAX_TREE_BYTES,
+            max_file_bytes: MAX_TREE_BYTES,
+            max_entries: MAX_TREE_ENTRIES,
+            skip_top_level: OWNED_MARKERS,
+            normalize_npm_receipt: true,
+        },
+    )
+}
+
 fn verify_pi_dependency(tree: &Path) -> Result<()> {
     let bytes = read_regular(&tree.join(".omg-npm-advisory-review.json"), MAX_REPORT)?
         .context("Pi npm advisory receipt is missing; reinstall through reviewed npm")?;
-    let receipt: serde_json::Value = serde_json::from_slice(&bytes)?;
-    let reviewed: jiff::Timestamp = receipt["reviewed_at"]
-        .as_str()
-        .context("Pi npm advisory review has no freshness timestamp")?
-        .parse()?;
-    fresh(reviewed, jiff::Timestamp::now())?;
-    let node_root = PathBuf::from(
-        receipt["node_root"]
-            .as_str()
-            .context("Pi npm advisory review has no managed Node identity")?,
-    );
-    let node_version = receipt["node_version"]
-        .as_str()
-        .context("Pi npm advisory review has no Node version")?;
+    let receipt: super::npm::NpmNodeBindingReceipt = serde_json::from_slice(&bytes)
+        .context("Pi npm advisory review has an invalid or incomplete Node binding")?;
+    receipt.verify_freshness()?;
+    let node_root = &receipt.node_root;
+    let node_version = receipt.node_version.as_str();
     ensure!(
         node_root.is_absolute()
             && node_root.file_name().and_then(|name| name.to_str()) == Some(node_version),
@@ -1650,24 +1715,18 @@ fn verify_pi_dependency(tree: &Path) -> Result<()> {
         .parent()
         .context("Pi npm advisory Node path has no versions directory")?;
     let _node_use_lease = super::common::try_lock_runtime_use(node_versions)?;
-    let _node_admission = admit_installed("node", &node_root, ReviewMode::CachedOnly)?;
-    let node_path = PathBuf::from(
-        receipt["node_path"]
-            .as_str()
-            .context("Pi npm advisory review has no Node executable path")?,
-    );
+    let _node_admission = admit_installed("node", node_root, ReviewMode::CachedOnly)?;
+    let node_path = &receipt.node_path;
     ensure!(
-        node_root.canonicalize()? == node_root
+        node_root.canonicalize()? == *node_root
             && node_path.is_absolute()
-            && node_path.starts_with(&node_root)
-            && node_path == node_root.join("bin/node").canonicalize()?,
+            && node_path.starts_with(node_root)
+            && *node_path == node_root.join("bin/node").canonicalize()?,
         "Pi npm advisory Node executable no longer matches the reviewed canonical path"
     );
-    let expected = receipt["runtime_content_sha256"]
-        .as_str()
-        .context("Pi npm advisory review has no complete Node/npm content identity")?;
+    let expected = receipt.runtime_content_sha256.as_str();
     digest(expected)?;
-    let identity = crate::core::security::npm::manager_identity(&node_root)?;
+    let identity = crate::core::security::npm::manager_identity(node_root)?;
     ensure!(
         hex::encode(Sha256::digest(serde_json::to_vec(&identity)?)) == expected,
         "Pi Node/npm implementation changed since tool review; run explicit omg use pi <version> to re-review its dependencies"
@@ -3356,6 +3415,32 @@ assert len(reviews) == len(set(reviews)) == int(sys.argv[4]), transcript.decode(
             err.to_string()
                 .contains("Failed to remove runtime advisory state")
         );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn prepare_staged_async_and_incremental_async_admit_off_worker_thread() -> Result<()> {
+        let (_owner, root) = node_fixture()?;
+        let staging = tempfile::tempdir()?;
+        fs::create_dir_all(staging.path().join("bin"))?;
+        fs::write(staging.path().join("bin/node"), b"staged node binary")?;
+
+        let security = RuntimeSecurity::fixture();
+        let staged = security
+            .prepare_staged_async(
+                "node",
+                "24.22.3".to_owned(),
+                staging.path().to_path_buf(),
+                root.clone(),
+            )
+            .await?;
+        staged.before_execution(staging.path())?;
+
+        let updated = security
+            .prepare_incremental_async(staged, "24.22.3".to_owned(), staging.path().to_path_buf())
+            .await?;
+        updated.before_execution(staging.path())?;
         Ok(())
     }
 }

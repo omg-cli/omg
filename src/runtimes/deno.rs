@@ -36,7 +36,7 @@ use super::common::{
 pub(crate) struct DenoManager {
     security: super::security::RuntimeSecurity,
     versions_dir: PathBuf,
-    client: &'static reqwest::Client,
+    client: reqwest::Client,
 }
 
 impl DenoManager {
@@ -44,7 +44,7 @@ impl DenoManager {
         Self {
             security: super::security::RuntimeSecurity::default(),
             versions_dir: super::DATA_DIR.join("versions/deno"),
-            client: download_client(),
+            client: download_client().clone(),
         }
     }
 
@@ -53,13 +53,13 @@ impl DenoManager {
         Self {
             security: crate::runtimes::security::RuntimeSecurity::fixture(),
             versions_dir,
-            client: download_client(),
+            client: download_client().clone(),
         }
     }
 
     pub async fn list_available(&self) -> Result<Vec<DenoVersion>> {
         let releases = fetch_github_releases(
-            self.client,
+            &self.client,
             DENO_API_URL,
             DENO_LIST_PER_PAGE,
             DENO_LIST_MAX_PAGES,
@@ -126,7 +126,7 @@ impl DenoManager {
         );
         let download = begin_download(&self.versions_dir)?;
         let download_path = download.path().join(&filename);
-        download_with_progress(self.client, url, &download_path, &checksum).await?;
+        download_with_progress(&self.client, url, &download_path, &checksum).await?;
 
         println!("{} Extracting...", style::informative("→"));
         self.publish_download(&download_path, url, &version).await?;
@@ -200,7 +200,7 @@ impl DenoManager {
         if !crate::runtimes::common::is_partial_version(version) {
             return Ok(version.to_owned());
         }
-        let releases = fetch_github_releases(self.client, DENO_API_URL, 30, 10, |_| false).await?;
+        let releases = fetch_github_releases(&self.client, DENO_API_URL, 30, 10, |_| false).await?;
         let available = parse_deno_versions(releases);
         super::common::resolve_partial_version(&available_version_names(&available), version)
             .with_context(|| format!("No matching stable Deno release found for {version}"))
@@ -365,7 +365,7 @@ mod tests {
         let manager = DenoManager {
             security: super::super::security::RuntimeSecurity::fixture(),
             versions_dir: fixture.versions.clone(),
-            client: download_client(),
+            client: download_client().clone(),
         };
         manager
             .install(version)
@@ -732,7 +732,7 @@ mod tests {
         let manager = DenoManager {
             security: super::super::security::RuntimeSecurity::fixture(),
             versions_dir: versions.path().to_path_buf(),
-            client: Box::leak(Box::new(fixture.client(true)?)),
+            client: fixture.client(true)?,
         };
         assert_eq!(manager.resolve_requested_version("2.1").await?, "2.1.7");
         assert!(manager.resolve_requested_version("9.9").await.is_err());
@@ -904,7 +904,7 @@ mod tests {
         let mut manager = DenoManager {
             security: super::super::security::RuntimeSecurity::fixture(),
             versions_dir: fixture.versions.clone(),
-            client: download_client(),
+            client: download_client().clone(),
         };
         let url = "https://github.com/denoland/deno/releases/download/v2.3.4/deno.zip";
         assert!(

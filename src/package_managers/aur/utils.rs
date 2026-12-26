@@ -353,10 +353,50 @@ fn ensure_lock_owner(actual_uid: u32, expected_uid: u32, original_user: bool) ->
     Ok(())
 }
 
+fn open_private_lockfile(
+    path: &Path,
+    label: &str,
+) -> Result<(std::fs::File, std::fs::Metadata, bool)> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    // open(2): O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC prevents symlink/FIFO
+    // substitution and descriptor leaks across exec (CWE-59, CWE-367).
+    let mut options = std::fs::OpenOptions::new();
+    options
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK | nix::libc::O_CLOEXEC);
+    let (file, created) = match options.create_new(true).open(path) {
+        Ok(file) => (file, true),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            (options.create_new(false).open(path)?, false)
+        }
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("Failed to open {label} {}", path.display()));
+        }
+    };
+    let metadata = file.metadata()?;
+    anyhow::ensure!(
+        metadata.is_file() && metadata.nlink() == 1,
+        "{label} must be a single-link regular file: {}",
+        path.display()
+    );
+    // flock(2) on Linux succeeds on O_RDONLY descriptors; require low 6 mode bits
+    // zero (mode & 0o077 == 0) so other local users cannot open O_RDONLY and DoS builders.
+    anyhow::ensure!(
+        metadata.mode().trailing_zeros() >= 6,
+        "{label} must be private and not group/other writable or readable: {}",
+        path.display()
+    );
+    Ok((file, metadata, created))
+}
+
 pub(in crate::package_managers) fn open_build_lifecycle_lock(
     build_dir: &Path,
 ) -> Result<std::fs::File> {
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::unix::fs::MetadataExt;
 
     let expected_owner = if let Some(user) = original_user() {
         let account = nix::unistd::User::from_name(&user)?
@@ -373,79 +413,24 @@ pub(in crate::package_managers) fn open_build_lifecycle_lock(
         .parent()
         .context("AUR build directory has no parent")?;
     create_dir_as_user_sync(parent)?;
-    // open(2): O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC prevents symlink/FIFO
-    // substitution and descriptor leaks across exec (CWE-59, CWE-367).
-    let mut options = std::fs::OpenOptions::new();
-    options
-        .read(true)
-        .write(true)
-        .mode(0o600)
-        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK | nix::libc::O_CLOEXEC);
-    let (file, created) = match options.create_new(true).open(&lock_path) {
-        Ok(file) => (file, true),
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-            (options.create_new(false).open(&lock_path)?, false)
-        }
-        Err(error) => {
-            return Err(error).with_context(|| {
-                format!("Failed to open AUR lifecycle lock {}", lock_path.display())
-            });
-        }
-    };
-    let mut metadata = file.metadata()?;
-    anyhow::ensure!(
-        metadata.is_file() && metadata.nlink() == 1,
-        "AUR lifecycle lock must be a single-link regular file"
-    );
+    let (file, mut metadata, created) = open_private_lockfile(&lock_path, "AUR lifecycle lock")?;
     if created && let Some((uid, gid)) = expected_owner {
         nix::unistd::fchown(&file, Some(uid), Some(gid))
             .context("Failed to set AUR lifecycle lock ownership")?;
         metadata = file.metadata()?;
     }
     ensure_lock_owner(metadata.uid(), expected_uid, expected_owner.is_some())?;
-    // flock(2) on Linux succeeds on O_RDONLY descriptors; require low 6 mode bits
-    // zero (mode & 0o077 == 0) so other local users cannot open O_RDONLY and DoS builders.
-    anyhow::ensure!(
-        metadata.mode().trailing_zeros() >= 6,
-        "AUR lifecycle lock must not be group/other accessible: {}",
-        lock_path.display()
-    );
     Ok(file)
 }
 
 /// Open an effective-user-owned coordination inode with no group/other access.
 pub(in crate::package_managers) fn open_effective_user_lock(path: &Path) -> Result<std::fs::File> {
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::unix::fs::MetadataExt;
 
-    // open(2): O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC prevents symlink/FIFO
-    // substitution and descriptor leaks across exec (CWE-59, CWE-367).
-    let mut options = std::fs::OpenOptions::new();
-    options
-        .read(true)
-        .write(true)
-        .mode(0o600)
-        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK | nix::libc::O_CLOEXEC);
-    let file = match options.create_new(true).open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-            options.create_new(false).open(path)?
-        }
-        Err(error) => {
-            return Err(error)
-                .with_context(|| format!("Failed to open AUR lock {}", path.display()));
-        }
-    };
-    let metadata = file.metadata()?;
+    let (file, metadata, _created) = open_private_lockfile(path, "AUR lock")?;
     anyhow::ensure!(
-        metadata.is_file() && metadata.nlink() == 1,
-        "AUR lock must be a single-link regular file: {}",
-        path.display()
-    );
-    // flock(2) on Linux succeeds on O_RDONLY descriptors; require low 6 mode bits
-    // zero (mode & 0o077 == 0) so other local users cannot open O_RDONLY and DoS builders.
-    anyhow::ensure!(
-        metadata.uid() == nix::unistd::geteuid().as_raw() && metadata.mode().trailing_zeros() >= 6,
-        "AUR lock must be owned by the effective user and not group/other writable or readable: {}",
+        metadata.uid() == nix::unistd::geteuid().as_raw(),
+        "AUR lock must be owned by the effective user: {}",
         path.display()
     );
     Ok(file)

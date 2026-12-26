@@ -78,25 +78,6 @@ pub struct PkgBuild {
     pub validpgpkeys: Vec<String>,
 }
 
-impl Default for PkgBuild {
-    fn default() -> Self {
-        Self {
-            name: String::new(),
-            version: super::types::zero_version(),
-            release: String::new(),
-            description: String::new(),
-            url: String::new(),
-            license: Vec::new(),
-            depends: Vec::new(),
-            makedepends: Vec::new(),
-            checkdepends: Vec::new(),
-            sources: Vec::new(),
-            sha256sums: Vec::new(),
-            validpgpkeys: Vec::new(),
-        }
-    }
-}
-
 fn strip_inline_comment(line: &str) -> &str {
     strip_comment_with_quote(line, None)
 }
@@ -137,8 +118,8 @@ fn is_variable_name(key: &str) -> bool {
     let mut bytes = key.bytes();
     bytes
         .next()
-        .is_some_and(|byte| byte == b'_' || byte.is_ascii_lowercase())
-        && bytes.all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
+        .is_some_and(|byte| byte == b'_' || byte.is_ascii_alphabetic())
+        && bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
 }
 
 fn strip_outer_quotes(value: &str) -> &str {
@@ -169,7 +150,7 @@ fn is_function_name(value: &str) -> bool {
 }
 
 /// Quote-, comment-, and brace-aware check for Bash / `PKGBUILD(5)` function headers.
-pub(crate) fn function_declaration(line: &str) -> bool {
+fn function_declaration(line: &str) -> bool {
     let line = strip_inline_comment(line).trim();
     if let Some(rest) = line.strip_prefix("function")
         && rest.starts_with(char::is_whitespace)
@@ -453,10 +434,11 @@ impl PkgBuild {
             "unterminated function body in PKGBUILD"
         );
 
-        // Sort substitution sources once, longest first, so shorter variable
-        // names cannot partially replace longer names.
+        // Sort substitution sources once, longest first (and lexicographically
+        // for equal-length keys) so shorter variable names cannot partially
+        // replace longer names and expansion order is deterministic.
         let mut substitutions: Vec<_> = vars.iter().collect();
-        substitutions.sort_by_key(|(key, _)| std::cmp::Reverse(key.len()));
+        substitutions.sort_by(|(a, _), (b, _)| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
         let substitution_index = SubstitutionIndex::new(&substitutions);
         let substitute = |val: &str| -> Result<String> {
             let mut result = val.to_string();
@@ -978,5 +960,36 @@ mod tests {
 
         assert_eq!(package.description, "hello world");
         assert_eq!(package.url, "https://example.test/demo-1.0");
+    }
+
+    #[test]
+    fn equal_length_chained_variables_expand_deterministically() {
+        let content = "aaa=\"$bbb\"\nbbb=\"1.0\"\npkgdesc=\"$aaa\"\n";
+        for _ in 0..16 {
+            let package = PkgBuild::parse_content(content).expect("deterministic substitution");
+            assert_eq!(package.description, "1.0");
+        }
+    }
+
+    #[test]
+    fn uppercase_and_mixed_case_variables_are_expanded() {
+        let package = PkgBuild::parse_content(
+            r#"
+                _PKGNAME=demo
+                COMMIT=abc123
+                Real_Version=2.4.0
+                pkgname="$_PKGNAME"
+                pkgver="$Real_Version"
+                pkgrel=1
+                url="https://example.test/${_PKGNAME}/${COMMIT}"
+                source=("${_PKGNAME}-${Real_Version}.tar.gz")
+            "#,
+        )
+        .expect("uppercase helper variables should parse and expand");
+
+        assert_eq!(package.name, "demo");
+        assert_eq!(package.version.to_string(), "2.4.0");
+        assert_eq!(package.url, "https://example.test/demo/abc123");
+        assert_eq!(package.sources, ["demo-2.4.0.tar.gz"]);
     }
 }

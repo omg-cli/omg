@@ -17,10 +17,45 @@ use crate::package_managers::types::{
 
 static CACHE_EPOCH: AtomicU64 = AtomicU64::new(0);
 
-struct CachedAlpm {
+pub(crate) struct EpochValidatedAlpm {
     handle: Alpm,
-    software_epoch: u64,
     disk_epoch: pacman_db::AlpmCatalogEpoch,
+}
+
+impl EpochValidatedAlpm {
+    pub(crate) fn load_stable(context: &'static str) -> Result<Self> {
+        let (handle, disk_epoch) = pacman_db::AlpmCatalogEpoch::load_stable(
+            pacman_db::AlpmCatalogEpoch::observe,
+            create_alpm_handle,
+        )
+        .context(context)?;
+        Ok(Self { handle, disk_epoch })
+    }
+
+    pub(crate) fn handle(&self) -> &Alpm {
+        &self.handle
+    }
+
+    pub(crate) fn refresh_if_changed(&mut self, context: &'static str) -> Result<()> {
+        let disk_now = pacman_db::AlpmCatalogEpoch::observe()
+            .context("Failed to observe ALPM catalog epoch")?;
+        if disk_now != self.disk_epoch {
+            *self = Self::load_stable(context)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn with_stable_read<R>(&self, f: impl FnOnce(&Alpm) -> Result<R>) -> Result<R> {
+        let result = f(&self.handle)?;
+        self.disk_epoch
+            .ensure_unchanged(pacman_db::AlpmCatalogEpoch::observe()?)?;
+        Ok(result)
+    }
+}
+
+struct CachedAlpm {
+    validated: EpochValidatedAlpm,
+    software_epoch: u64,
 }
 
 thread_local! {
@@ -180,21 +215,16 @@ fn refresh_cached_handle(cached: &mut Option<CachedAlpm>, current_software: u64)
         cached_alpm_is_reusable(
             loaded.software_epoch,
             current_software,
-            loaded.disk_epoch,
+            loaded.validated.disk_epoch,
             disk_now,
         )
     }) {
         return Ok(());
     }
-    let (handle, disk_epoch) = pacman_db::AlpmCatalogEpoch::load_stable(
-        pacman_db::AlpmCatalogEpoch::observe,
-        create_alpm_handle,
-    )
-    .context("Failed to load a stable ALPM handle")?;
+    let validated = EpochValidatedAlpm::load_stable("Failed to load a stable ALPM handle")?;
     *cached = Some(CachedAlpm {
-        handle,
+        validated,
         software_epoch: current_software,
-        disk_epoch,
     });
     Ok(())
 }
@@ -204,17 +234,11 @@ pub fn with_handle<F, R>(f: F) -> Result<R>
 where
     F: FnOnce(&Alpm) -> Result<R>,
 {
-    with_cached_handle(|cached| f(&cached.handle))
+    with_cached_handle(|cached| f(cached.validated.handle()))
 }
 
 pub(crate) fn with_stable_handle<R>(f: impl FnOnce(&Alpm) -> Result<R>) -> Result<R> {
-    with_cached_handle(|cached| {
-        let result = f(&cached.handle)?;
-        cached
-            .disk_epoch
-            .ensure_unchanged(pacman_db::AlpmCatalogEpoch::observe()?)?;
-        Ok(result)
-    })
+    with_cached_handle(|cached| cached.validated.with_stable_read(f))
 }
 
 fn with_cached_handle<R>(f: impl FnOnce(&CachedAlpm) -> Result<R>) -> Result<R> {
@@ -327,19 +351,23 @@ pub fn get_package_info(name: &str) -> Result<Option<PackageInfo>> {
 pub fn security_inventory() -> Result<Vec<crate::package_managers::types::SecurityPackage>> {
     with_stable_handle(|handle| {
         let packages = validated_local_pkgs(handle)?;
-        let local = pacman_db::parse_local_db(&paths::pacman_local_dir_result()?)?;
+        let local_entries = pacman_db::list_local_cached()?;
         anyhow::ensure!(
-            packages.len() == local.len(),
+            packages.len() == local_entries.len(),
             "Native ALPM inventory is incomplete"
         );
+        let local: ahash::AHashMap<&str, &crate::package_managers::types::Version> = local_entries
+            .iter()
+            .map(|entry| (entry.name.as_str(), &entry.version))
+            .collect();
         packages
             .iter()
             .map(|package| {
                 let name = package.name().to_owned();
                 let version = package.version().to_string();
                 anyhow::ensure!(
-                    local.get(&name).is_some_and(|entry| {
-                        entry.version.to_string() == version.strip_prefix("0:").unwrap_or(&version)
+                    local.get(name.as_str()).is_some_and(|expected| {
+                        parse_version(&version).as_ref() == Some(*expected)
                     }),
                     "Native ALPM inventory disagrees with local metadata for '{name}'"
                 );
@@ -1880,6 +1908,71 @@ mod tests {
                     list_explicit_with_cache(Err(anyhow::anyhow!("simulated local cache error")))
                         .expect("fallback to native libalpm");
                 assert_eq!(explicit, vec!["pacman"]);
+            },
+        );
+    }
+
+    #[test]
+    fn security_inventory_accepts_epoch_zero_versions_and_uses_cached_local_db() {
+        with_private_alpm(
+            concat!(
+                "package_managers::alpm_direct::tests::",
+                stringify!(security_inventory_accepts_epoch_zero_versions_and_uses_cached_local_db)
+            ),
+            || {
+                let local = paths::pacman_db_dir_result().unwrap().join("local");
+                let desc = local.join("pacman-1.0-1/desc");
+                let original = std::fs::read_to_string(&desc).unwrap();
+                std::fs::write(&desc, original.replace("1.0-1", "0:1.0-1")).unwrap();
+                clear_alpm_cache();
+                pacman_db::invalidate_caches().unwrap();
+
+                let inventory = security_inventory().expect("epoch-0 version should match");
+                assert_eq!(inventory.len(), 1);
+                assert_eq!(inventory[0].name, "pacman");
+                assert_eq!(inventory[0].version, "0:1.0-1");
+            },
+        );
+    }
+
+    #[test]
+    fn epoch_validated_alpm_refreshes_when_catalog_changes() {
+        with_private_alpm(
+            concat!(
+                "package_managers::alpm_direct::tests::",
+                stringify!(epoch_validated_alpm_refreshes_when_catalog_changes)
+            ),
+            || {
+                let mut validated =
+                    EpochValidatedAlpm::load_stable("load private fixture").unwrap();
+                assert_eq!(
+                    validated
+                        .with_stable_read(|handle| Ok(handle.localdb().pkgs().len()))
+                        .unwrap(),
+                    1
+                );
+                validated
+                    .refresh_if_changed("refresh unchanged fixture")
+                    .unwrap();
+
+                let local = paths::pacman_db_dir_result().unwrap().join("local");
+                let extra = local.join("extra-pkg-1.0-1");
+                std::fs::create_dir(&extra).unwrap();
+                std::fs::write(
+                    extra.join("desc"),
+                    "%NAME%\nextra-pkg\n\n%VERSION%\n1.0-1\n\n%ARCH%\nx86_64\n\n%REASON%\n0\n",
+                )
+                .unwrap();
+
+                validated
+                    .refresh_if_changed("refresh changed fixture")
+                    .unwrap();
+                assert_eq!(
+                    validated
+                        .with_stable_read(|handle| Ok(handle.localdb().pkgs().len()))
+                        .unwrap(),
+                    2
+                );
             },
         );
     }

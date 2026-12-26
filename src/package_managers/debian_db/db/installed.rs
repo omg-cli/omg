@@ -3,12 +3,11 @@
 use ahash::{AHashMap, AHashSet};
 use anyhow::{Context, Result};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, RwLock};
 
 use super::native::read_native_text;
 use super::status::{parse_security_inventory, read_auto_installed_names};
-use super::{CACHE_TTL_SECS, DpkgFileIdentity, debian_arch, is_access_expired, unix_now_secs};
+use super::{CACHE_TTL_SECS, DpkgFileIdentity, debian_arch};
 
 const STATUS_PATH: &str = "/var/lib/dpkg/status";
 const EXTENDED_STATES_PATH: &str = "/var/lib/apt/extended_states";
@@ -62,13 +61,9 @@ struct DpkgStatusCache {
     selector_index: AHashMap<String, usize>,
     /// O(1) fallback index for `:any` queries targeting foreign-only packages.
     foreign_any_index: AHashMap<String, usize>,
-    status_mtime: std::time::SystemTime,
-    extended_states_mtime: Option<std::time::SystemTime>,
     status_identity: Option<DpkgFileIdentity>,
     extended_states_identity: Option<DpkgFileIdentity>,
     loaded_at: Option<std::time::Instant>,
-    /// Publication time for TTL eviction; cache hits do not extend its age.
-    last_accessed: AtomicU64,
 }
 
 impl Default for DpkgStatusCache {
@@ -78,12 +73,9 @@ impl Default for DpkgStatusCache {
             installed_set: Arc::new(AHashSet::new()),
             selector_index: AHashMap::new(),
             foreign_any_index: AHashMap::new(),
-            status_mtime: std::time::UNIX_EPOCH,
-            extended_states_mtime: None,
             status_identity: None,
             extended_states_identity: None,
             loaded_at: None,
-            last_accessed: AtomicU64::new(0),
         }
     }
 }
@@ -136,30 +128,17 @@ fn lookup_installed_index(
     }
 }
 
-fn installed_cache_is_current(
-    cache: &DpkgStatusCache,
-    status_mtime: std::time::SystemTime,
-    extended_states_mtime: Option<std::time::SystemTime>,
-) -> bool {
-    !cache.packages.is_empty()
-        && cache.status_mtime == status_mtime
-        && cache.extended_states_mtime == extended_states_mtime
-        && cache
-            .loaded_at
-            .is_some_and(|loaded| loaded.elapsed().as_secs() <= CACHE_TTL_SECS)
-}
-
 fn installed_cache_matches_sources(
     cache: &DpkgStatusCache,
     status: DpkgFileIdentity,
     extended_states: Option<DpkgFileIdentity>,
 ) -> bool {
-    installed_cache_is_current(
-        cache,
-        status.modified,
-        extended_states.map(|file| file.modified),
-    ) && cache.status_identity == Some(status)
+    !cache.packages.is_empty()
+        && cache.status_identity == Some(status)
         && cache.extended_states_identity == extended_states
+        && cache
+            .loaded_at
+            .is_some_and(|loaded| loaded.elapsed().as_secs() <= CACHE_TTL_SECS)
 }
 
 pub fn list_installed_fast() -> Result<Vec<DpkgPackageEntry>> {
@@ -206,8 +185,6 @@ fn read_snapshot<T>(
 ) -> Result<T> {
     let status_identity = DpkgFileIdentity::read_status(status_path)?;
     let extended_states_identity = DpkgFileIdentity::read(extended_states_path)?;
-    let status_mtime = status_identity.modified;
-    let extended_states_mtime = extended_states_identity.map(|file| file.modified);
 
     // Hits take only the read lock and never extend the snapshot's lifetime.
     {
@@ -255,23 +232,13 @@ fn read_snapshot<T>(
     let (selector_index, foreign_any_index) = build_selector_index(&packages);
     let packages = Arc::from(packages);
     let mut cache = crate::core::sync::write_cache(&DPKG_STATUS_CACHE);
-    // Clear stale entries when the TTL safety net has lapsed so the
-    // unbounded-growth protection still applies on refresh paths.
-    if is_access_expired(cache.last_accessed.load(Ordering::Relaxed)) {
-        *cache = DpkgStatusCache::default();
-    }
     cache.packages = packages;
     cache.installed_set = Arc::new(installed_set);
     cache.selector_index = selector_index;
     cache.foreign_any_index = foreign_any_index;
-    cache.status_mtime = status_mtime;
-    cache.extended_states_mtime = extended_states_mtime;
     cache.status_identity = Some(status_identity);
     cache.extended_states_identity = extended_states_identity;
     cache.loaded_at = Some(std::time::Instant::now());
-    cache
-        .last_accessed
-        .store(unix_now_secs(), Ordering::Relaxed);
     Ok(select(&cache))
 }
 
@@ -389,10 +356,30 @@ pub fn get_counts_fast() -> Result<(usize, usize, usize, usize)> {
 mod tests {
     use super::*;
 
+    fn fixture_identity(secs: u64) -> DpkgFileIdentity {
+        let modified = std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs);
+        DpkgFileIdentity {
+            stamp: crate::package_managers::types::FileStamp {
+                #[cfg(unix)]
+                device: 1,
+                #[cfg(unix)]
+                inode: 2,
+                size: 100,
+                #[cfg(unix)]
+                modified: (secs as i64, 0),
+                #[cfg(not(unix))]
+                modified: Some(modified),
+                #[cfg(unix)]
+                changed: (secs as i64, 0),
+            },
+            modified,
+        }
+    }
+
     #[test]
     fn installed_cache_rejects_changed_dpkg_source_mtimes() {
-        let cached_mtime = std::time::UNIX_EPOCH + std::time::Duration::from_secs(10);
-        let current_mtime = std::time::UNIX_EPOCH + std::time::Duration::from_secs(11);
+        let cached_identity = fixture_identity(10);
+        let current_identity = fixture_identity(11);
         let cache = DpkgStatusCache {
             packages: vec![DpkgPackageEntry {
                 name: "curl".to_string(),
@@ -402,18 +389,26 @@ mod tests {
                 is_explicit: true,
             }]
             .into(),
-            status_mtime: cached_mtime,
-            last_accessed: AtomicU64::new(unix_now_secs()),
+            status_identity: Some(cached_identity),
             loaded_at: Some(std::time::Instant::now()),
             ..DpkgStatusCache::default()
         };
 
-        assert!(installed_cache_is_current(&cache, cached_mtime, None));
-        assert!(!installed_cache_is_current(&cache, current_mtime, None));
+        assert!(installed_cache_matches_sources(
+            &cache,
+            cached_identity,
+            None
+        ));
+        assert!(!installed_cache_matches_sources(
+            &cache,
+            current_identity,
+            None
+        ));
     }
 
     #[test]
     fn installed_snapshot_lifetime_cannot_be_extended_by_hot_accesses() {
+        let identity = fixture_identity(10);
         let mut cache = DpkgStatusCache {
             packages: vec![DpkgPackageEntry {
                 name: "fixture".into(),
@@ -423,6 +418,7 @@ mod tests {
                 is_explicit: true,
             }]
             .into(),
+            status_identity: Some(identity),
             loaded_at: Some(
                 std::time::Instant::now()
                     .checked_sub(std::time::Duration::from_secs(CACHE_TTL_SECS + 1))
@@ -430,18 +426,9 @@ mod tests {
             ),
             ..DpkgStatusCache::default()
         };
-        for _ in 0..20 {
-            cache
-                .last_accessed
-                .store(unix_now_secs(), Ordering::Relaxed);
-            assert!(!installed_cache_is_current(
-                &cache,
-                cache.status_mtime,
-                None
-            ));
-        }
+        assert!(!installed_cache_matches_sources(&cache, identity, None));
         cache.loaded_at = Some(std::time::Instant::now());
-        assert!(installed_cache_is_current(&cache, cache.status_mtime, None));
+        assert!(installed_cache_matches_sources(&cache, identity, None));
     }
 
     #[test]

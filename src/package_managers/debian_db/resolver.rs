@@ -178,12 +178,13 @@ impl DependencyResolver {
     /// Uses parallel resolution for multiple independent packages
     pub fn resolve(&mut self) -> Result<ResolutionResult> {
         use rayon::prelude::*;
-        use rustc_hash::FxHashSet;
+        use rustc_hash::{FxHashMap, FxHashSet};
 
         let mut to_install = Vec::new();
         let mut to_upgrade = Vec::new();
         let mut download_size = 0u64;
         let mut installed_size = 0u64;
+        let mut parsed_deps: FxHashMap<String, Vec<Dependency>> = FxHashMap::default();
 
         // Process each selected package
         let selected: Vec<_> = self.selected.iter().cloned().collect();
@@ -198,36 +199,51 @@ impl DependencyResolver {
                 .map(|pkg_name| {
                     let mut local_visited = FxHashSet::default();
                     let mut local_to_install = Vec::new();
+                    let mut local_parsed_deps = FxHashMap::default();
 
-                    self.resolve_package(pkg_name, &mut local_visited, &mut local_to_install)?;
-                    Ok::<_, anyhow::Error>(local_to_install)
+                    self.resolve_package(
+                        pkg_name,
+                        &mut local_visited,
+                        &mut local_to_install,
+                        &mut local_parsed_deps,
+                    )?;
+                    Ok::<_, anyhow::Error>((local_to_install, local_parsed_deps))
                 })
                 .collect();
 
             // Merge results (deduplicate packages).
             let mut seen = FxHashSet::default();
             for result in parallel_results {
-                for pkg in result? {
+                let (local_to_install, local_parsed_deps) = result?;
+                for pkg in local_to_install {
                     if seen.insert(pkg.clone()) {
                         to_install.push(pkg);
                     }
+                }
+                for (name, deps) in local_parsed_deps {
+                    parsed_deps.entry(name).or_insert(deps);
                 }
             }
         } else {
             // Single package: use sequential resolution (no overhead).
             let mut local_visited = FxHashSet::default();
             for pkg_name in selected {
-                self.resolve_package(&pkg_name, &mut local_visited, &mut to_install)?;
+                self.resolve_package(
+                    &pkg_name,
+                    &mut local_visited,
+                    &mut to_install,
+                    &mut parsed_deps,
+                )?;
             }
         }
 
         // The shared read-only resolver cannot mutate `dep_graph`; record
         // edges once after either collection strategy completes.
-        self.record_dependency_edges(&to_install)?;
+        self.record_dependency_edges(&to_install, &parsed_deps);
 
         // Topologically sort the install order
         let sorted = self.topological_sort(&to_install);
-        self.validate_projected_dependencies(&sorted)?;
+        self.validate_projected_dependencies(&sorted, &parsed_deps)?;
 
         let mut final_install = Vec::with_capacity(sorted.len());
         for name in sorted {
@@ -267,6 +283,7 @@ impl DependencyResolver {
         name: &str,
         visited: &mut rustc_hash::FxHashSet<String>,
         to_install: &mut Vec<String>,
+        parsed_deps: &mut rustc_hash::FxHashMap<String, Vec<Dependency>>,
     ) -> Result<()> {
         let mut stack = vec![(name.to_string(), false)];
         while let Some((package_name, expanded)) = stack.pop() {
@@ -292,11 +309,22 @@ impl DependencyResolver {
             );
             stack.push((package_name.clone(), true));
 
-            for raw in package.depends.iter().rev() {
-                let dependency = parse_dependency(raw).with_context(|| {
-                    format!("Invalid dependency '{raw}' for package '{package_name}'")
-                })?;
-                match self.resolve_dependency_target(&dependency, &package.architecture) {
+            if !parsed_deps.contains_key(&package_name) {
+                let deps = package
+                    .depends
+                    .iter()
+                    .map(|raw| {
+                        parse_dependency(raw).with_context(|| {
+                            format!("Invalid dependency '{raw}' for package '{package_name}'")
+                        })
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                parsed_deps.insert(package_name.clone(), deps);
+            }
+
+            let deps = &parsed_deps[&package_name];
+            for (raw, dependency) in package.depends.iter().zip(deps.iter()).rev() {
+                match self.resolve_dependency_target(dependency, &package.architecture) {
                     Ok(Some(name)) => stack.push((name, false)),
                     Ok(None) => {}
                     Err(error) => {
@@ -319,27 +347,29 @@ impl DependencyResolver {
     }
 
     /// Populate dependency edges for a fully resolved package closure.
-    fn record_dependency_edges(&mut self, packages: &[String]) -> Result<()> {
+    fn record_dependency_edges(
+        &mut self,
+        packages: &[String],
+        parsed_deps: &rustc_hash::FxHashMap<String, Vec<Dependency>>,
+    ) {
         for name in packages {
             if self.dep_graph.contains_key(name) {
                 continue;
             }
             if let Some(pkg) = self.available.get(name) {
                 let mut dependencies = HashSet::new();
-                for raw in &pkg.depends {
-                    let dependency = parse_dependency(raw).with_context(|| {
-                        format!("Invalid dependency '{raw}' for package '{name}'")
-                    })?;
-                    if let Some(DependencyTarget::Available(dep_name)) =
-                        self.dependency_target(&dependency, &pkg.architecture)
-                    {
-                        dependencies.insert(dep_name);
+                if let Some(parsed) = parsed_deps.get(name) {
+                    for dependency in parsed {
+                        if let Some(DependencyTarget::Available(dep_name)) =
+                            self.dependency_target(dependency, &pkg.architecture)
+                        {
+                            dependencies.insert(dep_name);
+                        }
                     }
                 }
                 self.dep_graph.insert(name.clone(), dependencies);
             }
         }
-        Ok(())
     }
 
     /// Resolve one dependency to the available package that should be added
@@ -458,7 +488,11 @@ impl DependencyResolver {
     /// will leave installed. This prevents one requested upgrade from
     /// invalidating a dependency that was satisfied by the pre-transaction
     /// installed state during the initial walk.
-    fn validate_projected_dependencies(&self, packages: &[String]) -> Result<()> {
+    fn validate_projected_dependencies(
+        &self,
+        packages: &[String],
+        parsed_deps: &rustc_hash::FxHashMap<String, Vec<Dependency>>,
+    ) -> Result<()> {
         let mut projected = self.installed.clone();
         let mut projected_all = self.installed_all.clone();
         for name in packages {
@@ -476,10 +510,11 @@ impl DependencyResolver {
             let Some(package) = self.available.get(name) else {
                 continue;
             };
-            for raw in &package.depends {
-                let dependency = parse_dependency(raw)
-                    .with_context(|| format!("Invalid dependency '{raw}' for package '{name}'"))?;
-                let satisfied = std::iter::once(&dependency)
+            let Some(parsed) = parsed_deps.get(name) else {
+                continue;
+            };
+            for (raw, dependency) in package.depends.iter().zip(parsed.iter()) {
+                let satisfied = std::iter::once(dependency)
                     .chain(dependency.alternatives.iter())
                     .any(|candidate| {
                         let (primary, all_fallback) =

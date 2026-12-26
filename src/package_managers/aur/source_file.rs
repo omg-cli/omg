@@ -1,4 +1,4 @@
-use std::fs::OpenOptions;
+use std::fs::{File, OpenOptions};
 use std::io::Read;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
@@ -8,25 +8,46 @@ use anyhow::{Context, Result};
 
 pub(crate) const MAX_SOURCE_FILE_BYTES: u64 = 16 * 1024 * 1024;
 
-pub(crate) fn read_regular(path: &Path) -> Result<Vec<u8>> {
+/// Open an existing regular file without following symlinks or blocking on FIFOs.
+///
+/// Preserves raw `std::io::Error` on `open` failure (such as `NotFound`) and
+/// returns `ErrorKind::IsADirectory` when `path` is a directory.
+pub(crate) fn open_regular_nofollow(path: &Path, label: &str) -> Result<(File, std::fs::Metadata)> {
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
         .open(path)?;
     let metadata = file.metadata()?;
-    anyhow::ensure!(metadata.is_file(), "AUR source must be a regular file");
-    anyhow::ensure!(
-        metadata.len() <= MAX_SOURCE_FILE_BYTES,
-        "AUR source file exceeds limit"
-    );
+    if metadata.is_dir() {
+        return Err(std::io::Error::from(std::io::ErrorKind::IsADirectory).into());
+    }
+    anyhow::ensure!(metadata.is_file(), "{label} must be a regular file");
+    Ok((file, metadata))
+}
+
+/// Read an existing regular file up to `max_bytes` without following symlinks or blocking on FIFOs.
+pub(crate) fn read_regular_bounded(
+    path: &Path,
+    max_bytes: u64,
+    label: &str,
+    size_limit_error: &str,
+) -> Result<Vec<u8>> {
+    let (file, metadata) = open_regular_nofollow(path, label)?;
+    anyhow::ensure!(metadata.len() <= max_bytes, "{size_limit_error}");
     let mut bytes = Vec::with_capacity(usize::try_from(metadata.len()).unwrap_or(0));
-    file.take(MAX_SOURCE_FILE_BYTES + 1)
+    file.take(max_bytes.saturating_add(1))
         .read_to_end(&mut bytes)?;
-    anyhow::ensure!(
-        bytes.len() as u64 <= MAX_SOURCE_FILE_BYTES,
-        "AUR source file exceeds limit"
-    );
+    anyhow::ensure!(bytes.len() as u64 <= max_bytes, "{size_limit_error}");
     Ok(bytes)
+}
+
+pub(crate) fn read_regular(path: &Path) -> Result<Vec<u8>> {
+    read_regular_bounded(
+        path,
+        MAX_SOURCE_FILE_BYTES,
+        "AUR source",
+        "AUR source file exceeds limit",
+    )
 }
 
 pub(crate) fn read_srcinfo(directory: &Path) -> Result<Option<SourceInfoV1>> {
@@ -76,9 +97,25 @@ mod tests {
         let error =
             read_regular(&fifo).expect_err("nonblocking FIFO admission must refuse before reading");
         assert!(error.to_string().contains("regular file"));
+        let dir_err = read_regular(directory.path()).expect_err("directories are not source files");
+        assert_eq!(
+            dir_err
+                .downcast_ref::<std::io::Error>()
+                .map(std::io::Error::kind),
+            Some(std::io::ErrorKind::IsADirectory)
+        );
+        let (_, meta) =
+            open_regular_nofollow(&file, "AUR source").expect("open regular file directly");
+        assert_eq!(meta.len(), 6);
+        assert_eq!(
+            read_regular_bounded(&file, 6, "AUR source", "too big").expect("bounded read"),
+            b"source"
+        );
         assert!(
-            read_regular(directory.path()).is_err(),
-            "directories are not source files"
+            read_regular_bounded(&file, 5, "AUR source", "too big")
+                .expect_err("bounded read over limit")
+                .to_string()
+                .contains("too big")
         );
         let file_handle = OpenOptions::new()
             .write(true)

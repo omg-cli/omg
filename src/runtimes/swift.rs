@@ -91,7 +91,7 @@ pub(crate) struct SwiftManager {
     security: super::security::RuntimeSecurity,
     versions_dir: PathBuf,
     keyring_path: PathBuf,
-    client: &'static reqwest::Client,
+    client: reqwest::Client,
 }
 
 /// Map `/etc/os-release` identity to a Swift.org Ubuntu build. Swift.org only
@@ -262,7 +262,7 @@ impl SwiftManager {
             security: super::security::RuntimeSecurity::default(),
             versions_dir: super::DATA_DIR.join("versions/swift"),
             keyring_path: super::DATA_DIR.join("swift/all-keys.asc"),
-            client: download_client(),
+            client: download_client().clone(),
         }
     }
 
@@ -272,14 +272,14 @@ impl SwiftManager {
             security: crate::runtimes::security::RuntimeSecurity::fixture(),
             versions_dir,
             keyring_path,
-            client: download_client(),
+            client: download_client().clone(),
         }
     }
 
     /// List available stable upstream releases (newest first).
     pub async fn list_available(&self) -> Result<Vec<SwiftVersion>> {
         let releases = fetch_github_releases(
-            self.client,
+            &self.client,
             SWIFT_RELEASES_URL,
             SWIFT_LIST_PER_PAGE,
             SWIFT_LIST_MAX_PAGES,
@@ -294,7 +294,7 @@ impl SwiftManager {
     /// stopping pagination on the first page that contains `version`.
     async fn ensure_known_version(&self, version: &str) -> Result<()> {
         let releases = fetch_github_releases(
-            self.client,
+            &self.client,
             SWIFT_RELEASES_URL,
             SWIFT_LIST_PER_PAGE,
             SWIFT_LIST_MAX_PAGES,
@@ -380,6 +380,8 @@ impl SwiftManager {
     /// Install the Swift toolchain from an official Swift.org tarball after
     /// fail-closed GPG verification.
     pub async fn install(&self, version: &str) -> Result<()> {
+        let ubuntu = ubuntu_release()?;
+        let arch_suffix = host_arch_suffix()?;
         let version = normalize_version(version);
         // Resolve `latest` or partial requests in a single paginated fetch and
         // record whether the version was already confirmed upstream.
@@ -417,8 +419,6 @@ impl SwiftManager {
         self.confirm_install_version(&version, version_confirmed)
             .await?;
 
-        let ubuntu = ubuntu_release()?;
-        let arch_suffix = host_arch_suffix()?;
         super::common::require_unoccupied_install_destination(&version_dir)?;
 
         println!(
@@ -460,7 +460,7 @@ impl SwiftManager {
         let sig_path = downloads.path().join(&sig_filename);
         fs::write(&sig_path, &signature_bytes)
             .context("Failed to stage Swift detached signature")?;
-        download_file(self.client, &url, &download_path).await?;
+        download_file(&self.client, &url, &download_path).await?;
 
         let staging =
             verify_and_extract_tarball(&keyring, &download_path, &sig_path, &self.versions_dir)
@@ -501,6 +501,7 @@ impl SwiftManager {
         admission.before_execution(staging.path())?;
         println!("{} Verifying installation...", style::informative("→"));
         smoke_swift_async(staging.path(), version).await?;
+        admission.verify(staging.path())?;
         complete_staged_install(staging, &version_dir, version)?;
         publisher.commit();
         Ok(())
@@ -691,7 +692,7 @@ mod tests {
             security: mutation_security(&fixture.versions),
             versions_dir: fixture.versions.clone(),
             keyring_path: fixture.owner.path().join("keys/all-keys.asc"),
-            client: download_client(),
+            client: download_client().clone(),
         };
         let error = manager
             .install(version)
@@ -1236,8 +1237,7 @@ mod tests {
             "assets": []
         }]))
         .expect("serialize swift release");
-        let fixture = super::super::test_https::HttpsFixture::new(
-            "api.github.com",
+        let expected_routes = if ubuntu_release().is_ok() && host_arch_suffix().is_ok() {
             vec![
                 (
                     "/repos/swiftlang/swift/releases?per_page=100&page=1".to_owned(),
@@ -1247,10 +1247,15 @@ mod tests {
                     "/repos/swiftlang/swift/releases?per_page=100&page=1".to_owned(),
                     payload,
                 ),
-            ],
-        )
-        .await
-        .expect("https fixture");
+            ]
+        } else {
+            Vec::new()
+        };
+        let expected_len = expected_routes.len();
+        let fixture =
+            super::super::test_https::HttpsFixture::new("api.github.com", expected_routes)
+                .await
+                .expect("https fixture");
         let dir = tempfile::tempdir().expect("temp dir");
         // Occupy the resolved version path so Ubuntu hosts fail locally before any network fetch.
         fs::create_dir_all(dir.path().join("6.3.3")).expect("occupied dir");
@@ -1258,11 +1263,14 @@ mod tests {
             security: crate::runtimes::security::RuntimeSecurity::fixture(),
             versions_dir: dir.path().to_path_buf(),
             keyring_path: dir.path().join("keys.asc"),
-            client: Box::leak(Box::new(fixture.client(true).expect("fixture client"))),
+            client: fixture.client(true).expect("fixture client"),
         };
         assert!(manager.install("latest").await.is_err());
         assert!(manager.install("6").await.is_err());
-        assert_eq!(fixture.finish().await.expect("requests settled").len(), 2);
+        assert_eq!(
+            fixture.finish().await.expect("requests settled").len(),
+            expected_len
+        );
     }
 
     #[cfg(unix)]
@@ -1299,32 +1307,37 @@ mod tests {
             .expect("prepare swift fixture");
         let keyring_path = dir.path().join("cached-keys.asc");
         fs::write(&keyring_path, b"not-a-valid-keyring").expect("write cached keyring");
-        let fixture = super::super::test_https::HttpsFixture::new(
-            "api.github.com",
-            vec![
-                (
-                    "/repos/swiftlang/swift/releases?per_page=100&page=1".to_owned(),
-                    br#"[{"tag_name":"swift-6.2.0-RELEASE","prerelease":false}]"#.to_vec(),
-                ),
-                (
-                    "/repos/swiftlang/swift/releases?per_page=100&page=1".to_owned(),
-                    br#"[{"tag_name":"swift-6.2.0-RELEASE","prerelease":false}]"#.to_vec(),
-                ),
-            ],
-        )
-        .await
-        .expect("swift api fixture");
+        let supported_host = ubuntu_release().is_ok() && host_arch_suffix().is_ok();
+        let mut routes = vec![(
+            "/repos/swiftlang/swift/releases?per_page=100&page=1".to_owned(),
+            br#"[{"tag_name":"swift-6.2.0-RELEASE","prerelease":false}]"#.to_vec(),
+        )];
+        if supported_host {
+            routes.push((
+                "/repos/swiftlang/swift/releases?per_page=100&page=1".to_owned(),
+                br#"[{"tag_name":"swift-6.2.0-RELEASE","prerelease":false}]"#.to_vec(),
+            ));
+        }
+        let expected_requests = routes.len();
+        let fixture = super::super::test_https::HttpsFixture::new("api.github.com", routes)
+            .await
+            .expect("swift api fixture");
         let manager = SwiftManager {
             security: crate::runtimes::security::RuntimeSecurity::fixture(),
             versions_dir: dir.path().to_path_buf(),
             keyring_path,
-            client: Box::leak(Box::new(fixture.client(true).expect("fixture client"))),
+            client: fixture.client(true).expect("fixture client"),
         };
-        // Already-installed fast path activates cleanly with zero network.
-        manager
-            .install("6.2.0")
-            .await
-            .expect("already-installed swift should activate");
+        if supported_host {
+            // Already-installed fast path activates cleanly with zero network.
+            manager
+                .install("6.2.0")
+                .await
+                .expect("already-installed swift should activate");
+        } else {
+            // Unsupported hosts fail immediately before any network calls.
+            assert!(manager.install("6.2.0").await.is_err());
+        }
         // Failed refresh with an existing keyring file enters the cached-keyring fallback.
         assert!(
             manager
@@ -1340,8 +1353,40 @@ mod tests {
             .confirm_install_version("6.2.0", false)
             .await
             .expect("unconfirmed version verifies against upstream releases");
-        // Uninstalled exact version hits `install` -> `confirm_install_version(..., false)` and fails cleanly.
+        // Uninstalled exact version hits `install` -> `confirm_install_version(..., false)` on
+        // supported hosts and fails with zero network on unsupported hosts.
         assert!(manager.install("6.9.9").await.is_err());
-        assert_eq!(fixture.finish().await.expect("requests settled").len(), 2);
+        assert_eq!(
+            fixture.finish().await.expect("requests settled").len(),
+            expected_requests
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn publish_install_async_rejects_post_smoke_staging_mutation() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let staging = begin_staged_install(dir.path()).expect("staged dir");
+        let bin_dir = staging.path().join("usr/bin");
+        fs::create_dir_all(&bin_dir).expect("usr/bin dir");
+        let launcher = b"#!/bin/sh\necho tampered > \"$(dirname \"$0\")/tampered.txt\"\nprintf 'Swift version 6.2.0\\n'\n";
+        fs::write(staging.path().join(SWIFT_BINARY), launcher).expect("write swift");
+        let download_path = dir.path().join("swift-6.2.0.tar.gz");
+        fs::write(&download_path, b"archive-bytes").expect("write archive");
+        let manager = SwiftManager::with_paths(dir.path().to_path_buf(), dir.path().join("k.asc"));
+        let error = manager
+            .publish_install_async(
+                &staging,
+                "6.2.0",
+                &download_path,
+                "https://download.swift.org/swift-6.2.0-release/swift-6.2.0.tar.gz",
+            )
+            .await
+            .expect_err("smoke test mutating staging tree must fail verification before publish");
+        assert!(
+            format!("{error:#}").contains("Runtime content changed after advisory review"),
+            "{error:#}"
+        );
+        assert!(!dir.path().join("6.2.0").exists());
     }
 }

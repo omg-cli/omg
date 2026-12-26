@@ -6,15 +6,9 @@ use std::thread;
 use anyhow::{Context, Result};
 use tokio::sync::oneshot;
 
-use super::alpm_direct::create_alpm_handle;
+use super::alpm_direct::EpochValidatedAlpm;
 use super::alpm_ops::collect_updates;
-use super::pacman_db::AlpmCatalogEpoch;
 use super::types::UpdateInfo;
-
-struct LoadedAlpm {
-    handle: alpm::Alpm,
-    epoch: AlpmCatalogEpoch,
-}
 
 type UpdateReply = oneshot::Sender<Result<Vec<UpdateInfo>>>;
 
@@ -26,26 +20,13 @@ pub struct AlpmWorker {
 
 const ALPM_REQUEST_QUEUE_CAPACITY: usize = 128;
 
+const ALPM_WORKER_LOAD_CONTEXT: &str = "Failed to load a stable ALPM worker snapshot";
+
 fn request_channel() -> (
     tokio::sync::mpsc::Sender<UpdateReply>,
     tokio::sync::mpsc::Receiver<UpdateReply>,
 ) {
     tokio::sync::mpsc::channel(ALPM_REQUEST_QUEUE_CAPACITY)
-}
-
-fn load_alpm_worker() -> Result<LoadedAlpm> {
-    let (handle, epoch) =
-        AlpmCatalogEpoch::load_stable(AlpmCatalogEpoch::observe, create_alpm_handle)
-            .context("Failed to load a stable ALPM worker snapshot")?;
-    Ok(LoadedAlpm { handle, epoch })
-}
-
-fn refresh_if_catalog_changed(loaded: &mut LoadedAlpm) -> Result<()> {
-    let disk = AlpmCatalogEpoch::observe().context("Failed to observe ALPM catalog epoch")?;
-    if disk != loaded.epoch {
-        *loaded = load_alpm_worker()?;
-    }
-    Ok(())
 }
 
 fn log_join_result(result: &thread::Result<()>, phase: &str) {
@@ -68,6 +49,28 @@ fn map_worker_init_recv(
     }
 }
 
+fn finish_worker_init(
+    tx: tokio::sync::mpsc::Sender<UpdateReply>,
+    ready_rx: std_mpsc::Receiver<Result<()>>,
+    shutdown: Arc<AtomicBool>,
+    thread: thread::JoinHandle<()>,
+    timeout: std::time::Duration,
+) -> Result<AlpmWorker> {
+    let ready = map_worker_init_recv(ready_rx.recv_timeout(timeout));
+    if let Err(error) = ready {
+        shutdown.store(true, Ordering::Release);
+        drop(ready_rx);
+        drop(tx);
+        log_join_result(&thread.join(), "initialization");
+        return Err(error);
+    }
+    Ok(AlpmWorker {
+        tx: Some(tx),
+        shutdown,
+        thread: Some(thread),
+    })
+}
+
 impl AlpmWorker {
     pub fn new() -> Result<Self> {
         let (tx, mut rx) = request_channel();
@@ -78,7 +81,7 @@ impl AlpmWorker {
         let thread = thread::Builder::new()
             .name("omg-alpm".into())
             .spawn(move || {
-                let mut loaded = match load_alpm_worker() {
+                let mut loaded = match EpochValidatedAlpm::load_stable(ALPM_WORKER_LOAD_CONTEXT) {
                     Ok(loaded) => loaded,
                     Err(error) => {
                         let message = format!("{error:#}");
@@ -90,9 +93,9 @@ impl AlpmWorker {
 
                 tracing::info!(
                     "ALPM hot worker ready ({} repos)",
-                    loaded.handle.syncdbs().len()
+                    loaded.handle().syncdbs().len()
                 );
-                if ready_tx.send(Ok(())).is_err() {
+                if ready_tx.send(Ok(())).is_err() || worker_shutdown.load(Ordering::Acquire) {
                     return;
                 }
 
@@ -103,30 +106,22 @@ impl AlpmWorker {
                     if reply.is_closed() {
                         continue;
                     }
-                    let result = refresh_if_catalog_changed(&mut loaded).and_then(|()| {
-                        let updates = collect_updates(&loaded.handle)?;
-                        loaded
-                            .epoch
-                            .ensure_unchanged(AlpmCatalogEpoch::observe()?)?;
-                        Ok(updates)
-                    });
+                    let result = loaded
+                        .refresh_if_changed(ALPM_WORKER_LOAD_CONTEXT)
+                        .and_then(|()| loaded.with_stable_read(collect_updates));
                     let _ = reply.send(result);
                 }
                 tracing::debug!("ALPM worker shutting down");
             })
             .context("Failed to spawn ALPM worker")?;
 
-        let ready = map_worker_init_recv(ready_rx.recv_timeout(std::time::Duration::from_secs(30)));
-        if let Err(error) = ready {
-            shutdown.store(true, Ordering::Release);
-            log_join_result(&thread.join(), "initialization");
-            return Err(error);
-        }
-        Ok(Self {
-            tx: Some(tx),
+        finish_worker_init(
+            tx,
+            ready_rx,
             shutdown,
-            thread: Some(thread),
-        })
+            thread,
+            std::time::Duration::from_secs(30),
+        )
     }
 
     pub async fn list_updates(&self) -> Result<Vec<UpdateInfo>> {
@@ -599,6 +594,36 @@ mod tests {
         assert!(
             super::map_worker_init_recv(Err(std::sync::mpsc::RecvTimeoutError::Disconnected))
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn initialization_timeout_drops_channels_and_joins_without_deadlocking() {
+        let (tx, mut rx) = request_channel();
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let worker_shutdown = Arc::clone(&shutdown);
+        let thread = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            let _ = ready_tx.send(Ok(()));
+            if worker_shutdown.load(Ordering::Acquire) {
+                return;
+            }
+            while rx.blocking_recv().is_some() {}
+        });
+
+        let error = super::finish_worker_init(
+            tx,
+            ready_rx,
+            shutdown,
+            thread,
+            std::time::Duration::from_millis(5),
+        )
+        .err()
+        .expect("slow worker initialization must time out");
+        assert!(
+            error.to_string().contains("timed out"),
+            "unexpected error: {error:#}"
         );
     }
 }

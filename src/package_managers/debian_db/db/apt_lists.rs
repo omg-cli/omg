@@ -3,15 +3,16 @@
 use std::fs;
 use std::path::Path;
 
+use ahash::AHashSet;
 use anyhow::{Context, Result};
 
+#[cfg(test)]
+use super::native::read_packages_file_content;
 use super::native::{
-    control_field, read_packages_file_content, read_packages_file_snapshot, required_control_field,
-    status_paragraphs, validate_deb822_fields,
+    is_scalar_identity_field, is_valid_deb822_field_name, read_packages_file_snapshot,
+    status_paragraphs,
 };
-use super::{DebianPackage, MAX_INDEX_SNAPSHOT_BYTES, is_installed_fast};
-use crate::core::{Package, PackageSource};
-use crate::package_managers::types::parse_version_or_zero;
+use super::{DebianPackage, MAX_INDEX_SNAPSHOT_BYTES};
 
 #[cfg(test)]
 pub(super) fn parse_packages_file_sync(path: &Path) -> Result<Vec<DebianPackage>> {
@@ -21,25 +22,44 @@ pub(super) fn parse_packages_file_sync(path: &Path) -> Result<Vec<DebianPackage>
     let content = read_packages_file_content(path)?;
 
     let mut packages = Vec::new();
+    let mut seen_fields = AHashSet::new();
     for paragraph in status_paragraphs(&content) {
-        if let Some(package) = parse_packages_paragraph(paragraph, &component, &suite, &source_key)?
-        {
+        if let Some(package) = parse_packages_paragraph_with_scratch(
+            paragraph,
+            &component,
+            &suite,
+            &source_key,
+            &mut seen_fields,
+        )? {
             packages.push(package);
         }
     }
     Ok(packages)
 }
 
+#[cfg(test)]
 pub(super) fn parse_packages_paragraph(
     paragraph: &str,
     component: &str,
     suite: &str,
     source_key: &str,
 ) -> Result<Option<DebianPackage>> {
+    let mut seen_fields = AHashSet::new();
+    parse_packages_paragraph_with_scratch(paragraph, component, suite, source_key, &mut seen_fields)
+}
+
+pub(super) fn parse_packages_paragraph_with_scratch(
+    paragraph: &str,
+    component: &str,
+    suite: &str,
+    source_key: &str,
+    seen_fields: &mut AHashSet<String>,
+) -> Result<Option<DebianPackage>> {
     if paragraph.trim().is_empty() {
         Ok(None)
     } else {
-        parse_paragraph_str(paragraph, component, suite, source_key).map(Some)
+        parse_paragraph_str_with_scratch(paragraph, component, suite, source_key, seen_fields)
+            .map(Some)
     }
 }
 
@@ -61,6 +81,7 @@ pub(super) fn validate_native_packages_with_limit(lists: &Path, limit: u64) -> R
     let mut remaining = limit;
     let mut encoded_remaining = limit;
     let mut found = false;
+    let mut seen_fields = AHashSet::new();
     for entry in fs::read_dir(lists)
         .with_context(|| format!("Failed to read APT lists {}", lists.display()))?
     {
@@ -81,7 +102,7 @@ pub(super) fn validate_native_packages_with_limit(lists: &Path, limit: u64) -> R
             .checked_sub(contents.len() as u64)
             .context("APT indexes exceed byte budget")?;
         for paragraph in status_paragraphs(&contents) {
-            parse_packages_paragraph(paragraph, "", "", "")?;
+            parse_packages_paragraph_with_scratch(paragraph, "", "", "", &mut seen_fields)?;
         }
     }
     anyhow::ensure!(found, "APT package indexes missing");
@@ -142,96 +163,6 @@ pub(super) fn extract_source_key_from_path(path: &Path) -> String {
         .to_string()
 }
 
-pub(super) fn find_info_from_apt_lists_fast(name: &str) -> Result<Option<Package>> {
-    let lists_dir = Path::new("/var/lib/apt/lists");
-    if !lists_dir.exists() {
-        return Ok(None);
-    }
-
-    let entries = match fs::read_dir(lists_dir) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => {
-            tracing::warn!(%error, dir = %lists_dir.display(), "Failed to read APT lists directory");
-            return Err(error).context("Failed to read /var/lib/apt/lists");
-        }
-    };
-
-    let (target_name, target_arch) = name
-        .split_once(':')
-        .map_or((name, None), |(pkg, arch)| (pkg, Some(arch)));
-    let host_arch = super::debian_arch();
-    let mut best: Option<DebianPackage> = None;
-
-    for entry in entries {
-        let entry = match entry {
-            Ok(entry) => entry,
-            Err(error) => {
-                tracing::warn!(%error, "Skipping unreadable entry in /var/lib/apt/lists");
-                continue;
-            }
-        };
-        let path = entry.path();
-        let Some(filename) = path.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-
-        if !is_packages_index_name(filename) {
-            continue;
-        }
-
-        let content = match read_packages_file_content(&path) {
-            Ok(content) => content,
-            Err(error) => {
-                tracing::warn!(%error, path = %path.display(), "Skipping unreadable APT Packages index");
-                continue;
-            }
-        };
-        let component = extract_component_from_path(&path);
-        let suite = extract_suite_from_path(&path);
-        let source_key = extract_source_key_from_path(&path);
-
-        for paragraph in status_paragraphs(&content) {
-            if control_field(paragraph, "Package") != Some(target_name) {
-                continue;
-            }
-            match parse_paragraph_str(paragraph, &component, &suite, &source_key) {
-                Ok(candidate) => {
-                    if let Some(arch) = target_arch
-                        && candidate.architecture != arch
-                        && !(candidate.architecture == "all" && arch == host_arch)
-                    {
-                        continue;
-                    }
-                    if best.as_ref().is_none_or(|existing| {
-                        super::is_better_name_candidate(&candidate, existing)
-                    }) {
-                        best = Some(candidate);
-                    }
-                }
-                Err(error) => {
-                    tracing::warn!(%error, path = %path.display(), "Skipping malformed APT package stanza");
-                }
-            }
-        }
-    }
-
-    match best {
-        Some(pkg) => {
-            let selector = super::DpkgPackageEntry::selector(pkg.name, &pkg.architecture);
-            let installed = is_installed_fast(&selector)?;
-            Ok(Some(Package {
-                name: selector,
-                version: parse_version_or_zero(&pkg.version),
-                description: pkg.description,
-                source: PackageSource::Official,
-                installed,
-            }))
-        }
-        None => Ok(None),
-    }
-}
-
 fn append_dependencies(value: &str, dependencies: &mut Vec<String>) {
     dependencies.reserve(value.matches(',').count() + 1);
     for dependency in value.split(',') {
@@ -242,6 +173,7 @@ fn append_dependencies(value: &str, dependencies: &mut Vec<String>) {
     }
 }
 
+#[cfg(test)]
 #[inline]
 pub(super) fn parse_paragraph_str(
     paragraph: &str,
@@ -249,15 +181,29 @@ pub(super) fn parse_paragraph_str(
     suite: &str,
     source_key: &str,
 ) -> Result<DebianPackage> {
-    validate_deb822_fields(paragraph)?;
-    let name = required_control_field(paragraph, "Package")?.to_owned();
-    let version = required_control_field(paragraph, "Version")?.to_owned();
+    let mut seen_fields = AHashSet::new();
+    parse_paragraph_str_with_scratch(paragraph, component, suite, source_key, &mut seen_fields)
+}
+
+#[inline]
+pub(super) fn parse_paragraph_str_with_scratch(
+    paragraph: &str,
+    component: &str,
+    suite: &str,
+    source_key: &str,
+    seen_fields: &mut AHashSet<String>,
+) -> Result<DebianPackage> {
+    seen_fields.clear();
+    let mut has_field = false;
+    let mut scalar_identity = false;
+    let mut name: Option<&str> = None;
+    let mut version: Option<&str> = None;
+    let mut architecture: Option<&str> = None;
     let mut description = String::new();
     let mut section = String::new();
     let mut priority = String::new();
     let mut installed_size = 0u64;
     let mut maintainer = String::new();
-    let architecture = required_control_field(paragraph, "Architecture")?.to_owned();
     let mut depends = Vec::new();
     let mut dependency_field = String::new();
     let mut filename = String::new();
@@ -267,7 +213,12 @@ pub(super) fn parse_paragraph_str(
     let mut current_field = String::new();
 
     for line in paragraph.lines() {
-        if line.starts_with(' ') || line.starts_with('\t') {
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with([' ', '\t']) {
+            anyhow::ensure!(has_field, "Orphan deb822 continuation");
+            anyhow::ensure!(!scalar_identity, "Continued deb822 identity field");
             let value = line.trim_start();
             match current_field.as_str() {
                 "description" if !description.is_empty() => {
@@ -284,9 +235,6 @@ pub(super) fn parse_paragraph_str(
             }
             continue;
         }
-        if line.is_empty() {
-            continue;
-        }
 
         if !dependency_field.is_empty() {
             append_dependencies(&dependency_field, &mut depends);
@@ -295,12 +243,26 @@ pub(super) fn parse_paragraph_str(
 
         let colon_pos = memchr::memchr(b':', line.as_bytes())
             .with_context(|| format!("Invalid deb822 field without a colon: {line}"))?;
+        let raw_key = &line[..colon_pos];
+        anyhow::ensure!(
+            is_valid_deb822_field_name(raw_key),
+            "Invalid deb822 field name: {raw_key}"
+        );
         current_field.clear();
-        current_field.push_str(&line[..colon_pos]);
+        current_field.push_str(raw_key);
         current_field.make_ascii_lowercase();
+        anyhow::ensure!(
+            seen_fields.insert(current_field.clone()),
+            "Duplicate deb822 field: {raw_key}"
+        );
+        has_field = true;
+        scalar_identity = is_scalar_identity_field(raw_key);
         let value = line[colon_pos + 1..].trim();
 
         match current_field.as_str() {
+            "package" => name = Some(value),
+            "version" => version = Some(value),
+            "architecture" => architecture = Some(value),
             "description" => description = value.to_string(),
             "section" => section = value.to_string(),
             "priority" => priority = value.to_string(),
@@ -330,6 +292,19 @@ pub(super) fn parse_paragraph_str(
     if !dependency_field.is_empty() {
         append_dependencies(&dependency_field, &mut depends);
     }
+
+    let name = name
+        .filter(|value| !value.is_empty())
+        .context("Invalid package entry: missing 'Package' field")?
+        .to_owned();
+    let version = version
+        .filter(|value| !value.is_empty())
+        .context("Invalid package entry: missing 'Version' field")?
+        .to_owned();
+    let architecture = architecture
+        .filter(|value| !value.is_empty())
+        .context("Invalid package entry: missing 'Architecture' field")?
+        .to_owned();
 
     Ok(DebianPackage {
         name,

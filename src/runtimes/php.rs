@@ -76,7 +76,7 @@ pub(crate) type PhpVersion = super::common::ReleaseVersion;
 pub(crate) struct PhpManager {
     security: super::security::RuntimeSecurity,
     versions_dir: PathBuf,
-    client: &'static reqwest::Client,
+    client: reqwest::Client,
 }
 
 /// php-builder publishes Debian/Ubuntu tarballs only; macOS has no assets.
@@ -333,14 +333,14 @@ impl PhpManager {
         Self {
             security: super::security::RuntimeSecurity::default(),
             versions_dir: super::DATA_DIR.join("versions/php"),
-            client: download_client(),
+            client: download_client().clone(),
         }
     }
 
     /// List available upstream channels (newest first).
     pub async fn list_available(&self) -> Result<Vec<PhpVersion>> {
         let releases = fetch_github_releases(
-            self.client,
+            &self.client,
             PHP_BUILDER_RELEASES_URL,
             LIST_PER_PAGE,
             LIST_MAX_PAGES,
@@ -354,7 +354,7 @@ impl PhpManager {
     /// Fetch the rolling release for one resolved channel.
     async fn release_for_version(&self, version: &str) -> Result<GithubRelease> {
         let releases = fetch_github_releases(
-            self.client,
+            &self.client,
             PHP_BUILDER_RELEASES_URL,
             LIST_PER_PAGE,
             LIST_MAX_PAGES,
@@ -382,7 +382,7 @@ impl PhpManager {
             || (!is_channel_tag(&version) && super::common::is_partial_version(&version))
         {
             let releases = fetch_github_releases(
-                self.client,
+                &self.client,
                 PHP_BUILDER_RELEASES_URL,
                 LIST_PER_PAGE,
                 LIST_MAX_PAGES,
@@ -471,7 +471,7 @@ impl PhpManager {
         println!("{} Downloading {}...", style::informative("→"), asset.name);
         let downloads = begin_download(&self.versions_dir)?;
         let download_path = downloads.path().join(&asset.name);
-        download_with_progress(self.client, &url, &download_path, &checksum).await?;
+        download_with_progress(&self.client, &url, &download_path, &checksum).await?;
 
         println!("{} Extracting (pure Rust)...", style::informative("→"));
         self.publish_download(&download_path, &url, &version)
@@ -514,6 +514,7 @@ impl PhpManager {
                 "The prebuilt PHP {version} binary does not run here (likely a foreign distro build); try OMG_PHP_DISTRO=<distro>"
             )));
         }
+        admission.verify(staging.path())?;
 
         if is_valid_version_dir(&version_dir) {
             replace_staged_install(&staging, &version_dir, version)?;
@@ -586,7 +587,7 @@ mod tests {
         let manager = super::PhpManager {
             security: super::super::security::RuntimeSecurity::default(),
             versions_dir: fixture.path().to_path_buf(),
-            client: super::download_client(),
+            client: super::download_client().clone(),
         };
         assert_eq!(manager.current_version(), None);
         let bin = fixture.path().join("bin");
@@ -641,7 +642,7 @@ mod tests {
         let manager = PhpManager {
             security: super::super::security::RuntimeSecurity::fixture(),
             versions_dir: fixture.versions.clone(),
-            client: download_client(),
+            client: download_client().clone(),
         };
         manager
             .install(version)
@@ -942,7 +943,7 @@ mod tests {
         let mut manager = PhpManager {
             security: super::super::security::RuntimeSecurity::fixture(),
             versions_dir: fixture.versions.clone(),
-            client: download_client(),
+            client: download_client().clone(),
         };
         let url = "https://github.com/php/php-builder/releases/download/8.5/php.tar.xz";
         assert!(
@@ -1112,7 +1113,7 @@ mod tests {
         let manager = PhpManager {
             security: crate::runtimes::security::RuntimeSecurity::fixture(),
             versions_dir: dir.path().to_path_buf(),
-            client: download_client(),
+            client: download_client().clone(),
         };
         let error = manager
             .install("8.5")
@@ -1125,7 +1126,7 @@ mod tests {
         let file_manager = PhpManager {
             security: crate::runtimes::security::RuntimeSecurity::fixture(),
             versions_dir: file_as_versions_dir,
-            client: download_client(),
+            client: download_client().clone(),
         };
         let error = file_manager
             .install("8.5")
@@ -1165,7 +1166,7 @@ mod tests {
         let net_manager = PhpManager {
             security: crate::runtimes::security::RuntimeSecurity::fixture(),
             versions_dir: fresh_dir.path().to_path_buf(),
-            client: Box::leak(Box::new(fixture.client(true).expect("fixture client"))),
+            client: fixture.client(true).expect("fixture client"),
         };
         let latest_err = net_manager
             .install("latest")
@@ -1195,8 +1196,38 @@ mod tests {
         let manager = PhpManager {
             security: crate::runtimes::security::RuntimeSecurity::fixture(),
             versions_dir: dir.path().to_path_buf(),
-            client: download_client(),
+            client: download_client().clone(),
         };
         assert!(manager.use_version("8.5").is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn publish_download_rejects_post_smoke_staging_mutation() {
+        use super::super::test_archive::tar_xz_entries;
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let launcher = b"#!/bin/sh\necho tampered > \"$(dirname \"$0\")/tampered.txt\"\nprintf 'PHP 8.5.1 (cli)\\n'\n";
+        let archive = tar_xz_entries("usr", &[("bin/php8.5", launcher)]).expect("tar.xz archive");
+        let archive_path = dir.path().join("php-8.5.tar.xz");
+        fs::write(&archive_path, &archive).expect("write archive");
+        let manager = PhpManager {
+            security: crate::runtimes::security::RuntimeSecurity::fixture(),
+            versions_dir: dir.path().to_path_buf(),
+            client: download_client().clone(),
+        };
+        let error = manager
+            .publish_download(
+                &archive_path,
+                "https://github.com/shivammathur/php-builder/releases/download/8.5/php-8.5.tar.xz",
+                "8.5",
+            )
+            .await
+            .expect_err("smoke test mutating staging tree must fail verification before publish");
+        assert!(
+            format!("{error:#}").contains("Runtime content changed after advisory review"),
+            "{error:#}"
+        );
+        assert!(!dir.path().join("8.5").exists());
     }
 }

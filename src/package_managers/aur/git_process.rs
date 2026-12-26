@@ -269,6 +269,38 @@ async fn capture_git_pipe(
     Ok(output)
 }
 
+/// Guard for a spawned Git subprocess running in its own process group.
+///
+/// Terminates the entire process group on drop if not explicitly cleaned up.
+pub(super) struct SpawnedGitGroup {
+    guard: GitGroupGuard<fn(Pid) -> std::result::Result<(), Errno>>,
+}
+
+impl SpawnedGitGroup {
+    /// Spawn `command` in its own process group (`process_group(0)`) with
+    /// `kill_on_drop(true)` and return the child alongside its process-group guard.
+    pub(super) fn spawn(
+        command: &mut Command,
+        context: &str,
+    ) -> Result<(tokio::process::Child, Self)> {
+        command.kill_on_drop(true).process_group(0);
+        let child = command.spawn().with_context(|| context.to_owned())?;
+        let process_group = child.id().context("Git command has no process ID")?;
+        let guard = GitGroupGuard::new(
+            process_group,
+            terminate_git_group as fn(Pid) -> std::result::Result<(), Errno>,
+        )?;
+        Ok((child, Self { guard }))
+    }
+
+    pub(super) async fn cleanup(
+        &mut self,
+        child: &mut tokio::process::Child,
+    ) -> Result<ExitStatus> {
+        cleanup_git_child(&mut self.guard, child).await
+    }
+}
+
 /// Applies capture, elapsed-time and sampled staging limits without changing Git configuration.
 ///
 /// Staging checks permit growth between samples. They are not a filesystem quota.
@@ -1026,5 +1058,15 @@ mod tests {
         let error = read_dir_if_present(&file)
             .expect_err("reading a regular file as a directory must fail");
         assert!(error.to_string().contains("Reading "));
+    }
+
+    #[tokio::test]
+    async fn spawned_git_group_cleans_up_process_group() {
+        let mut command = Command::new("sh");
+        command.args(["-c", "sleep 30"]).stdin(Stdio::null());
+        let (mut child, mut group) =
+            SpawnedGitGroup::spawn(&mut command, "spawn test group").expect("spawn child");
+        let status = group.cleanup(&mut child).await.expect("cleanup child");
+        assert!(!status.success());
     }
 }

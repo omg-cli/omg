@@ -52,7 +52,7 @@ impl GoVersion {
 pub(crate) struct GoManager {
     security: super::security::RuntimeSecurity,
     versions_dir: PathBuf,
-    client: &'static reqwest::Client,
+    client: reqwest::Client,
 }
 
 impl GoManager {
@@ -60,7 +60,7 @@ impl GoManager {
         Self {
             security: super::security::RuntimeSecurity::default(),
             versions_dir: super::DATA_DIR.join("versions/go"),
-            client: download_client(),
+            client: download_client().clone(),
         }
     }
 
@@ -119,7 +119,7 @@ impl GoManager {
         println!("{} Downloading {filename}...", style::informative("→"));
         let download = begin_download(&self.versions_dir)?;
         let download_path = download.path().join(&filename);
-        download_with_progress(self.client, &url, &download_path, &checksum).await?;
+        download_with_progress(&self.client, &url, &download_path, &checksum).await?;
 
         println!("{} Extracting (pure Rust)...", style::informative("→"));
         self.publish_download(&download_path, &url, &version)
@@ -252,7 +252,7 @@ mod tests {
         let manager = GoManager {
             security: super::super::security::RuntimeSecurity::fixture(),
             versions_dir: fixture.versions.clone(),
-            client: download_client(),
+            client: download_client().clone(),
         };
         manager
             .install("1.27")
@@ -304,7 +304,7 @@ mod tests {
         let manager = GoManager {
             security: crate::runtimes::security::RuntimeSecurity::fixture(),
             versions_dir: versions.path().to_path_buf(),
-            client: download_client(),
+            client: download_client().clone(),
         };
         let downloads = tempfile::tempdir()?;
         let archive_path = downloads.path().join("runtime.tar.gz");
@@ -421,7 +421,7 @@ mod tests {
         let manager = GoManager {
             security: super::super::security::RuntimeSecurity::fixture(),
             versions_dir: versions.path().to_path_buf(),
-            client: Box::leak(Box::new(fixture.client(true)?)),
+            client: fixture.client(true)?,
         };
         let err = manager
             .install("1.27.0")
@@ -566,7 +566,7 @@ mod tests {
         let mut manager = GoManager {
             security: super::super::security::RuntimeSecurity::fixture(),
             versions_dir: fixture.versions.clone(),
-            client: download_client(),
+            client: download_client().clone(),
         };
         let url = "https://go.dev/dl/go1.27.0.linux-amd64.tar.gz";
         assert!(
