@@ -39,11 +39,6 @@ impl LocalCommandRunner for EnvCommands {
     }
 }
 
-/// Capture environment state
-pub async fn capture() -> Result<()> {
-    capture_with_json(false).await
-}
-
 async fn capture_with_json(json: bool) -> Result<()> {
     capture_with_loader(json, Path::new("omg.lock"), EnvironmentState::capture).await
 }
@@ -88,11 +83,6 @@ where
     ]))?;
 
     Ok(())
-}
-
-/// Check for environment drift
-pub async fn check() -> Result<()> {
-    check_with_json(false).await
 }
 
 async fn check_with_json(json: bool) -> Result<()> {
@@ -246,10 +236,6 @@ fn validate_github_token(raw: &str) -> Result<&str> {
     Ok(token)
 }
 
-pub async fn share(description: String, public: bool) -> Result<()> {
-    share_with_json(description, public, false).await
-}
-
 async fn share_with_json(description: String, public: bool, json: bool) -> Result<()> {
     share_with_api_base_mode(
         description,
@@ -383,11 +369,6 @@ async fn share_with_api_base_mode(
     ]))?;
 
     Ok(())
-}
-
-/// Sync environment from Gist into the current directory.
-pub async fn sync(url_or_id: String) -> Result<()> {
-    sync_with_json(url_or_id, false).await
 }
 
 async fn sync_with_json(url_or_id: String, json: bool) -> Result<()> {
@@ -1200,7 +1181,7 @@ mod tests {
             )
             .is_ok()
         );
-        let _ = super::sync("0123456789abcdef\r\ninjected".to_string()).await;
+        let _ = super::sync_with_json("0123456789abcdef\r\ninjected".to_string(), false).await;
         assert!(
             super::sync_lockfile_with_api_base(
                 "0123456789abcdef\r\ninjected",
@@ -1245,33 +1226,6 @@ mod tests {
         };
         state.hash = state.calculate_hash();
         state
-    }
-
-    #[serial_test::serial]
-    #[test]
-    fn capture_check_and_share_entry_points_cover_wrappers() {
-        struct RestoreDir(std::path::PathBuf);
-        impl Drop for RestoreDir {
-            fn drop(&mut self) {
-                let _ = std::env::set_current_dir(&self.0);
-            }
-        }
-
-        let original_dir = std::env::current_dir().expect("current dir");
-        let _restore = RestoreDir(original_dir);
-        let dir = tempfile::TempDir::new().expect("tempdir");
-        std::env::set_current_dir(dir.path()).expect("chdir tempdir");
-
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("tokio runtime");
-        runtime.block_on(async {
-            let _ = super::capture().await;
-            let _ = std::fs::remove_file(dir.path().join("omg.lock"));
-            let _ = super::check().await;
-            assert!(super::share("a".repeat(1001), false).await.is_err());
-        });
     }
 
     #[tokio::test]

@@ -29,14 +29,14 @@ use tracing::instrument;
 
 use crate::core::pacman_conf::{PacmanConfig, RepoUsage};
 use crate::core::paths;
-use crate::runtimes::common::{BudgetedReader, BudgetedSink, BudgetedWriter, decode_xz_to};
+use crate::runtimes::common::{BudgetedReader, BudgetedWriter, decode_xz_to};
 
 /// TTL for cache eviction safety net (30 minutes)
 const CACHE_TTL_SECS: u64 = 30 * 60;
 const MAX_DESC_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_SYNC_ENTRIES: usize = 100_000;
 const MAX_DERIVED_CACHE_BYTES: u64 = 512 * 1024 * 1024;
-const SYNC_CACHE_NAME: &str = "sync_db_source_v5";
+const SYNC_CACHE_NAME: &str = "sync_db_source_v6";
 const LOCAL_CACHE_NAME: &str = "local_db_source_v6";
 
 /// Sync database cache, validated against its source identity on reuse.
@@ -228,7 +228,6 @@ pub struct SyncDbPackage {
     pub repo: String,
     pub licenses: Vec<String>,
     pub depends: Vec<String>,
-    pub makedepends: Vec<String>,
     pub optdepends: Vec<String>,
     #[serde(default)]
     pub groups: Vec<String>,
@@ -251,7 +250,6 @@ impl Default for SyncDbPackage {
             repo: String::new(),
             licenses: Vec::new(),
             depends: Vec::new(),
-            makedepends: Vec::new(),
             optdepends: Vec::new(),
             groups: Vec::new(),
             provides: Vec::new(),
@@ -390,29 +388,36 @@ fn parse_sync_db_into<T: Send>(
         if probe.starts_with(&[0x1f, 0x8b]) {
             Box::new(BudgetedReader::new(
                 MultiGzDecoder::new(file),
-                BudgetedSink::max_budget(),
+                BudgetedWriter::<Vec<u8>>::max_budget(),
             ))
         } else if probe.starts_with(b"BZh") {
             Box::new(BudgetedReader::new(
                 bzip2::read::MultiBzDecoder::new(file),
-                BudgetedSink::max_budget(),
+                BudgetedWriter::<Vec<u8>>::max_budget(),
             ))
         } else if probe.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
             let decoder = ruzstd::decoding::StreamingDecoder::new(file)
                 .map_err(|e| anyhow::anyhow!("zstd init: {e}"))?;
-            Box::new(BudgetedReader::new(decoder, BudgetedSink::max_budget()))
+            Box::new(BudgetedReader::new(
+                decoder,
+                BudgetedWriter::<Vec<u8>>::max_budget(),
+            ))
         } else if probe.starts_with(&[0xfd, b'7', b'z', b'X', b'Z', 0x00]) {
-            let mut output = BudgetedWriter::new(Vec::new(), BudgetedSink::max_budget());
+            let mut output =
+                BudgetedWriter::new(Vec::new(), BudgetedWriter::<Vec<u8>>::max_budget());
             decode_xz_to(BufReader::new(file), &mut output)
                 .context("Failed to decompress xz pacman database")?;
             Box::new(Cursor::new(output.into_inner()))
         } else if probe.starts_with(&[0x04, 0x22, 0x4d, 0x18]) {
             Box::new(BudgetedReader::new(
                 lz4_flex::frame::FrameDecoder::new(file),
-                BudgetedSink::max_budget(),
+                BudgetedWriter::<Vec<u8>>::max_budget(),
             ))
         } else if probe_len >= 262 && &probe[257..262] == b"ustar" {
-            Box::new(BudgetedReader::new(file, BudgetedSink::max_budget()))
+            Box::new(BudgetedReader::new(
+                file,
+                BudgetedWriter::<Vec<u8>>::max_budget(),
+            ))
         } else {
             anyhow::bail!(
                 "Unsupported pacman database compression: {}",
@@ -604,11 +609,6 @@ macro_rules! sync_pkg_from_desc {
                 .iter()
                 .map(std::string::ToString::to_string)
                 .collect(),
-            makedepends: $desc
-                .make_dependencies
-                .iter()
-                .map(std::string::ToString::to_string)
-                .collect(),
             optdepends: $desc
                 .optional_dependencies
                 .iter()
@@ -771,7 +771,6 @@ fn parse_desc_manual(content: &str, repo: &str) -> Result<SyncDbPackage> {
             "%REPLACES%" => pkg.replaces.push(line.to_string()),
             "%OPTDEPENDS%" => pkg.optdepends.push(line.to_string()),
             "%GROUPS%" => pkg.groups.push(line.to_string()),
-            "%MAKEDEPENDS%" => pkg.makedepends.push(line.to_string()),
             "%LICENSE%" => pkg.licenses.push(line.to_string()),
             _ => {}
         }
@@ -2251,12 +2250,6 @@ pub fn get_local_package(name: &str) -> Result<Option<LocalDbPackage>> {
     with_local_cache("querying", |packages| Ok(packages.get(name).cloned()))
 }
 
-/// Check whether an installed package with the exact `name` exists without cloning its record.
-#[inline]
-pub fn has_local_package(name: &str) -> Result<bool> {
-    with_local_cache("querying", |packages| Ok(packages.contains_key(name)))
-}
-
 /// Get the first install-eligible sync package by exact name.
 #[inline]
 pub fn get_sync_package(name: &str) -> Result<Option<SyncDbPackage>> {
@@ -3395,7 +3388,6 @@ mod tests {
         assert_eq!(all["typed-v2"].version.to_string(), "1:2.3-1");
         assert_eq!(all["typed-v1"].version.to_string(), "2.3-1");
         assert_eq!(all["typed-v2"].groups, ["fixture-group"]);
-        assert_eq!(all["typed-v2"].makedepends, ["cmake>=3"]);
         assert_eq!(all["typed-v2"].optdepends, ["optional: runtime support"]);
         assert_eq!(all["typed-v2"].provides, ["virtual-widget=1"]);
         assert_eq!(all["typed-v2"].conflicts, ["incompatible-widget<2"]);
@@ -6420,29 +6412,6 @@ mod tests {
         })
         .expect("concurrent fill is preserved");
         assert!(read_lock(&racing_lock).packages.contains_key("pkg"));
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn has_local_package_checks_installed_names() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let local = dir.path().join("local");
-        fs::create_dir_all(local.join("widget-1.0-1")).unwrap();
-        fs::write(local.join("ALPM_DB_VERSION"), "9\n").unwrap();
-        fs::write(
-            local.join("widget-1.0-1/desc"),
-            "%NAME%\nwidget\n\n%VERSION%\n1.0-1\n\n%ARCH%\nx86_64\n",
-        )
-        .unwrap();
-
-        let _restore = TestCatalogGuard;
-        paths::set_test_overrides(
-            Some(dir.path().to_path_buf()),
-            Some(dir.path().to_path_buf()),
-        );
-        invalidate_caches().expect("invalidate caches");
-        assert!(has_local_package("widget").expect("present package"));
-        assert!(!has_local_package("absent").expect("absent package"));
     }
 
     fn write_native_health_package(

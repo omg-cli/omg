@@ -419,17 +419,31 @@ impl<R: Read> Read for BudgetedReader<R> {
 /// before the backing file or buffer can grow past the cap.
 pub(crate) struct BudgetedWriter<W> {
     inner: W,
-    written: u64,
-    budget: u64,
+    remaining: u64,
+    limit: u64,
 }
 
 impl<W> BudgetedWriter<W> {
     pub(crate) fn new(inner: W, budget: u64) -> Self {
+        Self::with_limit(inner, budget, budget)
+    }
+
+    fn with_limit(inner: W, remaining: u64, limit: u64) -> Self {
         Self {
             inner,
-            written: 0,
-            budget,
+            remaining,
+            limit,
         }
+    }
+
+    /// The configured maximum budget, for callers that delegate the choice.
+    #[cfg(feature = "arch")]
+    pub(crate) const fn max_budget() -> u64 {
+        MAX_DECOMPRESSED_BYTES
+    }
+
+    fn remaining(&self) -> u64 {
+        self.remaining
     }
 
     pub(crate) fn into_inner(self) -> W {
@@ -439,17 +453,17 @@ impl<W> BudgetedWriter<W> {
 
 impl<W: Write> Write for BudgetedWriter<W> {
     fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
-        let remaining = self.budget.saturating_sub(self.written);
-        if u64::try_from(buffer.len()).unwrap_or(u64::MAX) > remaining {
-            return Err(std::io::Error::other(format!(
-                "decompressed archive exceeds the {} byte limit",
-                self.budget
-            )));
+        let length = u64::try_from(buffer.len()).unwrap_or(u64::MAX);
+        if length > self.remaining {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("decompressed archive exceeds the {} byte limit", self.limit),
+            ));
         }
         let written = self.inner.write(buffer)?;
-        self.written = self
-            .written
-            .saturating_add(u64::try_from(written).unwrap_or(u64::MAX));
+        self.remaining = self
+            .remaining
+            .saturating_sub(u64::try_from(written).unwrap_or(u64::MAX));
         Ok(written)
     }
 
@@ -467,116 +481,16 @@ pub(crate) fn decode_xz_to<R: Read, W: Write>(input: R, output: &mut W) -> io::R
     io::copy(&mut decoder, output)
 }
 
-#[cfg_attr(
-    not(test),
-    allow(
-        dead_code,
-        reason = "constructed in tests; max_budget used by arch/debian-pure readers"
-    )
-)]
-pub(crate) struct BudgetedSink {
-    buf: Vec<u8>,
-    remaining: u64,
-    limit: u64,
-}
-
-impl BudgetedSink {
-    /// The configured maximum budget, for callers that delegate the choice.
-    #[cfg(any(
-        feature = "arch",
-        all(any(feature = "debian", feature = "debian-pure"), test)
-    ))]
-    pub(crate) const fn max_budget() -> u64 {
-        MAX_DECOMPRESSED_BYTES
-    }
-
-    /// Explicit budget: production callers pass [`MAX_DECOMPRESSED_BYTES`],
-    /// tests pass a small budget so the abort path is exercisable without
-    /// gigabyte allocations.
-    #[cfg(test)]
-    pub(crate) fn with_budget(budget: u64) -> Self {
-        Self {
-            buf: Vec::new(),
-            remaining: budget,
-            limit: budget,
-        }
-    }
-
-    /// Test-only: exposes the accumulated buffer for size assertions.
-    #[cfg(test)]
-    pub(crate) fn into_inner(self) -> Vec<u8> {
-        self.buf
-    }
-}
-
-struct BorrowedBudgetedWriter<'a, W> {
-    inner: W,
-    remaining: &'a mut u64,
-    limit: u64,
-}
-
-impl<W: Write> Write for BorrowedBudgetedWriter<'_, W> {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        let length = u64::try_from(buf.len()).map_err(|_| {
-            std::io::Error::new(std::io::ErrorKind::InvalidData, "impossible write size")
-        })?;
-        if length > *self.remaining {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!(
-                    "decompressed data exceeds the configured limit of {} bytes",
-                    self.limit
-                ),
-            ));
-        }
-        let written = self.inner.write(buf)?;
-        *self.remaining -= u64::try_from(written).map_err(|_| {
-            std::io::Error::new(std::io::ErrorKind::InvalidData, "impossible write size")
-        })?;
-        Ok(written)
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        self.inner.flush()
-    }
-}
-
 fn copy_with_budget<R: Read, W: Write>(
     reader: &mut R,
     writer: W,
     remaining: &mut u64,
     limit: u64,
 ) -> std::io::Result<u64> {
-    std::io::copy(
-        reader,
-        &mut BorrowedBudgetedWriter {
-            inner: writer,
-            remaining,
-            limit,
-        },
-    )
-}
-
-impl Write for BudgetedSink {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        let len = buf.len() as u64;
-        if len > self.remaining {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!(
-                    "decompressed data exceeds the configured limit of {} bytes",
-                    self.limit
-                ),
-            ));
-        }
-        self.remaining -= len;
-        self.buf.extend_from_slice(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
+    let mut budgeted = BudgetedWriter::with_limit(writer, *remaining, limit);
+    let result = std::io::copy(reader, &mut budgeted);
+    *remaining = budgeted.remaining();
+    result
 }
 
 /// Validate that an upstream-supplied archive name is exactly one ordinary
@@ -6696,7 +6610,11 @@ mod tests {
             )
             .expect_err("a later copy must share the exhausted budget");
             assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
-            assert!(error.to_string().contains("configured limit of 16 bytes"));
+            assert!(
+                error
+                    .to_string()
+                    .contains("decompressed archive exceeds the 16 byte limit")
+            );
             assert_eq!(output, b"archive-payload!");
         }
         let mut remaining = 16;
@@ -6710,32 +6628,12 @@ mod tests {
         .expect_err("budget must abort before writing excess bytes");
 
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
-        assert!(error.to_string().contains("configured limit of 16 bytes"));
-        assert!(output.len() <= 16);
-    }
-
-    #[test]
-    fn budgeted_sink_stops_growing_at_the_budget() {
-        let mut sink = BudgetedSink::with_budget(16);
-
-        let ok = sink.write(b"payload123").unwrap();
-        let cumulative = sink
-            .write(b"1234567")
-            .expect_err("a write must fit the remaining budget");
-        assert_eq!(cumulative.kind(), std::io::ErrorKind::InvalidData);
         assert!(
-            cumulative
+            error
                 .to_string()
-                .contains("configured limit of 16 bytes")
+                .contains("decompressed archive exceeds the 16 byte limit")
         );
-        let error = sink.write(&[0u8; 32]).expect_err("budget must abort");
-
-        assert_eq!(ok, 10);
-        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
-        assert!(error.to_string().contains("configured limit of 16 bytes"));
-        let payload = sink.into_inner();
-        assert_eq!(payload.len(), 10);
-        assert_eq!(payload, b"payload123");
+        assert!(output.len() <= 16);
     }
 
     #[test]
@@ -6746,11 +6644,12 @@ mod tests {
         let cumulative = sink
             .write(b"1234567")
             .expect_err("a write must fit the remaining budget");
-        assert_eq!(cumulative.kind(), std::io::ErrorKind::Other);
+        assert_eq!(cumulative.kind(), std::io::ErrorKind::InvalidData);
         let error = sink.write(&[0u8; 32]).expect_err("budget must abort");
 
         assert_eq!(ok, 10);
-        assert_eq!(error.kind(), std::io::ErrorKind::Other);
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        sink.flush().expect("flush succeeds");
         let payload = sink.into_inner();
         assert_eq!(payload.len(), 10);
         assert_eq!(payload, b"payload123");

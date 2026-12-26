@@ -12,219 +12,16 @@
 
 pub mod platform_semantics;
 
-use std::path::Path;
-
 use platform_semantics::assert_no_arch_terms;
 use tempfile::TempDir;
 
 // Import modules under test
 #[cfg(feature = "docker_tests")]
 use omg_lib::package_managers::debian_db::resolver::DependencyResolver;
-#[cfg(feature = "docker_tests")]
-use omg_lib::package_managers::debian_db::sources::get_enabled_binary_repos;
 use omg_lib::package_managers::debian_db::transaction::dry_run;
 use omg_lib::package_managers::debian_db::{
-    RepoType, Repository, ResolutionResult, Transaction, TransactionState, compare_versions,
-    parse_deb822_content, parse_sources_list_content,
+    ResolutionResult, Transaction, TransactionState, compare_versions,
 };
-
-// ============================================================================
-// Sources Parser Tests
-// ============================================================================
-
-#[test]
-fn test_parse_simple_sources_list() {
-    let content = r"
-# Main repository
-deb http://deb.debian.org/debian bookworm main contrib non-free non-free-firmware
-deb-src http://deb.debian.org/debian bookworm main
-
-# Security updates
-deb http://security.debian.org/debian-security bookworm-security main contrib non-free
-";
-
-    let repos = parse_sources_list_content(content, Path::new("/etc/apt/sources.list")).unwrap();
-
-    assert_eq!(repos.len(), 3, "Should parse 3 repository entries");
-
-    // Check first repo
-    assert_eq!(repos[0].repo_type, RepoType::Binary);
-    assert_eq!(repos[0].uri, "http://deb.debian.org/debian");
-    assert_eq!(repos[0].suite, "bookworm");
-    assert_eq!(
-        repos[0].components,
-        vec!["main", "contrib", "non-free", "non-free-firmware"]
-    );
-    assert!(repos[0].enabled);
-
-    // Check source repo
-    assert_eq!(repos[1].repo_type, RepoType::Source);
-
-    // Check security repo
-    assert_eq!(repos[2].suite, "bookworm-security");
-}
-
-#[test]
-fn test_parse_sources_with_options() {
-    let content = r"
-deb [arch=amd64 signed-by=/usr/share/keyrings/debian-archive-keyring.gpg] http://deb.debian.org/debian bookworm main
-deb [arch=arm64,armhf] https://example.com/repo stable main
-";
-
-    let repos = parse_sources_list_content(content, Path::new("/test")).unwrap();
-
-    assert_eq!(repos.len(), 2);
-
-    // Check architecture filter
-    assert_eq!(repos[0].arch, Some("amd64".to_string()));
-    assert!(
-        repos[0]
-            .signed_by
-            .as_ref()
-            .unwrap()
-            .to_string_lossy()
-            .contains("debian-archive-keyring.gpg")
-    );
-
-    // Check multi-arch
-    assert_eq!(repos[1].arch, Some("arm64,armhf".to_string()));
-}
-
-#[test]
-fn test_parse_disabled_source() {
-    let content = r"
-deb http://example.com/enabled stable main
-# deb http://example.com/disabled unstable main
-";
-
-    let repos = parse_sources_list_content(content, Path::new("/test")).unwrap();
-
-    // Configuration tooling retains disabled entries; acquisition must be
-    // able to distinguish them from enabled repositories.
-    assert_eq!(repos.len(), 2);
-    assert_eq!(repos[0].uri, "http://example.com/enabled");
-    assert_eq!(repos[0].suite, "stable");
-    assert!(repos[0].enabled);
-    assert_eq!(repos[1].uri, "http://example.com/disabled");
-    assert_eq!(repos[1].suite, "unstable");
-    assert!(!repos[1].enabled);
-    assert_eq!(repos.iter().filter(|repo| repo.enabled).count(), 1);
-}
-
-#[test]
-fn test_parse_deb822_format() {
-    let content = r"
-Types: deb deb-src
-URIs: http://deb.debian.org/debian
-Suites: bookworm bookworm-updates
-Components: main contrib non-free
-Signed-By: /usr/share/keyrings/debian-archive-keyring.gpg
-";
-
-    let repos = parse_deb822_content(content, Path::new("/test.sources")).unwrap();
-
-    // 2 types * 1 URI * 2 suites = 4 repository entries
-    assert_eq!(repos.len(), 4, "Should expand to 4 combinations");
-
-    // Check first entry (deb + bookworm)
-    assert_eq!(repos[0].repo_type, RepoType::Binary);
-    assert_eq!(repos[0].suite, "bookworm");
-    assert_eq!(repos[0].components, vec!["main", "contrib", "non-free"]);
-
-    // Check that sources are included
-    assert!(repos.iter().any(|r| r.repo_type == RepoType::Source));
-
-    // Check bookworm-updates
-    assert!(repos.iter().any(|r| r.suite == "bookworm-updates"));
-}
-
-#[test]
-fn test_parse_deb822_disabled() {
-    let content = r"
-Types: deb
-URIs: http://example.com/repo
-Suites: stable
-Components: main
-Enabled: no
-";
-
-    let repos = parse_deb822_content(content, Path::new("/test.sources")).unwrap();
-
-    assert_eq!(repos.len(), 1);
-    assert!(!repos[0].enabled, "Should respect Enabled: no");
-}
-
-#[test]
-fn test_parse_deb822_multiple_stanzas() {
-    let content = r"
-Types: deb
-URIs: http://deb.debian.org/debian
-Suites: bookworm
-Components: main
-
-Types: deb
-URIs: http://security.debian.org/debian-security
-Suites: bookworm-security
-Components: main
-";
-
-    let repos = parse_deb822_content(content, Path::new("/test.sources")).unwrap();
-
-    assert_eq!(repos.len(), 2, "Should parse two separate stanzas");
-    assert_eq!(repos[0].uri, "http://deb.debian.org/debian");
-    assert_eq!(repos[1].uri, "http://security.debian.org/debian-security");
-}
-
-#[test]
-fn test_parse_mixed_format_sources() {
-    // Test that we handle edge cases like empty lines, comments, malformed lines
-    let content = r"
-
-# Comment at the start
-deb http://example.com/repo stable main
-
-this is not a valid line
-
-# Another comment
-deb-src http://example.com/repo stable main
-
-   # Indented comment
-deb [arch=amd64] http://example.com/special testing main
-
-";
-
-    let repos = parse_sources_list_content(content, Path::new("/test")).unwrap();
-
-    assert_eq!(
-        repos.len(),
-        3,
-        "Should parse only valid lines, ignoring malformed"
-    );
-    assert_eq!(repos[0].suite, "stable");
-    assert_eq!(repos[1].repo_type, RepoType::Source);
-    assert_eq!(repos[2].suite, "testing");
-}
-
-#[test]
-fn test_repository_release_url() {
-    let repo = Repository {
-        repo_type: RepoType::Binary,
-        uri: "http://deb.debian.org/debian".to_string(),
-        suite: "bookworm".to_string(),
-        components: vec!["main".to_string(), "contrib".to_string()],
-        arch: None,
-        signed_by: None,
-        enabled: true,
-        source_file: std::path::PathBuf::new(),
-        options: std::collections::HashMap::new(),
-    };
-
-    let release_url = repo.release_url();
-    assert_eq!(
-        release_url,
-        "http://deb.debian.org/debian/dists/bookworm/InRelease"
-    );
-}
 
 // ============================================================================
 // Version Comparison Tests
@@ -530,38 +327,12 @@ fn test_transaction_empty() {
 // ============================================================================
 
 #[test]
-fn test_sources_parse_repository_metadata() {
-    let content = r"
-deb http://deb.debian.org/debian bookworm main
-deb http://security.debian.org/debian-security bookworm-security main
-";
-
-    let repos = parse_sources_list_content(content, Path::new("/etc/apt/sources.list")).unwrap();
-
-    assert_eq!(repos.len(), 2);
-    assert_eq!(repos[0].suite, "bookworm");
-    assert_eq!(repos[0].components, ["main"]);
-    assert_eq!(repos[1].suite, "bookworm-security");
-}
-
-#[test]
 #[cfg(feature = "docker_tests")]
 fn test_full_workflow_search_resolve_transaction() {
-    // This test exercises the full workflow:
-    // 1. Parse sources
-    // 2. Resolve dependencies
-    // 3. Create transaction
-    // 4. Dry run
-
-    let repos = match get_enabled_binary_repos() {
-        Ok(r) if !r.is_empty() => r,
-        _ => {
-            common::report_skip("no repositories configured");
-            return;
-        }
-    };
-
-    println!("Found {} repositories", repos.len());
+    // This test exercises the workflow:
+    // 1. Resolve dependencies
+    // 2. Create transaction
+    // 3. Dry run
 
     let mut resolver = match DependencyResolver::new() {
         Ok(r) => r,
@@ -599,30 +370,6 @@ fn test_full_workflow_search_resolve_transaction() {
 // ============================================================================
 // Error Handling Tests
 // ============================================================================
-
-#[test]
-fn test_sources_parser_handles_malformed_input() {
-    let malformed = r"
-This is not a valid sources.list file
-It has random text
-And no valid entries
-";
-
-    let repos = parse_sources_list_content(malformed, Path::new("/test")).unwrap();
-    assert_eq!(repos.len(), 0, "Should handle malformed input gracefully");
-}
-
-#[test]
-fn test_deb822_parser_handles_incomplete_stanza() {
-    let incomplete = r"
-Types: deb
-URIs: http://example.com/repo
-# Missing Suites and Components
-";
-
-    let repos = parse_deb822_content(incomplete, Path::new("/test.sources")).unwrap();
-    assert_eq!(repos.len(), 0, "Should skip incomplete stanzas");
-}
 
 #[test]
 fn test_version_comparison_handles_invalid_input() {

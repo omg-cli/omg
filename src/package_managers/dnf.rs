@@ -3784,14 +3784,6 @@ impl DnfPackageManager {
         Ok(Self::unneeded_packages().await?.len())
     }
 
-    pub(crate) async fn orphan_packages() -> Result<Vec<String>> {
-        Ok(Self::unneeded_packages()
-            .await?
-            .into_iter()
-            .map(|package| format!("{}.{}", package.name, package.architecture))
-            .collect())
-    }
-
     pub(crate) async fn preview_orphan_cleanup() -> Result<DnfTransactionPreview> {
         Self::preview_declined_transaction(["--cacheonly", "autoremove"]).await
     }

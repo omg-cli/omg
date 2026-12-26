@@ -514,36 +514,6 @@ impl PacmanConfig {
     }
 }
 
-/// Repository names from the system pacman.conf.
-///
-/// Test-only surface today: no production caller exists, but the
-/// missing-config behavior is pinned by the test below, so the function
-/// stays for the test to exercise.
-#[cfg(test)]
-pub fn get_configured_repos() -> Result<Vec<String>> {
-    let conf_path = crate::core::paths::pacman_conf_path();
-    if !conf_path.exists() {
-        anyhow::bail!(
-            "pacman configuration does not exist: {}",
-            conf_path.display()
-        );
-    }
-
-    let config = PacmanConfig::parse(&conf_path)?;
-    let repos = config
-        .repos
-        .into_iter()
-        .map(|repo| repo.name)
-        .collect::<Vec<_>>();
-    if repos.is_empty() {
-        anyhow::bail!(
-            "pacman configuration contains no repositories: {}",
-            conf_path.display()
-        );
-    }
-    Ok(repos)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -621,27 +591,6 @@ mod tests {
                 .expect_err("invalid download identity");
             assert!(error.to_string().contains("DownloadUser"), "{error:#}");
         }
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn missing_pacman_config_is_not_replaced_with_fabricated_repositories() {
-        const NAME: &str = "core::pacman_conf::tests::missing_pacman_config_is_not_replaced_with_fabricated_repositories";
-        if crate::config::Settings::rerun_test_unprivileged(NAME) {
-            return;
-        }
-        if crate::core::testing::run_isolated_test(NAME) {
-            return;
-        }
-        assert!(!crate::core::is_root(), "fixture must run as ordinary user");
-        let directory = tempfile::tempdir().expect("temp dir");
-        let missing = directory.path().join("missing-pacman.conf");
-
-        temp_env::with_var("OMG_PACMAN_CONF", Some(missing.as_os_str()), || {
-            let error = get_configured_repos()
-                .expect_err("missing pacman config must be reported explicitly");
-            assert!(error.to_string().contains("does not exist"));
-        });
     }
 
     #[test]
