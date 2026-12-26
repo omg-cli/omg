@@ -568,7 +568,7 @@ fn makeflags_allowlist_rejects_shell_metacharacters() {
 #[test]
 fn load_rejects_dangling_config_symlink() {
     const NAME: &str = "config::settings::tests::load_rejects_dangling_config_symlink";
-    if crate::core::testing::run_isolated_test(NAME) {
+    if Settings::rerun_test_unprivileged(NAME) {
         return;
     }
     let dir = tempfile::tempdir().expect("temp dir");
@@ -602,6 +602,7 @@ fn load_rejects_dangling_config_symlink() {
     temp_env::with_vars(
         [
             ("OMG_CONFIG_DIR", Some(blocked_file.as_os_str())),
+            ("OMG_DATA_DIR", Some(dir.path().as_os_str())),
             ("OMG_NATIVE_TEST_DATA_DIR", Some("1".as_ref())),
             ("XDG_CONFIG_HOME", Some(blocked_dir.path().as_os_str())),
         ],

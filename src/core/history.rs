@@ -635,9 +635,11 @@ impl HistoryManager {
 fn open_regular_file_nofollow(
     path: &Path,
     options: &mut fs::OpenOptions,
-    #[cfg_attr(not(unix), allow(unused_variables))] mode: Option<u32>,
+    mode: Option<u32>,
     label: &str,
 ) -> std::io::Result<fs::File> {
+    #[cfg(not(unix))]
+    let _ = mode;
     #[cfg(not(unix))]
     if fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) {
         return Err(std::io::Error::new(

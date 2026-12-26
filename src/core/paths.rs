@@ -15,9 +15,9 @@ use std::sync::RwLock;
 #[cfg(any(test, debug_assertions))]
 #[derive(Default, Debug)]
 struct PathOverrides {
-    #[cfg_attr(not(feature = "arch"), allow(dead_code))]
+    #[cfg(feature = "arch")]
     pacman_root: Option<PathBuf>,
-    #[cfg_attr(not(feature = "arch"), allow(dead_code))]
+    #[cfg(feature = "arch")]
     pacman_db_dir: Option<PathBuf>,
 }
 
@@ -36,11 +36,18 @@ fn get_overrides() -> &'static RwLock<PathOverrides> {
 /// release binaries ship without this API.
 #[cfg(any(test, debug_assertions))]
 pub fn set_test_overrides(root: Option<PathBuf>, db_dir: Option<PathBuf>) {
-    let mut guard = get_overrides()
-        .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    guard.pacman_root = root;
-    guard.pacman_db_dir = db_dir;
+    #[cfg(feature = "arch")]
+    {
+        let mut guard = get_overrides()
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.pacman_root = root;
+        guard.pacman_db_dir = db_dir;
+    }
+    #[cfg(not(feature = "arch"))]
+    {
+        let _ = (root, db_dir);
+    }
 }
 
 /// Reset all path overrides. Test/debug builds only; see [`set_test_overrides`].

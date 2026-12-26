@@ -767,12 +767,24 @@ mod coverage_tests {
             let make_bin = bin_dir.join("make");
             fs::write(&make_bin, "#!/bin/sh\nprintf \"%s\" \"$1\" > made\n").expect("write make");
             fs::set_permissions(&make_bin, fs::Permissions::from_mode(0o755)).expect("chmod make");
-            let node_bin = bin_dir.join("node");
+            let fallback_data = sandbox.path().join("fallback-data");
+            let managed_node_bin = fallback_data.join("versions/node/22.0.0/bin");
+            fs::create_dir_all(&managed_node_bin).expect("managed node bin");
+            fs::set_permissions(&fallback_data, fs::Permissions::from_mode(0o700))
+                .expect("chmod fallback data");
+            let node_bin = managed_node_bin.join("node");
             fs::write(&node_bin, "#!/bin/sh\nexit 0\n").expect("write node");
             fs::set_permissions(&node_bin, fs::Permissions::from_mode(0o755)).expect("chmod node");
-            temp_env::with_var("PATH", Some(bin_dir.as_os_str()), || {
-                run_task_in(&fallback_dir, "custom", &[]).expect("Makefile fallback succeeds");
-            });
+            temp_env::with_vars(
+                [
+                    ("PATH", Some(bin_dir.as_os_str())),
+                    ("OMG_DATA_DIR", Some(fallback_data.as_os_str())),
+                    ("OMG_NATIVE_TEST_DATA_DIR", Some(OsStr::new("1"))),
+                ],
+                || {
+                    run_task_in(&fallback_dir, "custom", &[]).expect("Makefile fallback succeeds");
+                },
+            );
             assert_eq!(
                 fs::read_to_string(fallback_dir.join("made")).expect("made"),
                 "custom"
