@@ -201,6 +201,14 @@ async fn stage_unchanged_database(live: &Path, staged: &Path, modified: SystemTi
     persist_same_dir_temp(writer.into_inner(), temporary_path, staged, Some(modified)).await
 }
 
+fn is_retryable_transfer_error(error: &anyhow::Error) -> bool {
+    error.chain().any(|source| {
+        source.downcast_ref::<reqwest::Error>().is_some_and(|err| {
+            crate::core::http::is_retryable_error(err) || err.is_body() || err.is_decode()
+        })
+    })
+}
+
 enum SignatureDownloadOutcome {
     Ok,
     Retryable(anyhow::Error),
@@ -288,7 +296,10 @@ async fn download_database_signature_once(
     .await
     {
         Ok(()) => SignatureDownloadOutcome::Ok,
-        Err(error) => SignatureDownloadOutcome::Retryable(error),
+        Err(error) if is_retryable_transfer_error(&error) => {
+            SignatureDownloadOutcome::Retryable(error)
+        }
+        Err(error) => SignatureDownloadOutcome::NextMirror(error),
     }
 }
 
@@ -326,6 +337,33 @@ async fn download_database_signature(
 }
 
 async fn download_db(
+    client: &Client,
+    urls: Vec<String>,
+    staged_dest: &Path,
+    staged_signature: &Path,
+    live_dest: &Path,
+    siglevel: alpm::SigLevel,
+    task: &ProgressTask,
+) -> Result<()> {
+    let result = download_db_inner(
+        client,
+        urls,
+        staged_dest,
+        staged_signature,
+        live_dest,
+        siglevel,
+        task,
+    )
+    .await;
+    task.finish(if result.is_ok() {
+        Outcome::Done
+    } else {
+        Outcome::Failed
+    });
+    result
+}
+
+async fn download_db_inner(
     client: &Client,
     mut urls: Vec<String>,
     staged_dest: &Path,
@@ -411,10 +449,7 @@ async fn download_db(
                 )
                 .await
                 {
-                    Ok(()) => {
-                        task.finish(Outcome::Done);
-                        return Ok(());
-                    }
+                    Ok(()) => return Ok(()),
                     Err(error) => {
                         last_error = Some(error);
                         break;
@@ -444,8 +479,12 @@ async fn download_db(
             )
             .await
             {
+                let retryable = is_retryable_transfer_error(&error);
                 last_error = Some(error);
-                continue;
+                if retryable {
+                    continue;
+                }
+                break;
             }
             if let Err(error) = download_database_signature(
                 client,
@@ -460,12 +499,10 @@ async fn download_db(
                 break;
             }
 
-            task.finish(Outcome::Done);
             return Ok(());
         }
     }
 
-    task.finish(Outcome::Failed);
     Err(last_error.unwrap_or_else(|| anyhow::anyhow!("No mirrors available")))
 }
 
@@ -614,13 +651,8 @@ fn commit_staged_files_checked(
     );
 
     let root = paths::pacman_root_result()?;
-    let mut alpm = alpm::Alpm::new(
-        root.to_str().context("Pacman root must be valid UTF-8")?,
-        database_root
-            .to_str()
-            .context("Pacman database path must be valid UTF-8")?,
-    )
-    .context("Failed to initialize package database writer")?;
+    let mut alpm = crate::package_managers::alpm_ops::open_alpm_at(&root, database_root)
+        .context("Failed to initialize package database writer")?;
     crate::package_managers::alpm_ops::check_database_lock(database_root)?;
     alpm.trans_init(alpm::TransFlag::empty()).with_context(|| {
         format!(
@@ -1899,7 +1931,7 @@ mod tests {
         .expect_err("403 advances to next mirror");
         assert!(forbidden_err.to_string().contains("403"));
 
-        let url_empty = spawn_http_script(vec![r200_empty, r200_empty, r200_empty]).await;
+        let url_empty = spawn_http_script(vec![r200_empty]).await;
         let empty_err = download_database_signature(
             &client,
             &url_empty,
@@ -1908,8 +1940,22 @@ mod tests {
             alpm::SigLevel::DATABASE,
         )
         .await
-        .expect_err("empty signature body exhausts retries");
+        .expect_err("empty signature body fails immediately without retrying");
         assert!(empty_err.to_string().contains("was empty"));
+
+        let r200_truncated =
+            "HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\nabc";
+        let r200_sig_ok = "HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\nsig";
+        let url_truncated_then_ok = spawn_http_script(vec![r200_truncated, r200_sig_ok]).await;
+        download_database_signature(
+            &client,
+            &url_truncated_then_ok,
+            &staged_sig,
+            &live_sig,
+            alpm::SigLevel::DATABASE,
+        )
+        .await?;
+        assert_eq!(std::fs::read(&staged_sig)?, b"sig");
         Ok(())
     }
 
@@ -1991,6 +2037,56 @@ mod tests {
         .await
         .expect_err("304 with failing signature fails");
         assert!(sig_304_err.to_string().contains("403"));
+
+        let r200_empty = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        let url_empty_db = spawn_http_script(vec![r200_empty]).await;
+        let empty_db_err = download_db(
+            &client,
+            vec![url_empty_db],
+            &staged,
+            &staged_sig,
+            &dir.path().join("missing-live.db"),
+            alpm::SigLevel::NONE,
+            &task,
+        )
+        .await
+        .expect_err("empty database body fails without retrying the same mirror");
+        assert!(empty_db_err.to_string().contains("was empty"));
+
+        let r200_truncated =
+            "HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\nabc";
+        let url_truncated_then_ok = spawn_http_script(vec![r200_truncated, r200_db]).await;
+        download_db(
+            &client,
+            vec![url_truncated_then_ok],
+            &staged,
+            &staged_sig,
+            &dir.path().join("missing-live.db"),
+            alpm::SigLevel::NONE,
+            &task,
+        )
+        .await?;
+        assert_eq!(std::fs::read(&staged)?, b"db");
+
+        let blocker = dir.path().join("stage-blocker");
+        std::fs::write(&blocker, b"file")?;
+        let url_304_stage_fail = spawn_http_script(vec![r304]).await;
+        let stage_304_err = download_db(
+            &client,
+            vec![url_304_stage_fail],
+            &blocker.join("nested/staged.db"),
+            &staged_sig,
+            &live,
+            alpm::SigLevel::NONE,
+            &task,
+        )
+        .await
+        .expect_err("304 staging error must propagate after finishing progress task");
+        assert!(
+            stage_304_err
+                .to_string()
+                .contains("Failed to stage unchanged database")
+        );
         Ok(())
     }
 }

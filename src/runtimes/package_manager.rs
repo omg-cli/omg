@@ -31,55 +31,67 @@ pub(super) fn managed_versions(tools_dir: &Path, runtime: &str) -> Result<PathBu
     Ok(versions)
 }
 
-pub(crate) struct ManagedRuntime {
+pub(super) struct SelectedRuntime {
     runtime: String,
     versions: PathBuf,
     version: String,
     root: PathBuf,
-    admission: RuntimeAdmission,
     _lease: RuntimeLease,
 }
 
-impl ManagedRuntime {
-    pub(crate) fn open(
+impl SelectedRuntime {
+    pub(super) fn open(
         runtime: &str,
         tools_dir: &Path,
-        security: &RuntimeSecurity,
+        missing_context: Option<&str>,
     ) -> Result<Self> {
-        ensure!(
-            matches!(runtime, "rust" | "go" | "python" | "ruby"),
-            "Unsupported package-manager runtime: {runtime}"
-        );
-        let versions = managed_versions(tools_dir, runtime)?;
+        let versions = match missing_context {
+            Some(message) => managed_versions(tools_dir, runtime).context(message.to_owned())?,
+            None => managed_versions(tools_dir, runtime)?,
+        };
         let lease = try_lock_runtime_use(&versions)?;
-        let version = get_current_version(&versions).with_context(|| {
-            format!(
-                "Package installation requires a selected OMG-managed {runtime}; run omg use {runtime} <version> first"
-            )
-        })?;
+        let version = match missing_context {
+            Some(message) => get_current_version(&versions).context(message.to_owned())?,
+            None => get_current_version(&versions).with_context(|| {
+                format!(
+                    "Package installation requires a selected OMG-managed {runtime}; run omg use {runtime} <version> first"
+                )
+            })?,
+        };
         crate::core::security::validate_runtime_version(&version)?;
         let root = versions.join(&version).canonicalize()?;
         ensure!(
             root.parent() == Some(versions.as_path()),
             "Selected managed {runtime} escapes its versions tree"
         );
-        let admission = security.installed(runtime, &root, ReviewMode::FreshAttended)?;
-        let selected = Self {
+        Ok(Self {
             runtime: runtime.to_owned(),
             versions,
             version,
             root,
-            admission,
             _lease: lease,
-        };
-        // `security.installed` already verified the runtime tree under the
-        // shared use lease (flock(2)); only re-check selection here instead of
-        // hashing the tree twice back-to-back.
-        selected.verify_selection()?;
-        Ok(selected)
+        })
     }
 
-    fn bin_dir(&self) -> Result<PathBuf> {
+    pub(super) fn version(&self) -> &str {
+        &self.version
+    }
+
+    pub(super) fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub(super) fn verify_selection(&self) -> Result<()> {
+        ensure!(
+            get_current_version(&self.versions).as_deref() == Some(self.version.as_str())
+                && self.versions.join(&self.version).canonicalize()? == self.root,
+            "Selected managed {} changed after advisory review",
+            self.runtime
+        );
+        Ok(())
+    }
+
+    pub(super) fn bin_dir(&self) -> Result<PathBuf> {
         let bin = self.root.join("bin").canonicalize()?;
         ensure!(
             bin.starts_with(&self.root) && bin.is_dir(),
@@ -89,7 +101,7 @@ impl ManagedRuntime {
         Ok(bin)
     }
 
-    pub(crate) fn command_path(&self, name: &str) -> Result<PathBuf> {
+    pub(super) fn resolve_contained_bin_entry(&self, name: &str) -> Result<PathBuf> {
         let mut components = Path::new(name).components();
         ensure!(
             matches!(components.next(), Some(Component::Normal(_))) && components.next().is_none(),
@@ -101,6 +113,40 @@ impl ManagedRuntime {
             "Managed {} command escapes its runtime",
             self.runtime
         );
+        Ok(command)
+    }
+}
+
+pub(crate) struct ManagedRuntime {
+    selected: SelectedRuntime,
+    admission: RuntimeAdmission,
+}
+
+impl ManagedRuntime {
+    pub(crate) fn open(
+        runtime: &str,
+        tools_dir: &Path,
+        security: &RuntimeSecurity,
+    ) -> Result<Self> {
+        ensure!(
+            matches!(runtime, "rust" | "go" | "python" | "ruby" | "node"),
+            "Unsupported package-manager runtime: {runtime}"
+        );
+        let selected = SelectedRuntime::open(runtime, tools_dir, None)?;
+        let admission = security.installed(runtime, selected.root(), ReviewMode::FreshAttended)?;
+        let managed = Self {
+            selected,
+            admission,
+        };
+        // `security.installed` already verified the runtime tree under the
+        // shared use lease (flock(2)); only re-check selection here instead of
+        // hashing the tree twice back-to-back.
+        managed.verify_selection()?;
+        Ok(managed)
+    }
+
+    pub(crate) fn command_path(&self, name: &str) -> Result<PathBuf> {
+        let command = self.selected.resolve_contained_bin_entry(name)?;
         let metadata = std::fs::metadata(&command)?;
         ensure!(metadata.is_file(), "Managed command is not a regular file");
         #[cfg(unix)]
@@ -111,32 +157,29 @@ impl ManagedRuntime {
                 "Managed command is not executable"
             );
         }
-        self.verify()?;
+        // The shared `RuntimeLease` prevents concurrent runtime mutation and
+        // `open`/`verify`/`identity_context` hash the full tree; checking
+        // selection here avoids re-hashing up to 8 GiB on every executable lookup.
+        self.verify_selection()?;
         Ok(command)
     }
 
     fn verify_selection(&self) -> Result<()> {
-        ensure!(
-            get_current_version(&self.versions).as_deref() == Some(self.version.as_str())
-                && self.versions.join(&self.version).canonicalize()? == self.root,
-            "Selected managed {} changed after advisory review",
-            self.runtime
-        );
-        Ok(())
+        self.selected.verify_selection()
     }
 
     pub(crate) fn verify(&self) -> Result<()> {
         self.verify_selection()?;
-        self.admission.verify(&self.root)
+        self.admission.verify(self.selected.root())
     }
 
     pub(crate) fn identity_context(&self) -> Result<String> {
         self.verify_selection()?;
         // The admission rechecks the installed tree when it builds its identity.
         Ok(serde_json::json!({
-            "runtime": self.runtime,
-            "version": self.version,
-            "root": self.root,
+            "runtime": self.selected.runtime,
+            "version": self.selected.version,
+            "root": self.selected.root,
             "admission": self.admission.identity_context()?,
         })
         .to_string())
@@ -188,7 +231,7 @@ mod tests {
         let tools = owner.path().join("tools");
         let first = ManagedRuntime::open("rust", &tools, &RuntimeSecurity::fixture())?;
         let second = ManagedRuntime::open("rust", &tools, &RuntimeSecurity::fixture())?;
-        assert_eq!(first.root, root.canonicalize()?);
+        assert_eq!(first.selected.root(), root.canonicalize()?.as_path());
         assert_eq!(
             first.command_path("cargo")?,
             root.join("bin/cargo").canonicalize()?
@@ -340,8 +383,20 @@ mod tests {
         fs::create_dir(owner.path().join("versions"))?;
         symlink(external.path().join("go"), owner.path().join("versions/go"))?;
         assert!(ManagedRuntime::open("go", &tools, &RuntimeSecurity::fixture()).is_err());
-        assert!(ManagedRuntime::open("node", &tools, &RuntimeSecurity::fixture()).is_err());
+        assert!(ManagedRuntime::open("unknown", &tools, &RuntimeSecurity::fixture()).is_err());
         assert!(ManagedRuntime::open("go", Path::new("/"), &RuntimeSecurity::fixture()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn managed_runtime_accepts_node_and_resolves_bin_entries() -> Result<()> {
+        let (owner, root) = fixture("node", &["node", "npm"])?;
+        let tools = owner.path().join("tools");
+        let managed = ManagedRuntime::open("node", &tools, &RuntimeSecurity::fixture())?;
+        assert_eq!(
+            managed.command_path("node")?,
+            root.join("bin/node").canonicalize()?
+        );
         Ok(())
     }
 }

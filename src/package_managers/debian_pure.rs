@@ -239,8 +239,6 @@ fn compute_updates() -> Result<Vec<UpdateInfo>> {
 }
 
 fn updates_for_installed(installed: &[debian_db::DpkgPackageEntry]) -> Result<Vec<UpdateInfo>> {
-    use rayon::prelude::*;
-
     if installed.is_empty() {
         return Ok(Vec::new());
     }
@@ -260,71 +258,35 @@ fn updates_for_installed(installed: &[debian_db::DpkgPackageEntry]) -> Result<Ve
 
     debian_db::ensure_index_loaded()?;
     let index_pkgs = debian_db::get_detailed_packages()?;
-    let host_arch = debian_db::debian_arch();
-
-    // Parallel version comparisons using Debian Policy §5.6.12 ordering.
-    // Exact string equality short-circuits unchanged packages without parsing.
-    let candidates: Vec<_> = index_pkgs
-        .par_iter()
-        .filter_map(|pkg| {
-            let installed_ver = debian_db::db::installed_version_for_arch(
-                &installed_map,
-                &pkg.name,
-                &pkg.architecture,
-                host_arch,
-            )?;
-            if pkg.version == installed_ver {
-                return None;
-            }
-            (crate::package_managers::types::compare_deb_versions(&pkg.version, installed_ver)
-                == std::cmp::Ordering::Greater)
-                .then(|| {
-                    (
-                        debian_db::DpkgPackageEntry::selector(pkg.name.clone(), &pkg.architecture),
-                        installed_ver.to_string(),
-                        pkg.version.clone(),
-                    )
-                })
-        })
-        .collect();
-
-    Ok(update_info(debian_db::db::best_update_versions(candidates)))
+    Ok(updates_from_packages(
+        &installed_map,
+        &index_pkgs,
+        debian_db::debian_arch(),
+    ))
 }
 
-#[cfg(all(test, unix))]
-fn updates_from_slices(
-    installed: &[debian_db::DpkgPackageEntry],
+fn updates_from_packages(
+    installed_map: &ahash::AHashMap<(&str, &str), &str>,
     available: &[debian_db::DebianPackage],
     host_arch: &str,
 ) -> Vec<UpdateInfo> {
-    if installed.is_empty() {
-        return Vec::new();
-    }
-    let installed_map = build_installed_map(installed);
-    let candidates = available.iter().filter_map(|pkg| {
-        let installed_ver = debian_db::db::installed_version_for_arch(
-            &installed_map,
-            &pkg.name,
-            &pkg.architecture,
-            host_arch,
-        )?;
-        if pkg.version == installed_ver {
-            return None;
-        }
-        (crate::package_managers::types::compare_deb_versions(&pkg.version, installed_ver)
-            == std::cmp::Ordering::Greater)
-            .then(|| {
-                let name = if !pkg.architecture.is_empty()
-                    && pkg.architecture != host_arch
-                    && pkg.architecture != "all"
-                {
-                    format!("{}:{}", pkg.name, pkg.architecture)
-                } else {
-                    pkg.name.clone()
-                };
-                (name, installed_ver.to_string(), pkg.version.clone())
-            })
-    });
+    use rayon::prelude::*;
+
+    // Parallel version comparisons using Debian Policy §5.6.12 ordering.
+    // Exact string equality short-circuits unchanged packages without parsing.
+    let candidates: Vec<_> = available
+        .par_iter()
+        .filter_map(|pkg| {
+            debian_db::db::update_candidate_for_package(
+                installed_map,
+                &pkg.name,
+                &pkg.architecture,
+                &pkg.version,
+                host_arch,
+            )
+        })
+        .collect();
+
     update_info(debian_db::db::best_update_versions(candidates))
 }
 
@@ -477,7 +439,8 @@ mod tests {
             pkg("ca-certificates", "all", "20250419"),
         ];
 
-        let updates = super::updates_from_slices(&installed, &available, "amd64");
+        let installed_map = super::build_installed_map(&installed);
+        let updates = super::updates_from_packages(&installed_map, &available, "amd64");
         let summary: Vec<_> = updates
             .iter()
             .map(|u| {

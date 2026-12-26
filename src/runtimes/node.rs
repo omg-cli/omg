@@ -104,7 +104,7 @@ impl LtsStatus {
 pub(crate) struct NodeManager {
     security: super::security::RuntimeSecurity,
     versions_dir: PathBuf,
-    client: &'static reqwest::Client,
+    client: reqwest::Client,
 }
 
 impl NodeManager {
@@ -112,7 +112,7 @@ impl NodeManager {
         Self {
             security: super::security::RuntimeSecurity::default(),
             versions_dir: super::DATA_DIR.join("versions/node"),
-            client: download_client(),
+            client: download_client().clone(),
         }
     }
 
@@ -200,7 +200,7 @@ impl NodeManager {
         println!("{} Downloading {}...", style::informative("→"), filename);
         let download = begin_download(&self.versions_dir)?;
         let download_path = download.path().join(&filename);
-        download_with_progress(self.client, &url, &download_path, &checksum).await?;
+        download_with_progress(&self.client, &url, &download_path, &checksum).await?;
 
         println!("{} Extracting (pure Rust)...", style::informative("→"));
         let publisher =
@@ -218,16 +218,16 @@ impl NodeManager {
 
     async fn publish_install(&self, staging: &tempfile::TempDir, version: &str) -> Result<()> {
         super::common::require_regular_file(&staging.path().join("bin/node"))?;
-        let admission = self
+        let _admission = self
             .security
-            .prepare_staged(
+            .prepare_staged_async(
                 "node",
-                version,
-                staging.path(),
-                &self.versions_dir.join(version),
+                version.to_owned(),
+                staging.path().to_path_buf(),
+                self.versions_dir.join(version),
             )
+            .await
             .context("Failed to review staged Node.js runtime")?;
-        admission.before_execution(staging.path())?;
         let directory =
             fs::canonicalize(staging.path()).context("Failed to resolve Node.js candidate")?;
         probe_node(&directory, version, std::time::Duration::from_secs(5)).await?;
@@ -271,9 +271,10 @@ impl NodeManager {
     async fn fetch_checksum(&self, version: &str, filename: &str) -> Result<String> {
         let verifier = node_release_verifier()?;
         let url = format!("{NODE_DIST_URL}/v{version}/SHASUMS256.txt.asc");
-        let signed = crate::core::http::fetch_metadata_text_limited(self.client, &url, 1024 * 1024)
-            .await
-            .context("Failed to fetch Node.js checksum manifest")?;
+        let signed =
+            crate::core::http::fetch_metadata_text_limited(&self.client, &url, 1024 * 1024)
+                .await
+                .context("Failed to fetch Node.js checksum manifest")?;
         let plaintext = verifier.verify_cleartext_memory(signed.as_bytes(), 1024 * 1024)
             .context("Node checksum manifest is not authenticated by a currently trusted releaser; update OMG's reviewed release keys if the signing authority changed")?;
         let text =
@@ -304,7 +305,7 @@ impl NodeManager {
             "Node.js version {version} is not installed as a valid directory"
         );
         super::common::require_regular_file(&version_dir.join("bin/node"))?;
-        let admission = self
+        let _admission = self
             .security
             .installed(
                 "node",
@@ -312,7 +313,6 @@ impl NodeManager {
                 super::security::ReviewMode::FreshAttended,
             )
             .context("Failed to review installed Node.js runtime")?;
-        admission.verify(&self.versions_dir.join(&version))?;
         smoke_node(&version_dir, &version)?;
         activate_version_with_lease(&self.versions_dir, &version, Path::new("bin/node"), &lease)?;
         print_using("Node.js", &version, &self.versions_dir.join("current/bin"));
@@ -329,9 +329,9 @@ impl NodeManager {
 fn smoke_node(version_dir: &Path, expected: &str) -> Result<()> {
     let directory = fs::canonicalize(version_dir).context("Failed to resolve Node.js candidate")?;
     let expected = expected.to_owned();
-    crate::cli::tea::run_blocking_future(async move {
+    super::tool_artifacts::scoped_future(async move {
         probe_node(&directory, &expected, std::time::Duration::from_secs(5)).await
-    })?
+    })
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -542,11 +542,6 @@ mod terminal_group {
             read_member(pid, pgid)
         }
 
-        #[cfg(test)]
-        pub(in crate::runtimes::node) fn diagnostic_snapshot(pgid: i32) -> Result<Vec<Member>> {
-            snapshot(pgid)
-        }
-
         pub(in crate::runtimes::node) fn capture(pgid: i32) -> Result<OwnedLeader> {
             // SAFETY: these identity queries have no arguments or pointers.
             let (uid, ruid) = unsafe { (libc::geteuid(), libc::getuid()) };
@@ -600,14 +595,10 @@ mod terminal_group {
 }
 
 fn node_probe_exit_observed(group: nix::unistd::Pid) -> Result<bool> {
-    use rustix::process::{Pid, WaitId, WaitIdOptions, waitid};
-    let pid = Pid::from_raw(group.as_raw()).context("Invalid Node.js probe process ID")?;
-    Ok(waitid(
-        WaitId::Pid(pid),
-        WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT,
-    )
-    .context("Failed to observe Node.js probe exit")?
-    .is_some())
+    let pid = u32::try_from(group.as_raw()).context("Invalid Node.js probe process ID")?;
+    let observation = super::tool_artifacts::observe_child_exit(pid)
+        .context("Failed to observe Node.js probe exit")?;
+    Ok(observation == super::tool_artifacts::ChildObservation::Exited)
 }
 
 async fn observe_node_probe_exit(group: nix::unistd::Pid) -> Result<()> {
@@ -637,7 +628,7 @@ async fn probe_node(directory: &Path, expected: &str, deadline: std::time::Durat
         directory,
         expected,
         deadline,
-        |group| nix::sys::signal::killpg(group, nix::sys::signal::Signal::SIGKILL),
+        |group| super::tool_artifacts::kill_process_group(group.as_raw()),
         tokio::process::Child::start_kill,
     )
     .await
@@ -735,18 +726,9 @@ async fn probe_node_with_signals(
 
     // Every post-spawn path terminates the isolated group before reaping the
     // leader, including bounded-read failures and inherited-pipe timeouts.
-    #[cfg(all(test, target_os = "macos"))]
-    eprintln!(
-        "NODE_MAC_CLEANUP_BEFORE group={group} owned_leader={owned_leader:?} snapshot={:?}",
-        terminal_group::macos::diagnostic_snapshot(group.as_raw())
-    );
     let cleanup_end = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
     let observation_end = cleanup_end - std::time::Duration::from_millis(250);
     let group_signal = signal_group(group);
-    #[cfg(all(test, target_os = "macos"))]
-    eprintln!(
-        "NODE_MAC_GROUP_SIGNAL group={group} result={group_signal:?} owned_leader={owned_leader:?}"
-    );
     let leader_cleanup = if group_signal.is_err() && group_signal != Err(nix::errno::Errno::ESRCH) {
         node_probe_exit_observed(group).and_then(|terminal| {
             if terminal {
@@ -983,7 +965,7 @@ mod tests {
         let manager = NodeManager {
             security: crate::runtimes::security::RuntimeSecurity::fixture(),
             versions_dir: versions,
-            client: Box::leak(Box::new(fixture.client(true)?)),
+            client: fixture.client(true)?,
         };
         assert_eq!(manager.resolve_requested_version("20").await?, "20.11.1");
         assert!(manager.resolve_requested_version("22").await.is_err());
@@ -1008,7 +990,7 @@ mod tests {
         let manager = NodeManager {
             security: crate::runtimes::security::RuntimeSecurity::fixture(),
             versions_dir: directory.path().to_path_buf(),
-            client: Box::leak(Box::new(fixture.client(true)?)),
+            client: fixture.client(true)?,
         };
         assert_eq!(
             manager.fetch_checksum("24.22.3", filename).await?,
@@ -1058,7 +1040,7 @@ mod tests {
         let manager = NodeManager {
             security: crate::runtimes::security::RuntimeSecurity::fixture(),
             versions_dir: directory.path().to_path_buf(),
-            client: Box::leak(Box::new(fixture.client(true)?)),
+            client: fixture.client(true)?,
         };
         let error = manager
             .install("24.22.3")
@@ -1081,7 +1063,7 @@ mod tests {
         let manager = NodeManager {
             security: crate::runtimes::security::RuntimeSecurity::fixture(),
             versions_dir: directory.path().to_path_buf(),
-            client: Box::leak(Box::new(fixture.client(true)?)),
+            client: fixture.client(true)?,
         };
         let error = manager
             .install("24.22.3")
@@ -1472,7 +1454,7 @@ mod tests {
         let manager = NodeManager {
             security: crate::runtimes::security::RuntimeSecurity::fixture(),
             versions_dir: directory.path().to_path_buf(),
-            client: Box::leak(Box::new(client)),
+            client,
         };
         assert_eq!(manager.fetch_checksum("24.22.3", filename).await?, digest);
         assert_eq!(
@@ -1507,7 +1489,7 @@ mod tests {
         let manager = NodeManager {
             security: crate::runtimes::security::RuntimeSecurity::fixture(),
             versions_dir: directory.path().to_path_buf(),
-            client: Box::leak(Box::new(fixture.client(true)?)),
+            client: fixture.client(true)?,
         };
         assert!(
             manager
@@ -1558,7 +1540,7 @@ mod tests {
         let manager = NodeManager {
             security: crate::runtimes::security::RuntimeSecurity::fixture(),
             versions_dir: directory.path().to_path_buf(),
-            client: Box::leak(Box::new(fixture.client(true)?)),
+            client: fixture.client(true)?,
         };
         assert_eq!(manager.fetch_checksum("24.22.3", filename).await?, digest);
         assert_eq!(
@@ -1590,7 +1572,7 @@ mod tests {
         let manager = NodeManager {
             security: crate::runtimes::security::RuntimeSecurity::fixture(),
             versions_dir: fixture.versions.clone(),
-            client: download_client(),
+            client: download_client().clone(),
         };
         manager
             .install("24.22.3")
@@ -1642,7 +1624,7 @@ mod tests {
         let manager = NodeManager {
             security: crate::runtimes::security::RuntimeSecurity::fixture(),
             versions_dir: directory.path().to_path_buf(),
-            client: download_client(),
+            client: download_client().clone(),
         };
         let staging = begin_staged_install(directory.path())?;
         assert!(manager.publish_install(&staging, "22.0.0").await.is_err());
@@ -1726,7 +1708,7 @@ mod tests {
         let manager = NodeManager {
             security: crate::runtimes::security::RuntimeSecurity::fixture(),
             versions_dir: directory.path().to_path_buf(),
-            client: download_client(),
+            client: download_client().clone(),
         };
         let previous = directory.path().join("20.0.0");
         write_node_probe(&previous, "printf 'v20.0.0\\n'", true)?;
@@ -1881,7 +1863,7 @@ mod tests {
         }
         // This supervisor bounds the direct harness child. The controlled probe
         // descendant is cleaned up by its adopted-PID guard inside that child.
-        let output = crate::cli::tea::run_blocking_future(async move {
+        let output = crate::runtimes::tool_artifacts::scoped_future(async move {
             use tokio::io::AsyncReadExt as _;
             let mut child = tokio::process::Command::new(std::env::current_exe()?)
                 .args(["--exact", &test, "--nocapture"])
@@ -1913,7 +1895,7 @@ mod tests {
                     anyhow::bail!("Node descendant fixture failed its bound: {failure:?}")
                 }
             }
-        })??;
+        })?;
         println!("{}", String::from_utf8_lossy(&output.1));
         eprintln!("{}", String::from_utf8_lossy(&output.2));
         anyhow::ensure!(output.0.success(), "Owned Node descendant fixture failed");
@@ -2221,7 +2203,7 @@ mod tests {
         let manager = NodeManager {
             security: crate::runtimes::security::RuntimeSecurity::fixture(),
             versions_dir: directory.path().to_path_buf(),
-            client: download_client(),
+            client: download_client().clone(),
         };
         let previous = directory.path().join("20.0.0");
         write_node_probe(&previous, "printf 'v20.0.0\\n'", true)?;
@@ -2277,7 +2259,7 @@ mod tests {
         let manager = NodeManager {
             security: crate::runtimes::security::RuntimeSecurity::fixture(),
             versions_dir: directory.path().to_path_buf(),
-            client: download_client(),
+            client: download_client().clone(),
         };
         write_node_probe(
             &directory.path().join("20.0.0"),
@@ -2314,7 +2296,7 @@ mod tests {
         let manager = NodeManager {
             security: crate::runtimes::security::RuntimeSecurity::fixture(),
             versions_dir: directory.path().to_path_buf(),
-            client: download_client(),
+            client: download_client().clone(),
         };
         let staging = begin_staged_install(directory.path())?;
         write_node_probe(staging.path(), "printf 'v22.0.0\\n'", true)?;
@@ -2444,7 +2426,7 @@ mod tests {
         let manager = NodeManager {
             security: crate::runtimes::security::RuntimeSecurity::fixture(),
             versions_dir: versions.path().to_path_buf(),
-            client: Box::leak(Box::new(fixture.client(true)?)),
+            client: fixture.client(true)?,
         };
         assert_eq!(manager.resolve_alias("latest").await?, "21.0.0");
         assert_eq!(manager.resolve_alias("lts").await?, "20.10.0");
@@ -3272,7 +3254,7 @@ mod tests {
         let manager = NodeManager {
             security: crate::runtimes::security::RuntimeSecurity::fixture(),
             versions_dir: dir.path().to_path_buf(),
-            client: Box::leak(Box::new(dead_client)),
+            client: dead_client,
         };
         assert!(manager.resolve_requested_version("22").await.is_err());
         let file_dir = dir.path().join("not-a-dir");

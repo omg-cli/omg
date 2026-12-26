@@ -6,7 +6,6 @@
 use alpm_srcinfo::{MergedPackage, SourceInfoV1};
 use anyhow::{Context, Result};
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
 
 use super::types::{dependency_version_satisfies as output_version_satisfies, provision_satisfies};
 
@@ -23,20 +22,6 @@ pub(crate) fn dependency_name(dependency: &str) -> &str {
     dependency
         .find(['>', '<', '='])
         .map_or(dependency, |index| &dependency[..index])
-}
-
-/// Read bounded current `.SRCINFO` and check the requested output dependencies.
-pub fn check_dependencies_for_outputs(
-    pkg_dir: &Path,
-    requested_outputs: &[String],
-) -> Result<DependencyInfo> {
-    let Some(srcinfo) = super::aur::source_file::read_srcinfo(pkg_dir)? else {
-        return Ok(DependencyInfo {
-            missing: Vec::new(),
-            package_outputs: requested_outputs.to_vec(),
-        });
-    };
-    check_dependencies_from_metadata(&srcinfo, requested_outputs)
 }
 
 pub(crate) fn check_dependencies_from_metadata(
@@ -228,13 +213,13 @@ mod tests {
     use super::{SourceInfoV1, dependency_info, dependency_plan, output_version_satisfies};
 
     #[test]
-    fn public_dependency_reader_preserves_requests_when_metadata_is_absent() {
+    fn metadata_reader_returns_none_when_srcinfo_is_absent() {
         let directory = tempfile::tempdir().expect("private source directory");
-        let requested = vec!["example-docs".to_owned(), "example-cli".to_owned()];
-        let info = super::check_dependencies_for_outputs(directory.path(), &requested)
-            .expect("absent metadata has no declared dependencies");
-        assert!(info.missing.is_empty());
-        assert_eq!(info.package_outputs, requested);
+        assert!(
+            crate::package_managers::aur::source_file::read_srcinfo(directory.path())
+                .expect("absent metadata must succeed")
+                .is_none()
+        );
         assert!(
             directory
                 .path()
@@ -286,8 +271,11 @@ mod tests {
                 ("OMG_CACHE_DIR", Some(directory.path().as_os_str())),
             ],
             || {
+                let srcinfo = crate::package_managers::aur::source_file::read_srcinfo(&source)
+                    .expect("bounded metadata")
+                    .expect(".SRCINFO fixture must exist");
                 let info =
-                    super::check_dependencies_for_outputs(&source, &["example-cli".to_owned()])
+                    super::check_dependencies_from_metadata(&srcinfo, &["example-cli".to_owned()])
                         .expect("bounded metadata and private native installed state");
                 assert_eq!(info.package_outputs, ["example-cli", "example-lib"]);
                 assert_eq!(info.missing, ["external-old>=2"]);

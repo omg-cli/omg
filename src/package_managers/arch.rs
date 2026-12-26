@@ -4,9 +4,7 @@ use std::pin::Pin;
 use anyhow::Result as AnyhowResult;
 
 use crate::core::{Package, PackageSource, can_write_pacman_db, privilege};
-use crate::package_managers::{
-    TransactionKind, get_system_status, invalidate_caches, traits::PackageManager,
-};
+use crate::package_managers::{TransactionKind, invalidate_caches, traits::PackageManager};
 
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -122,46 +120,40 @@ pub fn execute_native_omarchy_operation(
                 names.push("archlinuxarm-keyring".to_owned());
             }
             let path = std::path::Path::new("/usr/share/omarchy-platform/keyrings");
-            use std::io::Read;
-            use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-            match std::fs::OpenOptions::new()
-                .read(true)
-                .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
-                .open(path)
-            {
-                Ok(file) => {
-                    let metadata = file.metadata()?;
+            use std::os::unix::fs::MetadataExt;
+            if let Some((bytes, _)) =
+                super::read_regular_file_bounded_sync_if(path, MAX_KEYRING_LIST_BYTES, |metadata| {
                     anyhow::ensure!(
-                        metadata.is_file() && metadata.uid() == 0 && metadata.mode() & 0o022 == 0,
+                        metadata.uid() == 0 && metadata.mode() & 0o022 == 0,
                         "Platform keyring list must be a root-controlled regular file"
                     );
-                    let mut contents = String::new();
-                    file.take(MAX_KEYRING_LIST_BYTES as u64 + 1)
-                        .read_to_string(&mut contents)?;
                     anyhow::ensure!(
-                        contents.len() <= MAX_KEYRING_LIST_BYTES,
+                        metadata.len() <= MAX_KEYRING_LIST_BYTES as u64,
                         "Platform keyring list exceeds its limit"
                     );
-                    for line in contents.lines() {
-                        let name = line.trim();
-                        if name.is_empty() || name.starts_with('#') {
-                            continue;
-                        }
-                        if !name.ends_with("-keyring")
-                            || crate::core::security::validate_package_name(name).is_err()
-                        {
-                            tracing::warn!("Ignoring invalid platform keyring package name");
-                            continue;
-                        }
-                        if !names.iter().any(|existing| existing == name)
-                            && super::is_installed_fast(name)?
-                        {
-                            names.push(name.to_owned());
-                        }
+                    Ok(true)
+                })
+                .context("Cannot read platform keyring packages")?
+            {
+                let contents =
+                    String::from_utf8(bytes).context("Cannot read platform keyring packages")?;
+                for line in contents.lines() {
+                    let name = line.trim();
+                    if name.is_empty() || name.starts_with('#') {
+                        continue;
+                    }
+                    if !name.ends_with("-keyring")
+                        || crate::core::security::validate_package_name(name).is_err()
+                    {
+                        tracing::warn!("Ignoring invalid platform keyring package name");
+                        continue;
+                    }
+                    if !names.iter().any(|existing| existing == name)
+                        && super::is_installed_fast(name)?
+                    {
+                        names.push(name.to_owned());
                     }
                 }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error).context("Cannot read platform keyring packages"),
             }
             names
         }
@@ -179,10 +171,7 @@ pub fn execute_native_omarchy_operation(
         }
     };
     if operation == NativeOmarchyOperation::RefreshKeyrings {
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?
-            .block_on(super::sync_databases_parallel())?;
+        super::block_on_live(super::sync_databases_parallel())?;
     }
     if operation != NativeOmarchyOperation::UpgradeRepositories && targets.is_empty() {
         return Ok(());
@@ -389,9 +378,30 @@ where
     F: FnOnce() -> Fut,
     Fut: Future<Output = AnyhowResult<()>>,
 {
+    run_privileged_operation_with_result(command, packages, command_options, operation)
+        .await
+        .map(|_| ())
+}
+
+async fn run_privileged_operation_with_result<T, F, Fut>(
+    command: &str,
+    packages: &[String],
+    command_options: &[&str],
+    operation: F,
+) -> AnyhowResult<Option<T>>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = AnyhowResult<T>>,
+{
     if can_write_pacman_db() {
         tracing::debug!("Using direct ALPM access as root");
-        return finish_native_write(operation()).await;
+        let mut output = None;
+        finish_native_write(async {
+            output = Some(operation().await?);
+            Ok(())
+        })
+        .await?;
+        return Ok(output);
     }
 
     // A live parent spinner redraws over sudo's password prompt and over the
@@ -415,7 +425,7 @@ where
         }
         privilege::run_privileged_child(&args).await
     };
-    finish_native_write(operation).await
+    finish_native_write(operation).await.map(|()| None)
 }
 
 pub(crate) async fn finish_native_write(
@@ -529,7 +539,7 @@ impl PackageManager for ArchPackageManager {
         let query = query.to_string();
         Box::pin(async move {
             tokio::task::spawn_blocking(move || {
-                let results = crate::package_managers::search_sync(&query)?;
+                let results = super::alpm_direct::search_sync(&query)?;
                 Ok(results.into_iter().map(Package::from).collect())
             })
             .await?
@@ -603,9 +613,13 @@ impl PackageManager for ArchPackageManager {
 
     fn sync(&self) -> Pin<Box<dyn Future<Output = AnyhowResult<()>> + Send + '_>> {
         Box::pin(async move {
-            LAST_SYNCED_REPOS.store(0, std::sync::atomic::Ordering::Relaxed);
-            sync_with_runner(|| {
-                run_privileged_operation("sync", &[], &[], run_parallel_sync_and_record)
+            run_sync_with(|| {
+                run_privileged_operation_with_result(
+                    "sync",
+                    &[],
+                    &[],
+                    super::parallel_sync::sync_databases_parallel_with_count,
+                )
             })
             .await
         })
@@ -620,10 +634,9 @@ impl PackageManager for ArchPackageManager {
         Box::pin(async move {
             crate::core::security::validate_package_name(&package)?;
 
-            let info = tokio::task::spawn_blocking(move || {
-                crate::package_managers::get_package_info(&package)
-            })
-            .await??;
+            let info =
+                tokio::task::spawn_blocking(move || super::alpm_direct::get_package_info(&package))
+                    .await??;
 
             if let Some(info) = info {
                 return Ok(Some(Package {
@@ -644,7 +657,7 @@ impl PackageManager for ArchPackageManager {
     ) -> Pin<Box<dyn Future<Output = AnyhowResult<Vec<Package>>> + Send + '_>> {
         Box::pin(async move {
             tokio::task::spawn_blocking(move || {
-                let pkgs = crate::package_managers::list_installed_fast()?;
+                let pkgs = super::alpm_direct::list_installed_fast()?;
                 Ok(pkgs.into_iter().map(Package::from).collect())
             })
             .await?
@@ -662,7 +675,9 @@ impl PackageManager for ArchPackageManager {
                     let updates = super::pacman_db::check_updates_cached()?.len();
                     return Ok((total, explicit, orphans, updates));
                 }
-                get_system_status()
+                let (total, explicit, orphans) = super::alpm_direct::get_counts()?;
+                let updates = crate::package_managers::check_updates_cached()?.len();
+                Ok((total, explicit, orphans, updates))
             })
             .await?
         })
@@ -673,7 +688,7 @@ impl PackageManager for ArchPackageManager {
         &self,
     ) -> Pin<Box<dyn Future<Output = AnyhowResult<Vec<String>>> + Send + '_>> {
         Box::pin(async move {
-            tokio::task::spawn_blocking(crate::package_managers::list_explicit_fast).await?
+            tokio::task::spawn_blocking(super::alpm_direct::list_explicit_fast).await?
         })
     }
 
@@ -699,10 +714,8 @@ impl PackageManager for ArchPackageManager {
         let package = package.to_string();
         Box::pin(async move {
             // Keep ALPM access off the executor thread like every other method.
-            tokio::task::spawn_blocking(move || {
-                crate::package_managers::is_installed_fast(&package)
-            })
-            .await?
+            tokio::task::spawn_blocking(move || super::alpm_direct::is_installed_fast(&package))
+                .await?
         })
     }
 }
@@ -719,40 +732,14 @@ async fn run_system_upgrade_transaction() -> AnyhowResult<()> {
     run_alpm_transaction(Vec::new(), TransactionKind::SystemUpgrade).await
 }
 
-static LAST_SYNCED_REPOS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
-async fn run_parallel_sync_and_record() -> AnyhowResult<()> {
-    record_sync_step(
-        &LAST_SYNCED_REPOS,
-        super::parallel_sync::sync_databases_parallel_with_count,
-    )
-    .await
-}
-
-async fn sync_with_runner<F, Fut>(run_sync: F) -> AnyhowResult<()>
+async fn run_sync_with<F, Fut>(sync_op: F) -> AnyhowResult<()>
 where
     F: FnOnce() -> Fut,
-    Fut: Future<Output = AnyhowResult<()>>,
+    Fut: Future<Output = AnyhowResult<Option<usize>>>,
 {
     let sync_start = std::time::Instant::now();
-    run_sync().await?;
-    finish_sync_step(
-        sync_start,
-        LAST_SYNCED_REPOS.load(std::sync::atomic::Ordering::Relaxed),
-    );
-    Ok(())
-}
-
-async fn record_sync_step<F, Fut>(
-    synced_repos: &std::sync::atomic::AtomicUsize,
-    sync_fn: F,
-) -> AnyhowResult<()>
-where
-    F: FnOnce() -> Fut,
-    Fut: Future<Output = AnyhowResult<usize>>,
-{
-    let count = sync_fn().await?;
-    synced_repos.store(count, std::sync::atomic::Ordering::Relaxed);
+    let repo_count = sync_op().await?;
+    finish_sync_step(sync_start, repo_count.unwrap_or(0));
     Ok(())
 }
 
@@ -847,13 +834,12 @@ pub async fn remove_orphans() -> AnyhowResult<()> {
 }
 
 pub async fn list_explicit() -> AnyhowResult<Vec<String>> {
-    tokio::task::spawn_blocking(crate::package_managers::list_explicit_fast).await?
+    tokio::task::spawn_blocking(super::alpm_direct::list_explicit_fast).await?
 }
 
 pub async fn is_installed(package: &str) -> AnyhowResult<bool> {
     let package = package.to_string();
-    tokio::task::spawn_blocking(move || crate::package_managers::is_installed_fast(&package))
-        .await?
+    tokio::task::spawn_blocking(move || super::alpm_direct::is_installed_fast(&package)).await?
 }
 
 #[cfg(test)]
@@ -891,19 +877,111 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn sync_step_helpers_record_count_and_format_summary() {
+    fn finish_sync_step_formats_counted_and_uncounted_summaries() {
+        let start = std::time::Instant::now();
+        finish_sync_step(start, 3);
+        finish_sync_step(start, 0);
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .expect("tokio runtime");
-        let counter = std::sync::atomic::AtomicUsize::new(0);
         runtime
-            .block_on(record_sync_step(&counter, || async { Ok(3) }))
-            .expect("sync step succeeds");
-        assert_eq!(counter.load(std::sync::atomic::Ordering::Relaxed), 3);
-        let start = std::time::Instant::now();
-        finish_sync_step(start, 3);
-        finish_sync_step(start, 0);
+            .block_on(run_sync_with(|| async { Ok(Some(2)) }))
+            .expect("sync with count");
+        runtime
+            .block_on(run_sync_with(|| async { Ok(None) }))
+            .expect("sync without count");
+        assert!(
+            runtime
+                .block_on(run_sync_with(|| async {
+                    Err(anyhow::anyhow!("sync failed"))
+                }))
+                .is_err()
+        );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn arch_manager_queries_alpm_directly_even_when_test_mode_is_enabled() {
+        const NAME: &str = "package_managers::arch::tests::arch_manager_queries_alpm_directly_even_when_test_mode_is_enabled";
+        (!crate::config::Settings::rerun_test_unprivileged(NAME))
+            .then(run_arch_manager_direct_alpm_test);
+    }
+
+    fn run_arch_manager_direct_alpm_test() {
+        let dir = tempfile::tempdir().expect("temp arch fixture");
+        let root = dir.path().join("root");
+        let db = root.join("var/lib/pacman");
+        let local = db.join("local");
+        let sync = db.join("sync");
+        std::fs::create_dir_all(local.join("alpm-only-1.0-1")).expect("local pkg dir");
+        std::fs::create_dir_all(&sync).expect("sync dir");
+        std::fs::write(local.join("ALPM_DB_VERSION"), "9\n").expect("db version");
+        std::fs::write(
+            local.join("alpm-only-1.0-1/desc"),
+            "%NAME%\nalpm-only\n\n%VERSION%\n1.0-1\n\n%ARCH%\nx86_64\n\n%REASON%\n0\n\n",
+        )
+        .expect("local desc");
+        let conf = dir.path().join("pacman.conf");
+        std::fs::write(&conf, "[options]\nSigLevel = Never\n").expect("pacman.conf");
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+
+        crate::core::paths::set_test_overrides(Some(root), Some(db));
+        super::super::clear_alpm_cache();
+        temp_env::with_vars(
+            [
+                ("OMG_TEST_MODE", Some(std::ffi::OsStr::new("1"))),
+                ("OMG_DATA_DIR", Some(dir.path().as_os_str())),
+                ("OMG_PACMAN_CONF", Some(conf.as_os_str())),
+                ("OMG_PACMAN_LOCAL_DIR", None),
+                ("OMG_PACMAN_SYNC_DIR", None),
+                ("OMG_CONFIG_DIR", Some(dir.path().as_os_str())),
+            ],
+            || {
+                let manager = ArchPackageManager::new();
+                assert!(
+                    runtime
+                        .block_on(manager.is_installed("alpm-only"))
+                        .expect("direct is_installed")
+                );
+                assert!(
+                    !runtime
+                        .block_on(manager.is_installed("pacman"))
+                        .expect("must not route to mock db")
+                );
+                let explicit = runtime
+                    .block_on(manager.list_explicit())
+                    .expect("direct list_explicit");
+                assert_eq!(explicit, vec!["alpm-only"]);
+                let installed = runtime
+                    .block_on(manager.list_installed())
+                    .expect("direct list_installed");
+                assert_eq!(installed.len(), 1);
+                assert_eq!(installed[0].name, "alpm-only");
+                let info = runtime
+                    .block_on(manager.info("alpm-only"))
+                    .expect("direct info")
+                    .expect("alpm-only exists in local db");
+                assert_eq!(info.name, "alpm-only");
+                assert!(info.installed);
+                let status = runtime
+                    .block_on(manager.get_status(false))
+                    .expect("direct get_status");
+                assert_eq!(status, (1, 1, 0, 0));
+                assert!(
+                    runtime
+                        .block_on(manager.search("alpm-only"))
+                        .expect("direct search")
+                        .is_empty()
+                );
+            },
+        );
+        crate::core::paths::reset_test_overrides();
+        super::super::clear_alpm_cache();
     }
 
     #[test]
@@ -942,6 +1020,20 @@ pub(super) mod tests {
                 ("PATH", Some(std::ffi::OsStr::new(""))),
             ],
             || {
+                assert_eq!(
+                    runtime.block_on(list_explicit()).expect("list_explicit"),
+                    vec!["pacman"]
+                );
+                assert!(
+                    runtime
+                        .block_on(is_installed("pacman"))
+                        .expect("is_installed pacman")
+                );
+                assert!(
+                    !runtime
+                        .block_on(is_installed("absent-pkg"))
+                        .expect("is_installed absent")
+                );
                 assert!(
                     runtime
                         .block_on(list_orphans())
@@ -961,13 +1053,6 @@ pub(super) mod tests {
                 assert_eq!(changes[0].old_version.as_deref(), Some("1.0-1"));
                 assert_eq!(changes[1].old_version, None);
                 assert!(runtime.block_on(run_system_upgrade_transaction()).is_err());
-
-                runtime
-                    .block_on(sync_with_runner(|| async {
-                        LAST_SYNCED_REPOS.store(2, std::sync::atomic::Ordering::Relaxed);
-                        Ok(())
-                    }))
-                    .expect("sync_with_runner succeeds");
 
                 // Add an orphan + stale db.lck so remove_orphans executes
                 // collect_orphan_removal_changes and fails cleanly under both
@@ -989,7 +1074,6 @@ pub(super) mod tests {
                 std::fs::write(&not_a_dir, b"x").expect("write marker file");
                 crate::core::paths::set_test_overrides(Some(root.clone()), Some(not_a_dir));
                 super::super::clear_alpm_cache();
-                assert!(runtime.block_on(run_parallel_sync_and_record()).is_err());
                 let manager = ArchPackageManager::new();
                 assert!(runtime.block_on(manager.update()).is_err());
                 assert!(runtime.block_on(manager.sync()).is_err());

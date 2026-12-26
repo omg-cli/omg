@@ -23,7 +23,6 @@ use nucleo_matcher::{
 };
 use serde::{Deserialize, Serialize};
 use tokio::fs;
-use tokio::io::AsyncReadExt;
 
 use crate::core::{Package, PackageSource};
 use crate::package_managers::{
@@ -54,6 +53,7 @@ const MIN_EXPECTED_FORMULAS: usize = 4_000;
 const MIN_EXPECTED_CASKS: usize = 2_000;
 const FORMULA_CACHE_FILE: &str = "formula.jws.json";
 const CASK_CACHE_FILE: &str = "cask.jws.json";
+const BINARY_CACHE_FILE: &str = "formula-v2.rkyv";
 const HOMEBREW_CACHE_TTL_SECS: u64 = 604_800;
 const BINARY_CACHE_TTL_SECS: u64 = 86_400;
 /// Cache TTL for installed packages (30 seconds)
@@ -139,13 +139,20 @@ struct InstallReceipt {
 struct FormulaInfo {
     name: String,
     #[serde(default)]
-    full_name: String,
-    #[serde(default)]
     desc: String,
-    homepage: Option<String>,
     versions: FormulaVersions,
-    #[serde(default)]
-    installed: Vec<InstalledVersion>,
+}
+
+impl FormulaInfo {
+    fn to_package(&self, installed: bool) -> Package {
+        Package {
+            name: self.name.clone(),
+            version: parse_version_or_zero(self.versions.stable.as_deref().unwrap_or("0")),
+            description: self.desc.clone(),
+            source: PackageSource::Official,
+            installed,
+        }
+    }
 }
 
 #[derive(
@@ -154,17 +161,6 @@ struct FormulaInfo {
 #[rkyv(attr(derive(Debug)))]
 struct FormulaVersions {
     stable: Option<String>,
-    head: Option<String>,
-    bottle: Option<bool>,
-}
-
-#[derive(
-    Debug, Clone, Deserialize, Serialize, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize,
-)]
-#[rkyv(attr(derive(Debug)))]
-struct InstalledVersion {
-    version: String,
-    installed_on_request: Option<bool>,
 }
 
 /// Homebrew cask metadata from API
@@ -174,14 +170,31 @@ struct InstalledVersion {
 #[rkyv(attr(derive(Debug)))]
 struct CaskInfo {
     token: String,
-    #[serde(default)]
-    full_token: String,
     /// The live cask API ships an explicit `"desc": null` for roughly 2,600
     /// casks, so this must tolerate null rather than defaulting on absence.
     #[serde(default)]
     desc: Option<String>,
-    homepage: Option<String>,
     version: Option<String>,
+}
+
+impl CaskInfo {
+    fn to_package(&self, installed: bool) -> Package {
+        Package {
+            name: self.token.clone(),
+            version: parse_version_or_zero(self.version.as_deref().unwrap_or("0")),
+            description: self.desc.clone().unwrap_or_default(),
+            source: PackageSource::Official,
+            installed,
+        }
+    }
+}
+
+/// Binary cache payload serialized directly with `rkyv` without cloning.
+#[derive(Debug, Clone, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+#[rkyv(attr(derive(Debug)))]
+struct FormulaCatalog {
+    formulas: Vec<FormulaInfo>,
+    casks: Vec<CaskInfo>,
 }
 
 /// The two full-index responses consumed by the live Homebrew backend.
@@ -284,9 +297,9 @@ fn classify_packages(
         .collect()
 }
 
-/// Local package metadata
+/// Local installed Homebrew package metadata
 #[derive(Debug, Clone)]
-struct LocalPackage {
+struct HomebrewInstalledPackage {
     name: String,
     kind: BrewKind,
     version: String,
@@ -297,10 +310,8 @@ struct LocalPackage {
 /// Cached formula index
 #[derive(Debug, Clone)]
 struct FormulaCache {
-    /// All available formulas
-    formulas: Vec<FormulaInfo>,
-    /// All available casks
-    casks: Vec<CaskInfo>,
+    /// All available formulas and casks
+    catalog: FormulaCatalog,
     /// Fast name lookup
     formula_map: HashMap<String, usize>,
     /// Fast cask lookup
@@ -415,21 +426,13 @@ impl HomebrewPackageManager {
     }
 
     /// Get the cache directory for storing formula index
-    fn cache_dir() -> Result<PathBuf> {
-        let home = std::env::var("HOME")
-            .ok()
-            .filter(|value| !value.is_empty())
-            .context("HOME not set")?;
-        let cache = PathBuf::from(home)
-            .join(".cache")
-            .join("omg")
-            .join("homebrew");
-        Ok(cache)
+    fn cache_dir() -> PathBuf {
+        crate::core::paths::cache_dir().join("homebrew")
     }
 
     /// Get the binary cache file path
-    fn binary_cache_path() -> Result<PathBuf> {
-        Ok(Self::cache_dir()?.join("formula.rkyv"))
+    fn binary_cache_path() -> PathBuf {
+        Self::cache_dir().join(BINARY_CACHE_FILE)
     }
 
     /// Find Homebrew's native API cache directory.
@@ -453,23 +456,6 @@ impl HomebrewPackageManager {
             .with_context(|| format!("Failed to parse {} envelope", path.display()))?;
         serde_json::from_str(&envelope.payload)
             .with_context(|| format!("Failed to parse {} payload", path.display()))
-    }
-
-    async fn read_bounded_async(path: &Path, max_bytes: usize) -> Result<Vec<u8>> {
-        let file = fs::File::open(path)
-            .await
-            .with_context(|| format!("Failed to open {}", path.display()))?;
-        let mut data = Vec::new();
-        file.take(max_bytes as u64 + 1)
-            .read_to_end(&mut data)
-            .await
-            .with_context(|| format!("Failed to read {}", path.display()))?;
-        anyhow::ensure!(
-            data.len() <= max_bytes,
-            "{} exceeds maximum allowed size ({max_bytes} bytes)",
-            path.display()
-        );
-        Ok(data)
     }
 
     async fn read_bounded_response(
@@ -498,7 +484,10 @@ impl HomebrewPackageManager {
     }
 
     async fn read_homebrew_api_payload<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
-        let raw = Self::read_bounded_async(path, MAX_API_RESPONSE_BYTES).await?;
+        let raw =
+            super::read_regular_file_bounded_async(path.to_path_buf(), MAX_API_RESPONSE_BYTES)
+                .await?
+                .with_context(|| format!("Failed to open {}", path.display()))?;
         let content = String::from_utf8(raw)
             .with_context(|| format!("{} is not valid UTF-8", path.display()))?;
         Self::parse_homebrew_api_payload(&content, path)
@@ -530,8 +519,7 @@ impl HomebrewPackageManager {
             .collect();
 
         FormulaCache {
-            formulas,
-            casks,
+            catalog: FormulaCatalog { formulas, casks },
             formula_map,
             cask_map,
             disk_mtime: None,
@@ -588,49 +576,28 @@ impl HomebrewPackageManager {
     ///
     /// Returns `Ok(None)` if cache is unavailable or stale.
     async fn load_cache_from_disk(&self) -> Result<Option<FormulaCache>> {
-        let cache_path = Self::binary_cache_path()?;
+        let cache_path = Self::binary_cache_path();
 
         // Open once without following symlinks and validate metadata on the
         // opened descriptor to eliminate metadata->read TOCTOU and cap memory.
         let read_result = tokio::task::spawn_blocking(
             move || -> Result<Option<(Vec<u8>, Option<SystemTime>)>> {
-                let mut options = std::fs::OpenOptions::new();
-                options.read(true);
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::OpenOptionsExt as _;
-                    options.custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK);
-                }
-                let file = match options.open(&cache_path) {
-                    Ok(file) => file,
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-                    Err(error) => {
-                        return Err(error)
-                            .with_context(|| format!("Failed to open {}", cache_path.display()));
-                    }
-                };
-                let meta = file.metadata()?;
-                anyhow::ensure!(
-                    meta.is_file(),
-                    "Homebrew binary cache {} is not a regular file",
-                    cache_path.display()
-                );
-                let disk_mtime = meta.modified().ok();
-                if let Some(modified) = disk_mtime
-                    && let Ok(elapsed) = modified.elapsed()
-                    && elapsed.as_secs() > BINARY_CACHE_TTL_SECS
-                {
+                let Some((data, meta)) = super::read_regular_file_bounded_sync_if(
+                    &cache_path,
+                    MAX_BINARY_CACHE_BYTES,
+                    |meta| {
+                        let fresh = meta
+                            .modified()
+                            .ok()
+                            .and_then(|modified| modified.elapsed().ok())
+                            .is_none_or(|elapsed| elapsed.as_secs() <= BINARY_CACHE_TTL_SECS);
+                        Ok(fresh)
+                    },
+                )?
+                else {
                     return Ok(None);
-                }
-                let mut data = Vec::new();
-                file.take(MAX_BINARY_CACHE_BYTES as u64 + 1)
-                    .read_to_end(&mut data)?;
-                anyhow::ensure!(
-                    data.len() <= MAX_BINARY_CACHE_BYTES,
-                    "Homebrew binary cache {} exceeds {MAX_BINARY_CACHE_BYTES} byte limit",
-                    cache_path.display()
-                );
-                Ok(Some((data, disk_mtime)))
+                };
+                Ok(Some((data, meta.modified().ok())))
             },
         )
         .await
@@ -639,33 +606,32 @@ impl HomebrewPackageManager {
         let Some((data, disk_mtime)) = read_result else {
             return Ok(None);
         };
-        let (formulas, casks): (Vec<FormulaInfo>, Vec<CaskInfo>) =
-            rkyv::from_bytes::<(Vec<FormulaInfo>, Vec<CaskInfo>), rkyv::rancor::Error>(&data)
+        let catalog: FormulaCatalog =
+            rkyv::from_bytes::<FormulaCatalog, rkyv::rancor::Error>(&data)
                 .map_err(|e| anyhow::anyhow!("Invalid rkyv cache: {e}"))?;
-        validate_formula_catalog(&formulas)?;
-        validate_cask_catalog(&casks)?;
+        validate_formula_catalog(&catalog.formulas)?;
+        validate_cask_catalog(&catalog.casks)?;
 
-        let mut cache = Self::build_cache(formulas, casks);
+        let mut cache = Self::build_cache(catalog.formulas, catalog.casks);
         cache.disk_mtime = disk_mtime;
         Ok(Some(cache))
     }
 
     async fn binary_cache_mtime() -> Option<SystemTime> {
-        let cache_path = Self::binary_cache_path().ok()?;
+        let cache_path = Self::binary_cache_path();
         fs::metadata(&cache_path).await.ok()?.modified().ok()
     }
 
     /// Save formula cache to disk
     async fn save_cache_to_disk(&self, cache: &FormulaCache) -> Result<()> {
-        let cache_dir = Self::cache_dir()?;
+        let cache_dir = Self::cache_dir();
         fs::create_dir_all(&cache_dir).await?;
 
-        let cache_path = Self::binary_cache_path()?;
+        let cache_path = Self::binary_cache_path();
 
-        // Serialize using rkyv
-        let data =
-            rkyv::to_bytes::<rkyv::rancor::Error>(&(cache.formulas.clone(), cache.casks.clone()))
-                .context("Failed to serialize cache")?;
+        // Serialize directly from the cached catalog without cloning.
+        let data = rkyv::to_bytes::<rkyv::rancor::Error>(&cache.catalog)
+            .context("Failed to serialize cache")?;
 
         crate::core::safe_ops::atomic_write_file(&cache_path, &data)
             .await
@@ -770,32 +736,32 @@ impl HomebrewPackageManager {
     }
 
     /// Read installed formulas from Cellar and casks from Caskroom.
-    async fn read_installed_packages(&self) -> Result<Vec<LocalPackage>> {
+    async fn read_installed_packages(&self) -> Result<Vec<HomebrewInstalledPackage>> {
         self.read_inventory(false).await
     }
 
-    async fn read_inventory(&self, all_versions: bool) -> Result<Vec<LocalPackage>> {
-        let mut packages = Vec::new();
-
-        let caskroom = self.caskroom();
-        for (kind, root) in [
-            (BrewKind::Formula, self.cellar.as_path()),
-            (BrewKind::Cask, caskroom.as_path()),
-        ] {
-            let mut entries = match fs::read_dir(root).await {
+    fn scan_installed_roots(
+        cellar: &Path,
+        caskroom: &Path,
+        strict_version_errors: bool,
+    ) -> Result<Vec<(BrewKind, String, Vec<(String, PathBuf)>)>> {
+        let mut scanned = Vec::new();
+        for (kind, root) in [(BrewKind::Formula, cellar), (BrewKind::Cask, caskroom)] {
+            let entries = match std::fs::read_dir(root) {
                 Ok(entries) => entries,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(error) => return Err(error.into()),
             };
-            while let Some(entry) = entries.next_entry().await? {
+            for entry in entries {
+                let entry = entry.context("failed to read Homebrew installed entry")?;
                 let name = entry.file_name().to_string_lossy().into_owned();
-                if name.starts_with('.') || !entry.file_type().await?.is_dir() {
+                if name.starts_with('.') || !entry.file_type()?.is_dir() {
                     continue;
                 }
                 let path = entry.path();
-                let versions = match Self::read_version_directories(&path).await {
+                let versions = match Self::read_version_directories_sync(&path) {
                     Ok(versions) => versions,
-                    Err(error) if all_versions => {
+                    Err(error) if strict_version_errors => {
                         return Err(error)
                             .with_context(|| format!("Cannot inventory {}", path.display()));
                     }
@@ -807,42 +773,79 @@ impl HomebrewPackageManager {
                         continue;
                     }
                 };
-                let description = crate::core::sync::read_cache(&self.cache)
-                    .as_ref()
-                    .and_then(|cache| match kind {
-                        BrewKind::Formula => cache
-                            .formula_map
-                            .get(&name)
-                            .and_then(|&idx| cache.formulas.get(idx))
-                            .map(|formula| formula.desc.clone()),
-                        BrewKind::Cask => cache
-                            .cask_map
-                            .get(&name)
-                            .and_then(|&idx| cache.casks.get(idx))
-                            .and_then(|cask| cask.desc.clone()),
-                    })
-                    .unwrap_or_default();
-                if all_versions {
-                    packages.extend(versions.into_iter().map(|(version, _)| LocalPackage {
-                        name: name.clone(),
-                        kind,
-                        version,
-                        description: description.clone(),
-                        installed_on_request: false,
-                    }));
-                } else if let Some((version, path)) = Self::latest_installed_version(versions) {
-                    packages.push(LocalPackage {
-                        name,
-                        kind,
-                        version,
-                        description,
-                        installed_on_request: Self::installed_on_request(&path).await,
-                    });
+                if !versions.is_empty() {
+                    scanned.push((kind, name, versions));
                 }
             }
         }
+        Ok(scanned)
+    }
 
-        Ok(packages)
+    fn read_version_directories_sync(package_path: &Path) -> Result<Vec<(String, PathBuf)>> {
+        let mut versions = Vec::new();
+        for entry in std::fs::read_dir(package_path)? {
+            let entry = entry?;
+            let version = entry.file_name().to_string_lossy().into_owned();
+            if !version.starts_with('.') && entry.file_type()?.is_dir() {
+                versions.push((version, entry.path()));
+            }
+        }
+        Ok(versions)
+    }
+
+    async fn read_inventory(&self, all_versions: bool) -> Result<Vec<HomebrewInstalledPackage>> {
+        let cellar = self.cellar.clone();
+        let caskroom = self.caskroom();
+        let cache = Arc::clone(&self.cache);
+
+        tokio::task::spawn_blocking(move || -> Result<Vec<HomebrewInstalledPackage>> {
+            let scanned = Self::scan_installed_roots(&cellar, &caskroom, all_versions)?;
+            let mut packages = Vec::with_capacity(scanned.len());
+            for (kind, name, versions) in scanned {
+                if all_versions {
+                    packages.extend(versions.into_iter().map(|(version, _)| {
+                        HomebrewInstalledPackage {
+                            name: name.clone(),
+                            kind,
+                            version,
+                            description: String::new(),
+                            installed_on_request: false,
+                        }
+                    }));
+                } else if let Some((version, path)) = Self::latest_installed_version(versions) {
+                    packages.push(HomebrewInstalledPackage {
+                        name,
+                        kind,
+                        version,
+                        description: String::new(),
+                        installed_on_request: Self::installed_on_request_sync(&path),
+                    });
+                }
+            }
+
+            let guard = crate::core::sync::read_cache(&cache);
+            if let Some(cached) = guard.as_ref() {
+                for package in &mut packages {
+                    package.description = match package.kind {
+                        BrewKind::Formula => cached
+                            .formula_map
+                            .get(&package.name)
+                            .and_then(|&idx| cached.catalog.formulas.get(idx))
+                            .map(|formula| formula.desc.clone()),
+                        BrewKind::Cask => cached
+                            .cask_map
+                            .get(&package.name)
+                            .and_then(|&idx| cached.catalog.casks.get(idx))
+                            .and_then(|cask| cask.desc.clone()),
+                    }
+                    .unwrap_or_default();
+                }
+            }
+
+            Ok(packages)
+        })
+        .await
+        .context("Homebrew inventory reader task failed")?
     }
 
     fn next_version_component<'a>(input: &mut &'a str) -> Option<(bool, &'a str)> {
@@ -899,46 +902,18 @@ impl HomebrewPackageManager {
             .max_by(|left, right| Self::compare_homebrew_versions(&left.0, &right.0))
     }
 
-    async fn read_version_directories(package_path: &Path) -> Result<Vec<(String, PathBuf)>> {
-        let mut versions = Vec::new();
-        let mut entries = fs::read_dir(package_path).await?;
-        while let Some(entry) = entries.next_entry().await? {
-            let version = entry.file_name().to_string_lossy().to_string();
-            if !version.starts_with('.') && entry.file_type().await?.is_dir() {
-                versions.push((version, entry.path()));
-            }
-        }
-        Ok(versions)
-    }
-
     // A missing or unreadable receipt leaves the install reason unknown.
     // The version directory still belongs in the installed inventory.
-    async fn installed_on_request(version_path: &Path) -> bool {
+    fn installed_on_request_sync(version_path: &Path) -> bool {
         let path = version_path.join(INSTALL_RECEIPT);
-        let file = match fs::File::open(&path).await {
-            Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return false,
+        let data = match super::read_regular_file_bounded_sync(&path, MAX_INSTALL_RECEIPT_BYTES) {
+            Ok(Some(data)) => data,
+            Ok(None) => return false,
             Err(error) => {
-                tracing::warn!("Failed to open {}: {error}", path.display());
+                tracing::warn!("Failed to read {}: {error:#}", path.display());
                 return false;
             }
         };
-        let mut data = Vec::new();
-        if let Err(error) = file
-            .take(MAX_INSTALL_RECEIPT_BYTES as u64 + 1)
-            .read_to_end(&mut data)
-            .await
-        {
-            tracing::warn!("Failed to read {}: {error}", path.display());
-            return false;
-        }
-        if data.len() > MAX_INSTALL_RECEIPT_BYTES {
-            tracing::warn!(
-                "Skipping oversized Homebrew install receipt {}",
-                path.display()
-            );
-            return false;
-        }
         match serde_json::from_slice::<InstallReceipt>(&data) {
             Ok(receipt) => receipt.installed_on_request.unwrap_or_default(),
             Err(error) => {
@@ -960,21 +935,22 @@ impl HomebrewPackageManager {
     }
 
     fn packages_for_index(cache: &FormulaCache) -> Vec<Package> {
-        let mut packages = Vec::with_capacity(cache.formulas.len() + cache.casks.len());
-        packages.extend(cache.formulas.iter().map(|formula| Package {
-            name: formula.name.clone(),
-            version: parse_version_or_zero(formula.versions.stable.as_deref().unwrap_or("0")),
-            description: formula.desc.clone(),
-            source: PackageSource::Official,
-            installed: false,
-        }));
-        packages.extend(cache.casks.iter().map(|cask| Package {
-            name: cask.token.clone(),
-            version: parse_version_or_zero(cask.version.as_deref().unwrap_or("0")),
-            description: cask.desc.clone().unwrap_or_default(),
-            source: PackageSource::Official,
-            installed: false,
-        }));
+        let mut packages =
+            Vec::with_capacity(cache.catalog.formulas.len() + cache.catalog.casks.len());
+        packages.extend(
+            cache
+                .catalog
+                .formulas
+                .iter()
+                .map(|formula| formula.to_package(false)),
+        );
+        packages.extend(
+            cache
+                .catalog
+                .casks
+                .iter()
+                .map(|cask| cask.to_package(false)),
+        );
         packages
     }
 
@@ -986,13 +962,17 @@ impl HomebrewPackageManager {
     /// - Returns top 50 results sorted by score
     ///
     /// Performance: O(n) where n = total packages (~7000), ~30-40ms per search
-    fn fuzzy_search(&self, cache: &FormulaCache, query: &str) -> Vec<Package> {
+    fn fuzzy_search_with_installed(
+        cache: &FormulaCache,
+        query: &str,
+        installed: Option<&InstalledIndex>,
+    ) -> Vec<Package> {
         let mut matcher = Matcher::new(MatcherConfig::DEFAULT);
         let pattern = Pattern::parse(query, CaseMatching::Ignore, Normalization::Smart);
         let mut results = Vec::new();
         let mut buf = Vec::new();
 
-        for (idx, formula) in cache.formulas.iter().enumerate() {
+        for (idx, formula) in cache.catalog.formulas.iter().enumerate() {
             let haystack_name = Utf32Str::new(&formula.name, &mut buf);
             let score = pattern.score(haystack_name, &mut matcher);
 
@@ -1008,7 +988,7 @@ impl HomebrewPackageManager {
             buf.clear();
         }
 
-        for (idx, cask) in cache.casks.iter().enumerate() {
+        for (idx, cask) in cache.catalog.casks.iter().enumerate() {
             let haystack_name = Utf32Str::new(&cask.token, &mut buf);
             let score = pattern.score(haystack_name, &mut matcher);
 
@@ -1031,6 +1011,26 @@ impl HomebrewPackageManager {
         }
         results.sort_unstable_by(|left, right| right.0.cmp(&left.0));
 
+        results
+            .into_iter()
+            .map(|(_, idx, is_formula)| {
+                if is_formula {
+                    let formula = &cache.catalog.formulas[idx];
+                    let is_installed = installed
+                        .is_some_and(|index| index.contains(BrewKind::Formula, &formula.name));
+                    formula.to_package(is_installed)
+                } else {
+                    let cask = &cache.catalog.casks[idx];
+                    let is_installed =
+                        installed.is_some_and(|index| index.contains(BrewKind::Cask, &cask.token));
+                    cask.to_package(is_installed)
+                }
+            })
+            .collect()
+    }
+
+    #[cfg(test)]
+    fn fuzzy_search(&self, cache: &FormulaCache, query: &str) -> Vec<Package> {
         let installed = match self.installed_index_fast() {
             Ok(index) => Some(index),
             Err(error) => {
@@ -1040,105 +1040,61 @@ impl HomebrewPackageManager {
                 None
             }
         };
-
-        results
-            .into_iter()
-            .map(|(_, idx, is_formula)| {
-                if is_formula {
-                    let formula = &cache.formulas[idx];
-                    Package {
-                        name: formula.name.clone(),
-                        version: parse_version_or_zero(
-                            formula.versions.stable.as_deref().unwrap_or("0"),
-                        ),
-                        description: formula.desc.clone(),
-                        source: PackageSource::Official,
-                        installed: installed
-                            .as_ref()
-                            .is_some_and(|index| index.contains(BrewKind::Formula, &formula.name)),
-                    }
-                } else {
-                    let cask = &cache.casks[idx];
-                    Package {
-                        name: cask.token.clone(),
-                        version: parse_version_or_zero(cask.version.as_deref().unwrap_or("0")),
-                        description: cask.desc.clone().unwrap_or_default(),
-                        source: PackageSource::Official,
-                        installed: installed
-                            .as_ref()
-                            .is_some_and(|index| index.contains(BrewKind::Cask, &cask.token)),
-                    }
-                }
-            })
-            .collect()
+        Self::fuzzy_search_with_installed(cache, query, installed.as_deref())
     }
 
-    fn list_installed_sync(&self) -> Result<InstalledIndex> {
+    fn list_installed_for(cellar: &Path, caskroom: &Path) -> Result<InstalledIndex> {
         let mut entries = InstalledIndex::default();
-        let caskroom = self.caskroom();
-        for (kind, root) in [
-            (BrewKind::Formula, self.cellar.as_path()),
-            (BrewKind::Cask, caskroom.as_path()),
-        ] {
-            let packages = match std::fs::read_dir(root) {
-                Ok(packages) => packages,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(error.into()),
-            };
-            for entry in packages {
-                let entry = entry.context("failed to read Homebrew installed entry")?;
-                let name = entry.file_name().to_string_lossy().to_string();
-                if name.starts_with('.') || !entry.file_type()?.is_dir() {
-                    continue;
-                }
-                // Empty racks and casks with only .metadata have no installed version.
-                let versions = match std::fs::read_dir(entry.path()) {
-                    Ok(versions) => versions,
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                    Err(error) => return Err(error.into()),
-                };
-                for version in versions {
-                    let version = version?;
-                    if !version.file_name().to_string_lossy().starts_with('.')
-                        && version.file_type()?.is_dir()
-                    {
-                        entries.insert(kind, name);
-                        break;
-                    }
-                }
-            }
+        for (kind, name, _) in Self::scan_installed_roots(cellar, caskroom, false)? {
+            entries.insert(kind, name);
         }
         Ok(entries)
     }
 
-    fn installed_root_mtimes(&self) -> (Option<SystemTime>, Option<SystemTime>) {
-        let cellar_mtime = std::fs::metadata(&self.cellar)
+    fn installed_root_mtimes_for(
+        cellar: &Path,
+        caskroom: &Path,
+    ) -> (Option<SystemTime>, Option<SystemTime>) {
+        let cellar_mtime = std::fs::metadata(cellar)
             .ok()
             .and_then(|metadata| metadata.modified().ok());
-        let caskroom_mtime = std::fs::metadata(self.caskroom())
+        let caskroom_mtime = std::fs::metadata(caskroom)
             .ok()
             .and_then(|metadata| metadata.modified().ok());
         (cellar_mtime, caskroom_mtime)
     }
 
-    fn installed_index_fast(&self) -> Result<Arc<InstalledIndex>> {
-        let mtimes = self.installed_root_mtimes();
+    fn installed_index_for(prefix: &Path, cellar: &Path) -> Result<Arc<InstalledIndex>> {
+        let caskroom = prefix.join(CASKROOM_DIR);
+        let mtimes = Self::installed_root_mtimes_for(cellar, &caskroom);
         {
             let cache = crate::core::sync::read_cache(&INSTALLED_CACHE);
-            if cache.matches(&self.prefix, &self.cellar, mtimes) {
+            if cache.matches(prefix, cellar, mtimes) {
                 return Ok(Arc::clone(&cache.packages));
             }
         }
 
-        let packages = Arc::new(self.list_installed_sync()?);
+        let packages = Arc::new(Self::list_installed_for(cellar, &caskroom)?);
         *crate::core::sync::write_cache(&INSTALLED_CACHE) = InstalledCache {
             packages: Arc::clone(&packages),
-            prefix: self.prefix.clone(),
-            cellar: self.cellar.clone(),
+            prefix: prefix.to_path_buf(),
+            cellar: cellar.to_path_buf(),
             mtimes,
             last_refreshed: Some(Instant::now()),
         };
         Ok(packages)
+    }
+
+    fn installed_index_fast(&self) -> Result<Arc<InstalledIndex>> {
+        Self::installed_index_for(&self.prefix, &self.cellar)
+    }
+
+    async fn installed_index_async(&self) -> Result<Arc<InstalledIndex>> {
+        let prefix = self.prefix.clone();
+        let cellar = self.cellar.clone();
+        tokio::task::spawn_blocking(move || Self::installed_index_for(&prefix, &cellar))
+            .await
+            .context("Homebrew installed index task failed")?
     }
 
     fn invalidate_installed_cache() {
@@ -1150,7 +1106,12 @@ impl HomebrewPackageManager {
     }
 
     async fn resolve_removal_kinds(&self, packages: &[String]) -> Result<Vec<BrewKind>> {
-        let installed = self.list_installed_sync()?;
+        let cellar = self.cellar.clone();
+        let caskroom = self.caskroom();
+        let installed =
+            tokio::task::spawn_blocking(move || Self::list_installed_for(&cellar, &caskroom))
+                .await
+                .context("Homebrew installed removal lookup task failed")??;
         let mut kinds = Vec::with_capacity(packages.len());
         let mut unresolved = Vec::new();
         for (idx, name) in packages.iter().enumerate() {
@@ -1347,10 +1308,29 @@ impl PackageManager for HomebrewPackageManager {
         Box::pin(async move {
             self.ensure_cache().await?;
 
-            let cache = crate::core::sync::read_cache(&self.cache);
-            let cache = cache.as_ref().context("Cache not loaded")?;
-
-            Ok(self.fuzzy_search(cache, &query))
+            let cache = Arc::clone(&self.cache);
+            let prefix = self.prefix.clone();
+            let cellar = self.cellar.clone();
+            tokio::task::spawn_blocking(move || {
+                let guard = crate::core::sync::read_cache(&cache);
+                let cache = guard.as_ref().context("Cache not loaded")?;
+                let installed = match Self::installed_index_for(&prefix, &cellar) {
+                    Ok(index) => Some(index),
+                    Err(error) => {
+                        tracing::warn!(
+                            "Failed to read installed Homebrew inventory during search: {error:#}"
+                        );
+                        None
+                    }
+                };
+                Ok(Self::fuzzy_search_with_installed(
+                    cache,
+                    &query,
+                    installed.as_deref(),
+                ))
+            })
+            .await
+            .context("Homebrew search task failed")?
         })
     }
 
@@ -1411,26 +1391,32 @@ impl PackageManager for HomebrewPackageManager {
         Box::pin(async move {
             self.ensure_cache().await?;
 
-            let cache = crate::core::sync::read_cache(&self.cache);
-            let cache = cache.as_ref().context("Cache not loaded")?;
-
-            let formula_entry = cache
-                .formula_map
-                .get(&*package)
-                .map(|&idx| &cache.formulas[idx]);
-            let cask_entry = cache.cask_map.get(&*package).map(|&idx| &cache.casks[idx]);
+            let (formula_entry, cask_entry) = {
+                let cache = crate::core::sync::read_cache(&self.cache);
+                let cache = cache.as_ref().context("Cache not loaded")?;
+                (
+                    cache
+                        .formula_map
+                        .get(&*package)
+                        .map(|&idx| cache.catalog.formulas[idx].clone()),
+                    cache
+                        .cask_map
+                        .get(&*package)
+                        .map(|&idx| cache.catalog.casks[idx].clone()),
+                )
+            };
 
             let installed = if formula_entry.is_some() || cask_entry.is_some() {
-                Some(self.installed_index_fast()?)
+                Some(self.installed_index_async().await?)
             } else {
                 None
             };
-            let formula_installed = formula_entry.is_some_and(|formula| {
+            let formula_installed = formula_entry.as_ref().is_some_and(|formula| {
                 installed
                     .as_ref()
                     .is_some_and(|index| index.contains(BrewKind::Formula, &formula.name))
             });
-            let cask_installed = cask_entry.is_some_and(|cask| {
+            let cask_installed = cask_entry.as_ref().is_some_and(|cask| {
                 installed
                     .as_ref()
                     .is_some_and(|index| index.contains(BrewKind::Cask, &cask.token))
@@ -1441,25 +1427,11 @@ impl PackageManager for HomebrewPackageManager {
             if let Some(formula) = formula_entry
                 && (formula_installed || !cask_installed)
             {
-                return Ok(Some(Package {
-                    name: formula.name.clone(),
-                    version: parse_version_or_zero(
-                        formula.versions.stable.as_deref().unwrap_or("0"),
-                    ),
-                    description: formula.desc.clone(),
-                    source: PackageSource::Official,
-                    installed: formula_installed,
-                }));
+                return Ok(Some(formula.to_package(formula_installed)));
             }
 
             if let Some(cask) = cask_entry {
-                return Ok(Some(Package {
-                    name: cask.token.clone(),
-                    version: parse_version_or_zero(cask.version.as_deref().unwrap_or("0")),
-                    description: cask.desc.clone().unwrap_or_default(),
-                    source: PackageSource::Official,
-                    installed: cask_installed,
-                }));
+                return Ok(Some(cask.to_package(cask_installed)));
             }
 
             Ok(None)
@@ -1551,11 +1523,11 @@ impl PackageManager for HomebrewPackageManager {
                     BrewKind::Formula => cache
                         .formula_map
                         .get(&pkg.name)
-                        .and_then(|&idx| cache.formulas[idx].versions.stable.as_deref()),
+                        .and_then(|&idx| cache.catalog.formulas[idx].versions.stable.as_deref()),
                     BrewKind::Cask => cache
                         .cask_map
                         .get(&pkg.name)
-                        .and_then(|&idx| cache.casks[idx].version.as_deref()),
+                        .and_then(|&idx| cache.catalog.casks[idx].version.as_deref()),
                 };
                 if let Some(available_version) = available_version {
                     if Self::compare_homebrew_versions(available_version, &pkg.version)
@@ -1580,8 +1552,8 @@ impl PackageManager for HomebrewPackageManager {
         &self,
         package: &str,
     ) -> Pin<Box<dyn Future<Output = Result<bool>> + Send + '_>> {
-        let result = self.is_installed_fast(package);
-        Box::pin(async move { result })
+        let package = package.to_string();
+        Box::pin(async move { Ok(self.installed_index_async().await?.contains_any(&package)) })
     }
 }
 
@@ -1762,9 +1734,17 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn binary_cache_uses_homebrew_namespace() -> Result<()> {
-        let path = HomebrewPackageManager::binary_cache_path()?;
-        assert!(path.ends_with(".cache/omg/homebrew/formula.rkyv"));
+        let dir = tempfile::tempdir()?;
+        temp_env::with_var("OMG_CACHE_DIR", Some(dir.path()), || {
+            let path = HomebrewPackageManager::binary_cache_path();
+            if !crate::core::is_root() {
+                assert_eq!(path, dir.path().join("homebrew").join(BINARY_CACHE_FILE));
+            } else {
+                assert!(path.ends_with(Path::new("homebrew").join(BINARY_CACHE_FILE)));
+            }
+        });
         Ok(())
     }
 
@@ -1825,8 +1805,8 @@ mod tests {
                 .block_on(manager.load_from_homebrew_cache())?
                 .context("expected current Homebrew API cache")?;
 
-            assert_eq!(cache.formulas.len(), MIN_EXPECTED_FORMULAS);
-            assert_eq!(cache.casks.len(), MIN_EXPECTED_CASKS);
+            assert_eq!(cache.catalog.formulas.len(), MIN_EXPECTED_FORMULAS);
+            assert_eq!(cache.catalog.casks.len(), MIN_EXPECTED_CASKS);
             assert!(cache.formula_map.contains_key("wget"));
             assert!(cache.cask_map.contains_key("firefox"));
 
@@ -1863,21 +1843,14 @@ mod tests {
         let cache = HomebrewPackageManager::build_cache(
             vec![FormulaInfo {
                 name: "wget".to_string(),
-                full_name: "wget".to_string(),
                 desc: "Internet file retriever".to_string(),
-                homepage: None,
                 versions: FormulaVersions {
                     stable: Some("1.0".to_string()),
-                    head: None,
-                    bottle: None,
                 },
-                installed: Vec::new(),
             }],
             vec![CaskInfo {
                 token: "firefox".to_string(),
-                full_token: "homebrew/cask/firefox".to_string(),
                 desc: None,
-                homepage: None,
                 version: Some("146.0".to_string()),
             }],
         );
@@ -1895,24 +1868,17 @@ mod tests {
         let formulas = (0..60)
             .map(|index| FormulaInfo {
                 name: format!("formula-{index:02}"),
-                full_name: format!("formula-{index:02}"),
                 desc: String::new(),
-                homepage: None,
                 versions: FormulaVersions {
                     stable: Some("1.0".to_string()),
-                    head: None,
-                    bottle: None,
                 },
-                installed: Vec::new(),
             })
             .collect();
         let cache = HomebrewPackageManager::build_cache(
             formulas,
             vec![CaskInfo {
                 token: "deep-cask".to_string(),
-                full_token: "homebrew/cask/deep-cask".to_string(),
                 desc: None,
-                homepage: None,
                 version: Some("1.0".to_string()),
             }],
         );
@@ -1949,15 +1915,10 @@ mod tests {
         let cache = HomebrewPackageManager::build_cache(
             vec![FormulaInfo {
                 name: "wget".to_string(),
-                full_name: "wget".to_string(),
                 desc: "Internet file retriever".to_string(),
-                homepage: None,
                 versions: FormulaVersions {
                     stable: Some("1.0".to_string()),
-                    head: None,
-                    bottle: None,
                 },
-                installed: Vec::new(),
             }],
             Vec::new(),
         );
@@ -2270,16 +2231,12 @@ mod tests {
             vec![
                 CaskInfo {
                     token: "null-desc".to_string(),
-                    full_token: "null-desc".to_string(),
                     desc: None,
-                    homepage: None,
                     version: Some("1.0".to_string()),
                 },
                 CaskInfo {
                     token: "string-desc".to_string(),
-                    full_token: "string-desc".to_string(),
                     desc: Some("Graphical app".to_string()),
-                    homepage: None,
                     version: Some("1.0".to_string()),
                 },
             ],
@@ -2360,5 +2317,98 @@ mod tests {
         assert_eq!(digest.len(), 64);
         assert!(HomebrewPackageManager::executable_digest(dir.path()).is_err());
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn async_info_and_is_installed_resolve_formula_and_cask_off_executor() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let cellar = root.path().join(CELLAR_DIR);
+        fs::create_dir_all(cellar.join("ripgrep/14.1.0")).await?;
+        fs::create_dir_all(root.path().join(CASKROOM_DIR).join("shared/2.0")).await?;
+
+        let mut cache = HomebrewPackageManager::build_cache(
+            vec![
+                FormulaInfo {
+                    name: "ripgrep".to_string(),
+                    desc: "Line-oriented search tool".to_string(),
+                    versions: FormulaVersions {
+                        stable: Some("14.1.0".to_string()),
+                    },
+                },
+                FormulaInfo {
+                    name: "shared".to_string(),
+                    desc: "Formula variant".to_string(),
+                    versions: FormulaVersions {
+                        stable: Some("1.0".to_string()),
+                    },
+                },
+            ],
+            vec![CaskInfo {
+                token: "shared".to_string(),
+                desc: Some("Cask variant".to_string()),
+                version: Some("2.0".to_string()),
+            }],
+        );
+        cache.disk_mtime = HomebrewPackageManager::binary_cache_mtime().await;
+        let manager = HomebrewPackageManager {
+            prefix: root.path().to_path_buf(),
+            cellar,
+            cache: Arc::new(RwLock::new(Some(cache))),
+            client: crate::core::http::download_client().clone(),
+        };
+
+        assert!(manager.is_installed("ripgrep").await?);
+        assert!(manager.is_installed("shared").await?);
+        assert!(!manager.is_installed("absent").await?);
+
+        let shared_info = manager
+            .info("shared")
+            .await?
+            .context("shared must resolve")?;
+        assert_eq!(shared_info.description, "Cask variant");
+        assert!(shared_info.installed);
+        assert!(manager.info("absent").await?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn binary_cache_round_trips_lean_catalog_via_omg_cache_dir() -> Result<()> {
+        if crate::core::is_root() {
+            return Ok(());
+        }
+        let dir = tempfile::tempdir()?;
+        let formulas = (0..MIN_EXPECTED_FORMULAS)
+            .map(|i| FormulaInfo {
+                name: format!("formula-{i}"),
+                desc: "desc".to_string(),
+                versions: FormulaVersions {
+                    stable: Some("1.0".to_string()),
+                },
+            })
+            .collect();
+        let casks = (0..MIN_EXPECTED_CASKS)
+            .map(|i| CaskInfo {
+                token: format!("cask-{i}"),
+                desc: None,
+                version: Some("1.0".to_string()),
+            })
+            .collect();
+        let cache = HomebrewPackageManager::build_cache(formulas, casks);
+
+        temp_env::with_var("OMG_CACHE_DIR", Some(dir.path()), || -> Result<()> {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            let manager = HomebrewPackageManager::new();
+            rt.block_on(manager.save_cache_to_disk(&cache))?;
+            let loaded = rt
+                .block_on(manager.load_cache_from_disk())?
+                .context("saved binary cache must reload")?;
+            assert_eq!(loaded.catalog.formulas.len(), MIN_EXPECTED_FORMULAS);
+            assert_eq!(loaded.catalog.casks.len(), MIN_EXPECTED_CASKS);
+            assert!(loaded.disk_mtime.is_some());
+            Ok(())
+        })
     }
 }

@@ -7,7 +7,6 @@ use fst::{IntoStreamer, Map, Streamer};
 use memchr::memmem;
 use rkyv::util::AlignedVec;
 
-use super::apt_lists::find_info_from_apt_lists_fast;
 use super::{
     DEBIAN_FST_INDEX, DEBIAN_INDEX_CACHE, DEBIAN_MMAP_INDEX, DebianMmapIndex, DebianPackageIndex,
     archived_package_to_package, ensure_fst_loaded, ensure_index_loaded, ensure_mmap_loaded,
@@ -149,6 +148,51 @@ pub fn search_fast(query: &str) -> Result<Vec<Package>> {
     ))
 }
 
+fn fst_lookup(
+    fst_map: &Map<AlignedVec>,
+    query_lower: &str,
+    mut resolve_idx: impl FnMut(usize) -> Option<Package>,
+) -> Vec<Package> {
+    const MAX_RESULTS: usize = 100;
+    let query_bytes = query_lower.as_bytes();
+
+    if let Some(idx) = fst_map.get(query_bytes)
+        && let Some(pkg) = resolve_idx(idx as usize)
+    {
+        return vec![pkg];
+    }
+
+    let mut results = Vec::with_capacity(MAX_RESULTS);
+    let prefix = Str::new(query_lower).starts_with();
+    let mut stream = fst_map.search(prefix).into_stream();
+    while let Some((_, idx)) = stream.next() {
+        if let Some(pkg) = resolve_idx(idx as usize) {
+            results.push(pkg);
+            if results.len() >= MAX_RESULTS {
+                break;
+            }
+        }
+    }
+    if !results.is_empty() {
+        return results;
+    }
+
+    let finder = memmem::Finder::new(query_bytes);
+    let mut stream = fst_map.stream().into_stream();
+    while let Some((name_bytes, idx)) = stream.next() {
+        if finder.find(name_bytes).is_some()
+            && let Some(pkg) = resolve_idx(idx as usize)
+        {
+            results.push(pkg);
+            if results.len() >= MAX_RESULTS {
+                break;
+            }
+        }
+    }
+
+    results
+}
+
 /// FST-based exact, prefix, and substring search against the in-memory index.
 #[inline]
 pub(super) fn fst_search(
@@ -157,49 +201,12 @@ pub(super) fn fst_search(
     query_lower: &str,
     installed_set: &AHashSet<String>,
 ) -> Vec<Package> {
-    let query_bytes = query_lower.as_bytes();
-
-    if let Some(idx) = fst_map.get(query_bytes)
-        && let Some(pkg) = index.packages.get(idx as usize)
-    {
-        return vec![package_with_installed_state(pkg, installed_set)];
-    }
-
-    let mut prefix_matches = Vec::with_capacity(100);
-    let prefix = Str::new(query_lower).starts_with();
-    let mut stream = fst_map.search(prefix).into_stream();
-
-    while let Some((_, idx)) = stream.next() {
-        if let Some(pkg) = index.packages.get(idx as usize) {
-            prefix_matches.push(package_with_installed_state(pkg, installed_set));
-        }
-
-        if prefix_matches.len() >= 100 {
-            break;
-        }
-    }
-
-    if !prefix_matches.is_empty() {
-        return prefix_matches;
-    }
-
-    let finder = memmem::Finder::new(query_bytes);
-    let mut substring_matches = Vec::with_capacity(100);
-
-    let mut stream = fst_map.stream().into_stream();
-    while let Some((name_bytes, idx)) = stream.next() {
-        if finder.find(name_bytes).is_some() {
-            if let Some(pkg) = index.packages.get(idx as usize) {
-                substring_matches.push(package_with_installed_state(pkg, installed_set));
-            }
-
-            if substring_matches.len() >= 100 {
-                break;
-            }
-        }
-    }
-
-    substring_matches
+    fst_lookup(fst_map, query_lower, |idx| {
+        index
+            .packages
+            .get(idx)
+            .map(|pkg| package_with_installed_state(pkg, installed_set))
+    })
 }
 
 /// FST + mmap search bypassing `ensure_index_loaded()`.
@@ -210,55 +217,12 @@ pub(super) fn fst_mmap_search(
     query_lower: &str,
     installed_set: &AHashSet<String>,
 ) -> Vec<Package> {
-    let query_bytes = query_lower.as_bytes();
     let packages = &mmap.archive().packages;
-
-    if let Some(idx) = fst_map.get(query_bytes)
-        && let Some(pkg) = packages.get(idx as usize)
-    {
-        return vec![archived_package_to_package(
-            pkg,
-            is_archived_pkg_installed(pkg, installed_set),
-        )];
-    }
-
-    let mut results = Vec::with_capacity(100);
-    let prefix = Str::new(query_lower).starts_with();
-    let mut stream = fst_map.search(prefix).into_stream();
-
-    while let Some((_, idx)) = stream.next() {
-        if let Some(pkg) = packages.get(idx as usize) {
-            results.push(archived_package_to_package(
-                pkg,
-                is_archived_pkg_installed(pkg, installed_set),
-            ));
-        }
-        if results.len() >= 100 {
-            break;
-        }
-    }
-
-    if !results.is_empty() {
-        return results;
-    }
-
-    let finder = memmem::Finder::new(query_bytes);
-    let mut stream = fst_map.stream().into_stream();
-    while let Some((name_bytes, idx)) = stream.next() {
-        if finder.find(name_bytes).is_some()
-            && let Some(pkg) = packages.get(idx as usize)
-        {
-            results.push(archived_package_to_package(
-                pkg,
-                is_archived_pkg_installed(pkg, installed_set),
-            ));
-        }
-        if results.len() >= 100 {
-            break;
-        }
-    }
-
-    results
+    fst_lookup(fst_map, query_lower, |idx| {
+        packages.get(idx).map(|pkg| {
+            archived_package_to_package(pkg, is_archived_pkg_installed(pkg, installed_set))
+        })
+    })
 }
 
 #[inline]
@@ -351,13 +315,7 @@ pub fn get_info_fast(name: &str) -> Result<Option<Package>> {
         }
     }
 
-    // Fallback: load full index
-    if !name.contains(':')
-        && let Some(pkg) = find_info_from_apt_lists_fast(name)?
-    {
-        return Ok(Some(pkg));
-    }
-
+    // Fallback: load and cache the full index (plus mmap/FST snapshots)
     ensure_index_loaded()?;
     let guard = crate::core::sync::read_cache(&DEBIAN_INDEX_CACHE);
     let index = guard.index.as_ref().context(

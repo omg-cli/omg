@@ -12,6 +12,7 @@
 
 #[cfg(test)]
 use std::collections::HashMap;
+#[cfg(any(test, not(unix)))]
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -40,21 +41,75 @@ pub enum TransactionState {
 ///
 /// Per `dpkg(1)`, numbered files under `/var/lib/dpkg/updates` record
 /// uncommitted dpkg database transactions that `dpkg` replays before updating
-/// `/var/lib/dpkg/status`. On Unix, `updates_path` is first opened with
-/// `O_NOFOLLOW | O_DIRECTORY | O_NONBLOCK` (`open(2)`) so a symlinked
-/// (including dangling) or non-directory `updates` path fails closed
-/// (`ELOOP` / `ENOTDIR`) instead of being followed or treated as missing.
+/// `/var/lib/dpkg/status`. On Unix, `updates_path` is opened with
+/// `O_NOFOLLOW | O_DIRECTORY | O_NONBLOCK | O_CLOEXEC` (`openat(2)`) and
+/// iterated directly from that file descriptor so a symlinked (including
+/// dangling) or non-directory `updates` path fails closed (`ELOOP` / `ENOTDIR`)
+/// without a TOCTOU reopen by path.
 pub(super) fn ensure_no_pending_dpkg_updates_at(updates_path: &Path) -> Result<()> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::OpenOptionsExt;
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
 
-        match fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_DIRECTORY | nix::libc::O_NONBLOCK)
-            .open(updates_path)
-        {
-            Ok(_) => {}
+        use rustix::fs::{CWD, Dir, Mode, OFlags, openat};
+        use rustix::io::Errno;
+
+        let dir_fd = match openat(
+            CWD,
+            updates_path,
+            OFlags::RDONLY
+                | OFlags::DIRECTORY
+                | OFlags::NOFOLLOW
+                | OFlags::NONBLOCK
+                | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(fd) => fd,
+            Err(Errno::NOENT) => return Ok(()),
+            Err(error) => {
+                return Err(std::io::Error::from(error)).with_context(|| {
+                    format!(
+                        "Failed to inspect pending dpkg updates in {}",
+                        updates_path.display()
+                    )
+                });
+            }
+        };
+
+        let dir = Dir::read_from(&dir_fd)
+            .map_err(std::io::Error::from)
+            .with_context(|| {
+                format!(
+                    "Failed to inspect pending dpkg updates in {}",
+                    updates_path.display()
+                )
+            })?;
+
+        for entry in dir {
+            let entry = entry.map_err(std::io::Error::from).with_context(|| {
+                format!(
+                    "Failed to inspect pending dpkg updates in {}",
+                    updates_path.display()
+                )
+            })?;
+            let name = entry.file_name().to_bytes();
+            if matches!(name, b"." | b"..") {
+                continue;
+            }
+            let pending_path = updates_path.join(OsStr::from_bytes(name));
+            anyhow::bail!(
+                "Pending dpkg database update {}. Wait for dpkg to finish. If interrupted, review the package state before using 'sudo dpkg --configure -a'.",
+                pending_path.display()
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(not(unix))]
+    {
+        let entries = match fs::read_dir(updates_path) {
+            Ok(entries) => entries,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(error) => {
                 return Err(error).with_context(|| {
@@ -64,35 +119,22 @@ pub(super) fn ensure_no_pending_dpkg_updates_at(updates_path: &Path) -> Result<(
                     )
                 });
             }
-        }
-    }
+        };
 
-    let entries = match fs::read_dir(updates_path) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => {
-            return Err(error).with_context(|| {
-                format!(
-                    "Failed to inspect pending dpkg updates in {}",
-                    updates_path.display()
-                )
-            });
+        let pending = entries.into_iter().next().transpose().with_context(|| {
+            format!(
+                "Failed to inspect pending dpkg updates in {}",
+                updates_path.display()
+            )
+        })?;
+        if let Some(entry) = pending {
+            anyhow::bail!(
+                "Pending dpkg database update {}. Wait for dpkg to finish. If interrupted, review the package state before using 'sudo dpkg --configure -a'.",
+                entry.path().display()
+            );
         }
-    };
-
-    let pending = entries.into_iter().next().transpose().with_context(|| {
-        format!(
-            "Failed to inspect pending dpkg updates in {}",
-            updates_path.display()
-        )
-    })?;
-    if let Some(entry) = pending {
-        anyhow::bail!(
-            "Pending dpkg database update {}. Wait for dpkg to finish. If interrupted, review the package state before using 'sudo dpkg --configure -a'.",
-            entry.path().display()
-        );
+        Ok(())
     }
-    Ok(())
 }
 
 /// A package transaction
