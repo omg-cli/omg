@@ -2178,15 +2178,19 @@ impl AurClient {
             urlencoding::encode(query)
         );
 
-        let results: Vec<AurJsonPackage> = fetch_aur_rpc(&url).await.map_err(|error| {
-            if matches!(
-                error.downcast_ref::<AurRpcRequestError>(),
-                Some(AurRpcRequestError::Transport)
-            ) {
-                tracing::warn!("AUR search network error: {error}");
+        let results: Vec<AurJsonPackage> = match fetch_aur_rpc(&url).await {
+            Ok(results) => results,
+            Err(error) => {
+                if matches!(
+                    error.downcast_ref::<AurRpcRequestError>(),
+                    Some(AurRpcRequestError::Transport)
+                ) {
+                    let rendered = error.to_string();
+                    tracing::warn!("AUR search network error: {rendered}");
+                }
+                return Err(error);
             }
-            error
-        })?;
+        };
 
         let mut packages: Vec<Package> = results
             .into_iter()
@@ -13711,13 +13715,10 @@ mod update_error_tests {
             .search_at("://invalid-endpoint", "demo")
             .await
             .expect_err("invalid endpoint must return transport error");
-        assert!(
-            matches!(
-                err.downcast_ref::<AurRpcRequestError>(),
-                Some(AurRpcRequestError::Transport)
-            ),
-            "{err:#}"
-        );
+        assert!(matches!(
+            err.downcast_ref::<AurRpcRequestError>(),
+            Some(AurRpcRequestError::Transport)
+        ));
         Ok(())
     }
 
@@ -13947,6 +13948,7 @@ mod update_error_tests {
                 .to_string()
                 .contains("Invalid original user name")
         );
+        let _ = run_sudo_as_user("nobody", "true", &[], &build_dir);
         Ok(())
     }
 }

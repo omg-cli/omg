@@ -6437,6 +6437,9 @@ mod tests {
     #[test]
     fn failed_cache_archive_removal_preserves_its_signature() {
         let owner = tempfile::tempdir().expect("private removal owner");
+        let probe = owner.path().join("probe");
+        std::fs::write(&probe, b"x").expect("probe fixture");
+        unlink_test_cache_path(&probe).expect("unlink regular probe");
         let archive = owner.path().join("demo-1.0-1-x86_64.pkg.tar.zst");
         std::fs::create_dir(&archive).expect("archive unlink failure fixture");
         let signature = archive.with_added_extension("sig");
@@ -6725,31 +6728,32 @@ mod tests {
     #[serial_test::serial]
     fn daemon_rust_catalog_enforces_native_database_signature_policy() -> anyhow::Result<()> {
         const NAME: &str = "package_managers::alpm_ops::tests::daemon_rust_catalog_enforces_native_database_signature_policy";
-        if !crate::config::Settings::rerun_test_unprivileged(NAME)
-            && !crate::core::testing::run_isolated_test(NAME)
-        {
-            let fixture = RepositoryFixture::new()?;
-            fixture.write_sync("core", &[("omg-sig-fixture", "1.0-1", "")])?;
-            let root_dir = fixture.directory.path().join("root");
-            let gpgdir = root_dir.join("etc/pacman.d/gnupg");
-            std::fs::create_dir_all(&gpgdir)?;
-            let config_path = root_dir.join("pacman.conf");
+        let should_run = !crate::config::Settings::rerun_test_unprivileged(NAME)
+            && !crate::core::testing::run_isolated_test(NAME);
+        should_run.then(run_daemon_rust_catalog_test).transpose()?;
+        Ok(())
+    }
 
-            struct Restore;
-            impl Drop for Restore {
-                fn drop(&mut self) {
-                    crate::core::paths::reset_test_overrides();
-                    crate::package_managers::alpm_direct::clear_alpm_cache();
-                    let _ = crate::package_managers::pacman_db::invalidate_caches();
-                }
+    fn run_daemon_rust_catalog_test() -> anyhow::Result<()> {
+        let fixture = RepositoryFixture::new()?;
+        fixture.write_sync("core", &[("omg-sig-fixture", "1.0-1", "")])?;
+        let root_dir = fixture.directory.path().join("root");
+        let gpgdir = root_dir.join("etc/pacman.d/gnupg");
+        std::fs::create_dir_all(&gpgdir)?;
+        let config_path = root_dir.join("pacman.conf");
+
+        struct Restore;
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                crate::core::paths::reset_test_overrides();
+                crate::package_managers::alpm_direct::clear_alpm_cache();
+                let _ = crate::package_managers::pacman_db::invalidate_caches();
             }
-            let _restore = Restore;
-            crate::core::paths::set_test_overrides(
-                Some(root_dir.clone()),
-                Some(fixture.database()),
-            );
+        }
+        let _restore = Restore;
+        crate::core::paths::set_test_overrides(Some(root_dir.clone()), Some(fixture.database()));
 
-            temp_env::with_vars(
+        temp_env::with_vars(
                 [
                     ("OMG_PACMAN_CONF", Some(config_path.as_os_str())),
                     ("OMG_PACMAN_LOCAL_DIR", None),
@@ -6812,7 +6816,6 @@ mod tests {
                 },
             )
             .expect("daemon rust catalog test");
-        }
         Ok(())
     }
 

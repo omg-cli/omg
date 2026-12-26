@@ -904,81 +904,84 @@ pub(super) mod tests {
     #[serial_test::serial]
     fn arch_manager_queries_alpm_directly_even_when_test_mode_is_enabled() {
         const NAME: &str = "package_managers::arch::tests::arch_manager_queries_alpm_directly_even_when_test_mode_is_enabled";
-        if !crate::config::Settings::rerun_test_unprivileged(NAME) {
-            let dir = tempfile::tempdir().expect("temp arch fixture");
-            let root = dir.path().join("root");
-            let db = root.join("var/lib/pacman");
-            let local = db.join("local");
-            let sync = db.join("sync");
-            std::fs::create_dir_all(local.join("alpm-only-1.0-1")).expect("local pkg dir");
-            std::fs::create_dir_all(&sync).expect("sync dir");
-            std::fs::write(local.join("ALPM_DB_VERSION"), "9\n").expect("db version");
-            std::fs::write(
-                local.join("alpm-only-1.0-1/desc"),
-                "%NAME%\nalpm-only\n\n%VERSION%\n1.0-1\n\n%ARCH%\nx86_64\n\n%REASON%\n0\n\n",
-            )
-            .expect("local desc");
-            let conf = dir.path().join("pacman.conf");
-            std::fs::write(&conf, "[options]\nSigLevel = Never\n").expect("pacman.conf");
+        (!crate::config::Settings::rerun_test_unprivileged(NAME))
+            .then(run_arch_manager_direct_alpm_test);
+    }
 
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .expect("tokio runtime");
+    fn run_arch_manager_direct_alpm_test() {
+        let dir = tempfile::tempdir().expect("temp arch fixture");
+        let root = dir.path().join("root");
+        let db = root.join("var/lib/pacman");
+        let local = db.join("local");
+        let sync = db.join("sync");
+        std::fs::create_dir_all(local.join("alpm-only-1.0-1")).expect("local pkg dir");
+        std::fs::create_dir_all(&sync).expect("sync dir");
+        std::fs::write(local.join("ALPM_DB_VERSION"), "9\n").expect("db version");
+        std::fs::write(
+            local.join("alpm-only-1.0-1/desc"),
+            "%NAME%\nalpm-only\n\n%VERSION%\n1.0-1\n\n%ARCH%\nx86_64\n\n%REASON%\n0\n\n",
+        )
+        .expect("local desc");
+        let conf = dir.path().join("pacman.conf");
+        std::fs::write(&conf, "[options]\nSigLevel = Never\n").expect("pacman.conf");
 
-            crate::core::paths::set_test_overrides(Some(root), Some(db));
-            super::super::clear_alpm_cache();
-            temp_env::with_vars(
-                [
-                    ("OMG_TEST_MODE", Some(std::ffi::OsStr::new("1"))),
-                    ("OMG_DATA_DIR", Some(dir.path().as_os_str())),
-                    ("OMG_PACMAN_CONF", Some(conf.as_os_str())),
-                    ("OMG_PACMAN_LOCAL_DIR", None),
-                    ("OMG_PACMAN_SYNC_DIR", None),
-                    ("OMG_CONFIG_DIR", Some(dir.path().as_os_str())),
-                ],
-                || {
-                    let manager = ArchPackageManager::new();
-                    assert!(
-                        runtime
-                            .block_on(manager.is_installed("alpm-only"))
-                            .expect("direct is_installed")
-                    );
-                    assert!(
-                        !runtime
-                            .block_on(manager.is_installed("pacman"))
-                            .expect("must not route to mock db")
-                    );
-                    let explicit = runtime
-                        .block_on(manager.list_explicit())
-                        .expect("direct list_explicit");
-                    assert_eq!(explicit, vec!["alpm-only"]);
-                    let installed = runtime
-                        .block_on(manager.list_installed())
-                        .expect("direct list_installed");
-                    assert_eq!(installed.len(), 1);
-                    assert_eq!(installed[0].name, "alpm-only");
-                    let info = runtime
-                        .block_on(manager.info("alpm-only"))
-                        .expect("direct info")
-                        .expect("alpm-only exists in local db");
-                    assert_eq!(info.name, "alpm-only");
-                    assert!(info.installed);
-                    let status = runtime
-                        .block_on(manager.get_status(false))
-                        .expect("direct get_status");
-                    assert_eq!(status, (1, 1, 0, 0));
-                    assert!(
-                        runtime
-                            .block_on(manager.search("alpm-only"))
-                            .expect("direct search")
-                            .is_empty()
-                    );
-                },
-            );
-            crate::core::paths::reset_test_overrides();
-            super::super::clear_alpm_cache();
-        }
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+
+        crate::core::paths::set_test_overrides(Some(root), Some(db));
+        super::super::clear_alpm_cache();
+        temp_env::with_vars(
+            [
+                ("OMG_TEST_MODE", Some(std::ffi::OsStr::new("1"))),
+                ("OMG_DATA_DIR", Some(dir.path().as_os_str())),
+                ("OMG_PACMAN_CONF", Some(conf.as_os_str())),
+                ("OMG_PACMAN_LOCAL_DIR", None),
+                ("OMG_PACMAN_SYNC_DIR", None),
+                ("OMG_CONFIG_DIR", Some(dir.path().as_os_str())),
+            ],
+            || {
+                let manager = ArchPackageManager::new();
+                assert!(
+                    runtime
+                        .block_on(manager.is_installed("alpm-only"))
+                        .expect("direct is_installed")
+                );
+                assert!(
+                    !runtime
+                        .block_on(manager.is_installed("pacman"))
+                        .expect("must not route to mock db")
+                );
+                let explicit = runtime
+                    .block_on(manager.list_explicit())
+                    .expect("direct list_explicit");
+                assert_eq!(explicit, vec!["alpm-only"]);
+                let installed = runtime
+                    .block_on(manager.list_installed())
+                    .expect("direct list_installed");
+                assert_eq!(installed.len(), 1);
+                assert_eq!(installed[0].name, "alpm-only");
+                let info = runtime
+                    .block_on(manager.info("alpm-only"))
+                    .expect("direct info")
+                    .expect("alpm-only exists in local db");
+                assert_eq!(info.name, "alpm-only");
+                assert!(info.installed);
+                let status = runtime
+                    .block_on(manager.get_status(false))
+                    .expect("direct get_status");
+                assert_eq!(status, (1, 1, 0, 0));
+                assert!(
+                    runtime
+                        .block_on(manager.search("alpm-only"))
+                        .expect("direct search")
+                        .is_empty()
+                );
+            },
+        );
+        crate::core::paths::reset_test_overrides();
+        super::super::clear_alpm_cache();
     }
 
     #[test]
