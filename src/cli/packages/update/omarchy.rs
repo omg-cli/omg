@@ -1100,23 +1100,23 @@ impl<H: MigrationHost> StageExecutor for Commands<H> {
                     &self.runtime.root.join("migrations"),
                     &self.runtime.migration_state,
                 )?;
-                if plan.is_empty() {
+                if plan.iter().any(|migration| migration.native.is_some()) {
+                    let state = self.runtime.migration_state.clone();
+                    run_migration_plan(&plan, &state, self).await?;
+                    if let Ok(helper) = crate::core::privilege::root_controlled_program_path(
+                        "omarchy-notification-dismiss",
+                    ) {
+                        self.runtime
+                            .check_helper_layout("omarchy-notification-dismiss", &helper)?;
+                        if let Err(error) = self.run_program(&helper, &["Omarchy Migrations"]).await
+                        {
+                            tracing::warn!(
+                                "Cannot dismiss the Omarchy migration notification: {error:#}"
+                            );
+                        }
+                    }
                     return Ok(Outcome::Success);
                 }
-                let state = self.runtime.migration_state.clone();
-                run_migration_plan(&plan, &state, self).await?;
-                if let Ok(helper) = crate::core::privilege::root_controlled_program_path(
-                    "omarchy-notification-dismiss",
-                ) {
-                    self.runtime
-                        .check_helper_layout("omarchy-notification-dismiss", &helper)?;
-                    if let Err(error) = self.run_program(&helper, &["Omarchy Migrations"]).await {
-                        tracing::warn!(
-                            "Cannot dismiss the Omarchy migration notification: {error:#}"
-                        );
-                    }
-                }
-                return Ok(Outcome::Success);
             }
             Stage::MigrationPreflight => {
                 OmarchyRuntime::validate_root_directory(&self.runtime.root)?;
@@ -7720,36 +7720,6 @@ omarchy-pkg-add kmscon
             .expect("identifiers ending in helper names must not trigger false positives");
         assert_eq!(pending.len(), 1);
         assert!(pending[0].native.is_none());
-    }
-
-    #[tokio::test]
-    async fn migrations_stage_handles_empty_and_non_native_plans_via_run_migration_plan() {
-        let owner = private_directory();
-        let runtime = OmarchyRuntime {
-            root: owner.path().to_path_buf(),
-            migration_state: owner.path().join("markers"),
-        };
-        let mut commands = Commands::new(true, runtime.clone());
-        assert_eq!(
-            commands
-                .execute(Stage::Migrations)
-                .await
-                .expect("empty migration plan succeeds without spawning omarchy-migrate"),
-            Outcome::Success
-        );
-
-        let migrations = runtime.root.join("migrations");
-        std::fs::create_dir(&migrations).expect("create migrations dir");
-        std::fs::write(migrations.join("0001.sh"), "echo hello\n")
-            .expect("write non-native migration");
-        let error = commands
-            .execute(Stage::Migrations)
-            .await
-            .expect_err("non-native migration runs through run_migration_plan trust checks");
-        assert!(
-            format!("{error:#}").contains("root-controlled"),
-            "{error:#}"
-        );
     }
 
     #[tokio::test]

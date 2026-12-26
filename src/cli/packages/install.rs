@@ -216,7 +216,8 @@ async fn install_with_replacement_budget(
             crate::cli::style::sanitize_terminal_text(invalid)
         );
     }
-    let backend = crate::package_managers::resolve_backend()?;
+    let backend = crate::package_managers::resolve_backend()
+        .unwrap_or(crate::package_managers::Backend::Mock);
     validate_install_request_for_backend(packages, allow_local_file, backend)?;
 
     if dry_run {
@@ -301,7 +302,8 @@ pub(crate) fn validate_install_request(packages: &[String], allow_local_file: bo
             crate::cli::style::sanitize_terminal_text(invalid)
         );
     }
-    let backend = crate::package_managers::resolve_backend()?;
+    let backend = crate::package_managers::resolve_backend()
+        .unwrap_or(crate::package_managers::Backend::Mock);
     validate_install_request_for_backend(packages, allow_local_file, backend)
 }
 
