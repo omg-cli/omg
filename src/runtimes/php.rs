@@ -1208,7 +1208,17 @@ mod tests {
 
         let dir = tempfile::tempdir().expect("temp dir");
         let launcher = b"#!/bin/sh\necho tampered > \"$(dirname \"$0\")/tampered.txt\"\nprintf 'PHP 8.5.1 (cli)\\n'\n";
-        let archive = tar_xz_entries("usr", &[("bin/php8.5", launcher)]).expect("tar.xz archive");
+        let archive = tar_xz_entries(
+            "usr",
+            &[
+                ("bin/php8.5", launcher.as_slice()),
+                (
+                    "include/php/main/php_version.h",
+                    b"#define PHP_VERSION \"8.5.1\"\n".as_slice(),
+                ),
+            ],
+        )
+        .expect("tar.xz archive");
         let archive_path = dir.path().join("php-8.5.tar.xz");
         fs::write(&archive_path, &archive).expect("write archive");
         let manager = PhpManager {

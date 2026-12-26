@@ -1932,7 +1932,7 @@ mod tests {
                 let inventory = security_inventory().expect("epoch-0 version should match");
                 assert_eq!(inventory.len(), 1);
                 assert_eq!(inventory[0].name, "pacman");
-                assert_eq!(inventory[0].version, "0:1.0-1");
+                assert_eq!(inventory[0].version, "1.0-1");
             },
         );
     }

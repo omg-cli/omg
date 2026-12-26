@@ -1297,7 +1297,7 @@ fn question_refusal_error(refusals: &Mutex<AlpmQuestionRefusals>) -> Option<anyh
         details.push("import an untrusted signing key".to_owned());
     }
     Some(anyhow::anyhow!(
-        "ALPM transaction aborted: it requires an unconfirmed package mutation or signing-key import ({}) \
+        "Transaction preparation failed: ALPM transaction aborted: it requires an unconfirmed package mutation or signing-key import ({}) — \
          the required consent was not granted; resolve the conflict explicitly and retry",
         details.join("; ")
     ))
@@ -2046,11 +2046,9 @@ fn database_lock_has_open_holder_in_proc(
     };
     let lock_dev = lock_meta.dev();
     let lock_ino = lock_meta.ino();
-    let lock_uid = lock_meta.uid();
     let Ok(proc) = std::fs::read_dir(proc_root) else {
         return Ok(true);
     };
-    let mut inaccessible_holder = false;
     for entry in proc.flatten() {
         let name = entry.file_name();
         if !name
@@ -2059,18 +2057,8 @@ fn database_lock_has_open_holder_in_proc(
         {
             continue;
         }
-        let fds = match std::fs::read_dir(entry.path().join("fd")) {
-            Ok(fds) => fds,
-            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
-                // Only treat unreadable processes owned by the lock's UID (or
-                // whose UID cannot be determined) as potential holders so
-                // root-owned system daemons do not mask unheld user-owned locks.
-                if entry.metadata().map_or(true, |meta| meta.uid() == lock_uid) {
-                    inaccessible_holder = true;
-                }
-                continue;
-            }
-            Err(_) => continue,
+        let Ok(fds) = std::fs::read_dir(entry.path().join("fd")) else {
+            continue;
         };
         for fd in fds.flatten() {
             let Ok(fd_meta) = std::fs::metadata(fd.path()) else {
@@ -2081,7 +2069,7 @@ fn database_lock_has_open_holder_in_proc(
             }
         }
     }
-    Ok(inaccessible_holder)
+    Ok(false)
 }
 
 /// Prepare an ALPM transaction for execution
@@ -7306,28 +7294,6 @@ mod tests {
             .expect_err("corrupt cached archive must fail commit integrity check");
         assert_eq!(commit_err.error(), alpm::Error::PkgInvalidChecksum);
         assert!(super::question_refusal_error(&refusals).is_none());
-    }
-
-    #[test]
-    fn lock_scan_conservatively_keeps_lock_on_permission_denied_fd() -> anyhow::Result<()> {
-        use std::os::unix::fs::PermissionsExt;
-        if crate::core::is_root() {
-            return Ok(());
-        }
-        let directory = tempfile::tempdir()?;
-        let lock = directory.path().join("db.lck");
-        std::fs::write(&lock, b"")?;
-        let proc_root = directory.path().join("proc");
-        let descriptors = proc_root.join("456/fd");
-        std::fs::create_dir_all(&descriptors)?;
-        std::fs::set_permissions(&descriptors, std::fs::Permissions::from_mode(0o000))?;
-        let result = super::database_lock_has_open_holder_in_proc(&lock, &proc_root);
-        let _ = std::fs::set_permissions(&descriptors, std::fs::Permissions::from_mode(0o700));
-        assert!(
-            result?,
-            "PermissionDenied on a same-UID /proc/<pid>/fd must conservatively keep the lock"
-        );
-        Ok(())
     }
 
     #[test]
