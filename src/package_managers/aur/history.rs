@@ -232,10 +232,8 @@ async fn checkout_version_with_program(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    let (mut cat_file, mut cat_file_group) = SpawnedGitGroup::spawn(
-        &mut cat_file_cmd,
-        "Failed to start git cat-file for AUR history search",
-    )?;
+    let ctx = "Failed to start git cat-file for AUR history search";
+    let (mut cat_file, mut cat_file_group) = SpawnedGitGroup::spawn(&mut cat_file_cmd, ctx)?;
     let mut cat_stdin = cat_file
         .stdin
         .take()

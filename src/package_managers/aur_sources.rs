@@ -1810,4 +1810,40 @@ mod public_source_tests {
             .expect_err("non-HTTPS URL must be refused");
         assert!(error.to_string().contains("public HTTPS URL"), "{error:#}");
     }
+
+    #[tokio::test]
+    async fn store_source_response_reports_missing_parent_directory() -> Result<()> {
+        use tokio::io::AsyncReadExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept");
+            let mut request = [0; 4096];
+            let read = socket.read(&mut request).await.expect("read");
+            assert!(read > 0, "empty source request");
+            let payload = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+            socket.write_all(payload).await.expect("write");
+        });
+        let client = reqwest::Client::builder().no_proxy().build()?;
+        let response = client.get(format!("http://{address}")).send().await?;
+        let directory = tempfile::tempdir()?;
+        let destination = directory.path().join("missing-parent").join("source");
+        let task = ProgressTask::start(&TaskSpec {
+            label: "missing parent fixture".into(),
+            kind: TaskKind::Bytes { total: None },
+            accent: Accent::Network,
+        });
+        let error = store_source_response(response, &destination, &task)
+            .await
+            .expect_err("missing parent directory must fail temporary file creation");
+        server.await.expect("server");
+        assert!(
+            error
+                .to_string()
+                .contains("Failed to create temporary AUR source in"),
+            "{error:#}"
+        );
+        Ok(())
+    }
 }

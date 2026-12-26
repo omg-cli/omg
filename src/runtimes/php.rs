@@ -1240,4 +1240,31 @@ mod tests {
         );
         assert!(!dir.path().join("8.5").exists());
     }
+
+    #[tokio::test]
+    async fn list_available_fetches_and_parses_php_channels() {
+        let payload = br#"[{"tag_name":"8.5","prerelease":false}]"#.to_vec();
+        let fixture = super::super::test_https::HttpsFixture::new(
+            "api.github.com",
+            vec![(
+                "/repos/shivammathur/php-builder/releases?per_page=50&page=1".to_owned(),
+                payload,
+            )],
+        )
+        .await
+        .expect("https fixture");
+        let dir = tempfile::tempdir().expect("temp dir");
+        let manager = PhpManager {
+            security: crate::runtimes::security::RuntimeSecurity::fixture(),
+            versions_dir: dir.path().to_path_buf(),
+            client: fixture.client(true).expect("fixture client"),
+        };
+        let versions = manager
+            .list_available()
+            .await
+            .expect("list available php channels");
+        assert_eq!(versions.len(), 1);
+        assert_eq!(versions[0].version, "8.5");
+        assert_eq!(fixture.finish().await.expect("requests settled").len(), 1);
+    }
 }

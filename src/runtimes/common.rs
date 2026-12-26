@@ -1890,6 +1890,14 @@ pub(crate) fn clear_dir_contents(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+fn optional_existing<T>(result: io::Result<T>, context: &'static str) -> Result<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).context(context),
+    }
+}
+
 fn is_staging_dir_entry(entry: &fs::DirEntry) -> Result<bool> {
     const STAGING_PREFIXES: &[&str] = &[".download-", ".install-", ".rust-component-"];
 
@@ -1901,11 +1909,10 @@ fn is_staging_dir_entry(entry: &fs::DirEntry) -> Result<bool> {
     if !is_staging {
         return Ok(false);
     }
-    match entry.file_type() {
-        Ok(file_type) => Ok(file_type.is_dir() && !file_type.is_symlink()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(error.into()),
-    }
+    Ok(
+        optional_existing(entry.file_type(), "Failed to inspect staging entry")?
+            .is_some_and(|file_type| file_type.is_dir() && !file_type.is_symlink()),
+    )
 }
 
 /// Remove stale crash-orphaned staging directories (`.download-*`, `.install-*`,
@@ -1980,36 +1987,36 @@ fn reap_stale_staging_dirs(versions_dir: &Path, max_age: std::time::Duration) ->
         #[cfg(unix)]
         let modified = {
             use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
-            let candidate = match fs::OpenOptions::new()
+            let opened = fs::OpenOptions::new()
                 .read(true)
                 .custom_flags(
                     nix::libc::O_NOFOLLOW | nix::libc::O_DIRECTORY | nix::libc::O_NONBLOCK,
                 )
-                .open(&path)
-            {
-                Ok(file) => file,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(error.into()),
-            };
-            let meta = candidate.metadata()?;
-            (meta.is_dir() && meta.uid() == nix::unistd::geteuid().as_raw())
-                .then(|| meta.modified())
+                .open(&path);
+            optional_existing(opened, "Failed to open stale staging directory")?
+                .map(|candidate| -> Result<Option<std::time::SystemTime>> {
+                    let meta = candidate.metadata()?;
+                    Ok(
+                        (meta.is_dir() && meta.uid() == nix::unistd::geteuid().as_raw())
+                            .then(|| meta.modified())
+                            .transpose()?,
+                    )
+                })
                 .transpose()?
+                .flatten()
         };
         #[cfg(not(unix))]
-        let modified = match fs::symlink_metadata(&path) {
-            Ok(meta) => Some(meta.modified()?),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(error.into()),
-        };
+        let modified = optional_existing(
+            fs::symlink_metadata(&path),
+            "Failed to inspect stale staging directory",
+        )?
+        .map(|meta| meta.modified())
+        .transpose()?;
 
         if modified.is_some_and(|m| m.elapsed().is_ok_and(|age| age >= max_age)) {
-            match fs::remove_dir_all(&path) {
-                Ok(()) => reaped += 1,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => {
-                    return Err(error).context("Failed to reap stale staging directory");
-                }
+            let removed = fs::remove_dir_all(&path);
+            if optional_existing(removed, "Failed to reap stale staging directory")?.is_some() {
+                reaped += 1;
             }
         }
     }
@@ -7641,5 +7648,24 @@ ID_LIKE=\"debian\"
         );
         assert_eq!(resolve_partial_version(&available, "3.12.1.0"), None);
         assert_eq!(resolve_partial_version(&available, ""), None);
+    }
+
+    #[test]
+    fn optional_existing_maps_ok_not_found_and_other_errors() {
+        assert_eq!(
+            optional_existing(Ok(7usize), "ctx").expect("ok value"),
+            Some(7)
+        );
+        assert_eq!(
+            optional_existing::<usize>(Err(io::Error::from(io::ErrorKind::NotFound)), "ctx")
+                .expect("not found maps to None"),
+            None
+        );
+        let error = optional_existing::<usize>(
+            Err(io::Error::from(io::ErrorKind::PermissionDenied)),
+            "failed to access entry",
+        )
+        .expect_err("non-NotFound error must propagate");
+        assert!(format!("{error:#}").contains("failed to access entry"));
     }
 }

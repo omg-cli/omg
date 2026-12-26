@@ -68,6 +68,14 @@ static LIVE_RUNTIME: std::sync::LazyLock<Result<tokio::runtime::Runtime, String>
             .map_err(|error| error.to_string())
     });
 
+fn live_runtime_from(
+    runtime: &Result<tokio::runtime::Runtime, String>,
+) -> anyhow::Result<&tokio::runtime::Runtime> {
+    runtime
+        .as_ref()
+        .map_err(|error| anyhow::anyhow!("Failed to initialize package backend runtime: {error}"))
+}
+
 /// Synchronous CLI readers still need Tokio when a selected backend performs
 /// async subprocess or blocking-worker work. Reuse a shared runtime so repeated
 /// calls do not spawn a fresh OS thread and reactor every time; only hop to a
@@ -75,9 +83,7 @@ static LIVE_RUNTIME: std::sync::LazyLock<Result<tokio::runtime::Runtime, String>
 fn block_on_live<T: Send>(
     future: impl std::future::Future<Output = anyhow::Result<T>> + Send,
 ) -> anyhow::Result<T> {
-    let runtime = LIVE_RUNTIME.as_ref().map_err(|error| {
-        anyhow::anyhow!("Failed to initialize package backend runtime: {error}")
-    })?;
+    let runtime = live_runtime_from(&LIVE_RUNTIME)?;
     if tokio::runtime::Handle::try_current().is_ok() {
         std::thread::scope(|scope| {
             std::thread::Builder::new()
@@ -993,6 +999,15 @@ mod backend_selection_tests {
                 ],
                 || {
                     assert!(
+                        super::search_sync_for(Backend::Arch, "pacman")
+                            .expect("arch search_sync")
+                            .is_empty()
+                    );
+                    let installed =
+                        super::list_installed_fast_for(Backend::Arch).expect("arch installed");
+                    assert_eq!(installed.len(), 1);
+                    assert_eq!(installed[0].name, "pacman");
+                    assert!(
                         super::list_orphans_fast_for(Backend::Arch)
                             .expect("arch orphans")
                             .is_empty()
@@ -1006,6 +1021,9 @@ mod backend_selection_tests {
 
     #[test]
     fn block_on_live_works_outside_and_inside_tokio_runtime() {
+        let init_err = super::live_runtime_from(&Err("init failed".to_string()))
+            .expect_err("runtime init failure must propagate");
+        assert!(init_err.to_string().contains("init failed"));
         assert_eq!(
             super::block_on_live(async { Ok::<_, anyhow::Error>(7) })
                 .expect("direct block_on_live"),

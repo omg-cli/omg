@@ -986,4 +986,31 @@ mod tests {
         );
         fixture.assert_previous();
     }
+
+    #[tokio::test]
+    async fn list_available_fetches_and_parses_deno_releases() {
+        let payload = br#"[{"tag_name":"v2.3.4","prerelease":false}]"#.to_vec();
+        let fixture = super::super::test_https::HttpsFixture::new(
+            "api.github.com",
+            vec![(
+                "/repos/denoland/deno/releases?per_page=30&page=1".to_owned(),
+                payload,
+            )],
+        )
+        .await
+        .expect("https fixture");
+        let dir = tempfile::tempdir().expect("temp dir");
+        let manager = DenoManager {
+            security: crate::runtimes::security::RuntimeSecurity::fixture(),
+            versions_dir: dir.path().to_path_buf(),
+            client: fixture.client(true).expect("fixture client"),
+        };
+        let versions = manager
+            .list_available()
+            .await
+            .expect("list available deno versions");
+        assert_eq!(versions.len(), 1);
+        assert_eq!(versions[0].version, "2.3.4");
+        assert_eq!(fixture.finish().await.expect("requests settled").len(), 1);
+    }
 }

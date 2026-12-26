@@ -286,10 +286,8 @@ impl SpawnedGitGroup {
         command.kill_on_drop(true).process_group(0);
         let child = command.spawn().with_context(|| context.to_owned())?;
         let process_group = child.id().context("Git command has no process ID")?;
-        let guard = GitGroupGuard::new(
-            process_group,
-            terminate_git_group as fn(Pid) -> std::result::Result<(), Errno>,
-        )?;
+        let terminate: fn(Pid) -> std::result::Result<(), Errno> = terminate_git_group;
+        let guard = GitGroupGuard::new(process_group, terminate)?;
         Ok((child, Self { guard }))
     }
 

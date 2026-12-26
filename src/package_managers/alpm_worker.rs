@@ -606,10 +606,8 @@ mod tests {
         let thread = std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(25));
             let _ = ready_tx.send(Ok(()));
-            if worker_shutdown.load(Ordering::Acquire) {
-                return;
-            }
-            while rx.blocking_recv().is_some() {}
+            assert!(worker_shutdown.load(Ordering::Acquire));
+            assert!(rx.blocking_recv().is_none());
         });
 
         let error = super::finish_worker_init(

@@ -1851,6 +1851,12 @@ impl DirectoryMetadata {
     }
 }
 
+fn observe_local_package_fingerprint(package: &Path) -> Result<[u8; 32]> {
+    DirectoryMetadata::observe(package)?
+        .fingerprint
+        .with_context(|| format!("Package directory disappeared: {}", package.display()))
+}
+
 /// Metadata identity of local/ and the files in each package directory.
 /// This is neither chronological ordering nor content authentication.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1872,24 +1878,12 @@ impl LocalDbEpoch {
         let child_fingerprints = if root.directories.len() >= 32 {
             root.directories
                 .into_par_iter()
-                .map(|package| {
-                    DirectoryMetadata::observe(&package)?
-                        .fingerprint
-                        .with_context(|| {
-                            format!("Package directory disappeared: {}", package.display())
-                        })
-                })
+                .map(|package| observe_local_package_fingerprint(&package))
                 .collect::<Result<Vec<_>>>()?
         } else {
             root.directories
                 .into_iter()
-                .map(|package| {
-                    DirectoryMetadata::observe(&package)?
-                        .fingerprint
-                        .with_context(|| {
-                            format!("Package directory disappeared: {}", package.display())
-                        })
-                })
+                .map(|package| observe_local_package_fingerprint(&package))
                 .collect::<Result<Vec<_>>>()?
         };
         let mut hash = Sha256::new();
@@ -6594,10 +6588,8 @@ mod tests {
         let local = dir.path().join("local");
         let python_dir = local.join("python-3.12.7-1");
         fs::create_dir_all(&python_dir)?;
-        fs::write(
-            python_dir.join("desc"),
-            "%NAME%\npython\n\n%VERSION%\n3.12.7-1\n\n%REASON%\n0\n",
-        )?;
+        let python_desc = "%NAME%\npython\n\n%VERSION%\n3.12.7-1\n\n%REASON%\n0\n";
+        fs::write(python_dir.join("desc"), python_desc)?;
         let broken_subpkg = local.join("python-broken-1.0-1");
         fs::create_dir_all(&broken_subpkg)?;
         fs::write(broken_subpkg.join("desc"), "%NAME%\n\n%VERSION%\nbad\n")?;
@@ -6640,21 +6632,27 @@ mod tests {
         for idx in 0..35 {
             let pkg_dir = dir.path().join(format!("pkg{idx}-1.0-1"));
             fs::create_dir(&pkg_dir)?;
-            fs::write(
-                pkg_dir.join("desc"),
-                format!("%NAME%\npkg{idx}\n\n%VERSION%\n1.0-1\n"),
-            )?;
+            let desc = format!("%NAME%\npkg{idx}\n\n%VERSION%\n1.0-1\n");
+            fs::write(pkg_dir.join("desc"), desc)?;
         }
         let first = LocalDbEpoch::from_local_dir(dir.path())?;
         let second = LocalDbEpoch::from_local_dir(dir.path())?;
         assert_eq!(first, second);
 
-        fs::write(
-            dir.path().join("pkg17-1.0-1/desc"),
-            "%NAME%\npkg17\n\n%VERSION%\n2.0-1\n\n%DESC%\nupdated\n",
-        )?;
+        let updated = "%NAME%\npkg17\n\n%VERSION%\n2.0-1\n\n%DESC%\nupdated\n";
+        fs::write(dir.path().join("pkg17-1.0-1/desc"), updated)?;
         let after = LocalDbEpoch::from_local_dir(dir.path())?;
         assert_ne!(first, after);
+        Ok(())
+    }
+
+    #[test]
+    fn observe_local_package_fingerprint_errors_when_directory_is_missing() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let missing = dir.path().join("gone-1.0-1");
+        let error = observe_local_package_fingerprint(&missing)
+            .expect_err("missing package directory must fail");
+        assert!(error.to_string().contains("Package directory disappeared:"));
         Ok(())
     }
 

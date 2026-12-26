@@ -1308,17 +1308,16 @@ mod tests {
         let keyring_path = dir.path().join("cached-keys.asc");
         fs::write(&keyring_path, b"not-a-valid-keyring").expect("write cached keyring");
         let supported_host = ubuntu_release().is_ok() && host_arch_suffix().is_ok();
-        let mut routes = vec![(
-            "/repos/swiftlang/swift/releases?per_page=100&page=1".to_owned(),
-            br#"[{"tag_name":"swift-6.2.0-RELEASE","prerelease":false}]"#.to_vec(),
-        )];
-        if supported_host {
-            routes.push((
-                "/repos/swiftlang/swift/releases?per_page=100&page=1".to_owned(),
-                br#"[{"tag_name":"swift-6.2.0-RELEASE","prerelease":false}]"#.to_vec(),
-            ));
-        }
-        let expected_requests = routes.len();
+        let release_body = br#"[{"tag_name":"swift-6.2.0-RELEASE","prerelease":false}]"#.to_vec();
+        let expected_requests = 2 + usize::from(supported_host);
+        let routes: Vec<_> = (0..expected_requests)
+            .map(|_| {
+                (
+                    "/repos/swiftlang/swift/releases?per_page=100&page=1".to_owned(),
+                    release_body.clone(),
+                )
+            })
+            .collect();
         let fixture = super::super::test_https::HttpsFixture::new("api.github.com", routes)
             .await
             .expect("swift api fixture");
@@ -1328,16 +1327,15 @@ mod tests {
             keyring_path,
             client: fixture.client(true).expect("fixture client"),
         };
-        if supported_host {
-            // Already-installed fast path activates cleanly with zero network.
-            manager
-                .install("6.2.0")
-                .await
-                .expect("already-installed swift should activate");
-        } else {
-            // Unsupported hosts fail immediately before any network calls.
-            assert!(manager.install("6.2.0").await.is_err());
-        }
+        let available = manager
+            .list_available()
+            .await
+            .expect("list available swift versions");
+        assert_eq!(available.len(), 1);
+        assert_eq!(available[0].version, "6.2.0");
+        // Already-installed fast path activates cleanly on supported hosts; unsupported hosts
+        // fail immediately before any network calls.
+        assert_eq!(manager.install("6.2.0").await.is_ok(), supported_host);
         // Failed refresh with an existing keyring file enters the cached-keyring fallback.
         assert!(
             manager

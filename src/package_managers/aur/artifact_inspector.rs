@@ -1761,4 +1761,14 @@ mod tests {
         );
         Ok(())
     }
+
+    #[test]
+    fn inspector_rejects_corrupt_xz_archive() -> Result<()> {
+        let mut corrupt = tempfile::NamedTempFile::new()?;
+        std::io::Write::write_all(&mut corrupt, b"\xfd7zXZ\x00corrupt-xz-payload")?;
+        let error = inspect_archive(corrupt.path())
+            .expect_err("corrupt xz archive must be rejected before tar inspection");
+        assert!(format!("{error:#}").contains("xz AUR archive"), "{error:#}");
+        Ok(())
+    }
 }

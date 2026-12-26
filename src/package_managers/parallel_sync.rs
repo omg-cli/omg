@@ -2053,6 +2053,21 @@ mod tests {
         .expect_err("empty database body fails without retrying the same mirror");
         assert!(empty_db_err.to_string().contains("was empty"));
 
+        let r200_truncated =
+            "HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\nabc";
+        let url_truncated_then_ok = spawn_http_script(vec![r200_truncated, r200_db]).await;
+        download_db(
+            &client,
+            vec![url_truncated_then_ok],
+            &staged,
+            &staged_sig,
+            &dir.path().join("missing-live.db"),
+            alpm::SigLevel::NONE,
+            &task,
+        )
+        .await?;
+        assert_eq!(std::fs::read(&staged)?, b"db");
+
         let blocker = dir.path().join("stage-blocker");
         std::fs::write(&blocker, b"file")?;
         let url_304_stage_fail = spawn_http_script(vec![r304]).await;

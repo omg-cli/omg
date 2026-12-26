@@ -1223,4 +1223,68 @@ mod tests {
         assert_eq!(download.checksum, digest);
         assert_eq!(fixture.finish().await.expect("requests settled").len(), 1);
     }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn list_available_and_partial_install_use_catalog_client() {
+        let target = python_target().expect("supported test host");
+        #[cfg(target_os = "macos")]
+        let (os, libc) = ("darwin", "none");
+        #[cfg(not(target_os = "macos"))]
+        let (os, libc) = ("linux", "gnu");
+        let version = "3.12.7";
+        let build = "20260901";
+        let filename = format!("cpython-{version}%2B{build}-{target}-install_only.tar.gz");
+        let key = format!("cpython-{version}-{os}-{}-{libc}", std::env::consts::ARCH);
+        let metadata = serde_json::to_vec(&serde_json::json!({
+            key: {
+                "name": "cpython",
+                "arch": { "family": std::env::consts::ARCH, "variant": null },
+                "os": os,
+                "libc": libc,
+                "major": 3,
+                "minor": 12,
+                "patch": 7,
+                "prerelease": "",
+                "variant": null,
+                "build": build,
+                "url": format!(
+                    "https://github.com/astral-sh/python-build-standalone/releases/download/{build}/{filename}"
+                ),
+                "sha256": "a".repeat(64)
+            }
+        }))
+        .expect("serialize catalog metadata");
+        let route = "/astral-sh/uv/main/crates/uv-python-managed/download-metadata.json".to_owned();
+        let fixture = super::super::test_https::HttpsFixture::new(
+            "raw.githubusercontent.com",
+            vec![(route.clone(), metadata.clone()), (route, metadata)],
+        )
+        .await
+        .expect("https fixture");
+        let dir = tempfile::tempdir().expect("temp dir");
+        let version_dir = dir.path().join(version);
+        fs::create_dir_all(version_dir.join("bin")).expect("bin dir");
+        fs::write(version_dir.join("bin/python3"), b"#!/bin/sh\n").expect("python3 binary");
+        super::super::common::make_staged_executable(&version_dir.join("bin/python3"))
+            .expect("chmod python3");
+        super::super::security::fixture_prepare("python", version, &version_dir, &version_dir)
+            .expect("prepare python fixture");
+        let manager = PythonManager {
+            security: crate::runtimes::security::RuntimeSecurity::fixture(),
+            versions_dir: dir.path().to_path_buf(),
+            client: fixture.client(true).expect("fixture client"),
+        };
+        let available = manager
+            .list_available()
+            .await
+            .expect("list available python versions");
+        assert_eq!(available.len(), 1);
+        assert_eq!(available[0].version, version);
+        manager
+            .install("3.12")
+            .await
+            .expect("partial version resolves via catalog and activates installed version");
+        assert_eq!(fixture.finish().await.expect("requests settled").len(), 2);
+    }
 }

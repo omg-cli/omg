@@ -62,7 +62,11 @@ pub(crate) struct ErlangManager {
 
 /// Host architecture token used by the Hex and erlef release indexes and tarballs.
 fn host_arch_token() -> Result<&'static str> {
-    match std::env::consts::OS {
+    host_arch_token_for(std::env::consts::OS)
+}
+
+fn host_arch_token_for(os: &str) -> Result<&'static str> {
+    match os {
         "linux" => host_arch_tag("Erlang/OTP", "amd64", "arm64"),
         "macos" => host_arch_tag("Erlang/OTP", "x86_64", "aarch64"),
         os => anyhow::bail!(
@@ -1011,11 +1015,20 @@ mod tests {
         let arch = host_arch_token().expect("host is supported");
         let expected = EXPECTED.expect("unsupported test host");
         assert_eq!(arch, expected);
-        match std::env::consts::ARCH {
-            "x86_64" => assert!(arch.contains("64") || arch.contains("amd")),
-            "aarch64" => assert!(arch.contains("arm") || arch.contains("aarch")),
-            arch => panic!("unexpected test host arch: {arch}"),
-        }
+        assert!(matches!(
+            host_arch_token_for("linux").expect("linux token"),
+            "amd64" | "arm64"
+        ));
+        assert!(matches!(
+            host_arch_token_for("macos").expect("macos token"),
+            "x86_64" | "aarch64"
+        ));
+        let unsupported = host_arch_token_for("freebsd").expect_err("freebsd must be unsupported");
+        assert!(
+            unsupported
+                .to_string()
+                .contains("Unsupported operating system for Erlang/OTP: freebsd/")
+        );
     }
     #[cfg(unix)]
     #[tokio::test]

@@ -425,8 +425,7 @@ where
         }
         privilege::run_privileged_child(&args).await
     };
-    finish_native_write(operation).await?;
-    Ok(None)
+    finish_native_write(operation).await.map(|()| None)
 }
 
 pub(crate) async fn finish_native_write(
@@ -614,16 +613,15 @@ impl PackageManager for ArchPackageManager {
 
     fn sync(&self) -> Pin<Box<dyn Future<Output = AnyhowResult<()>> + Send + '_>> {
         Box::pin(async move {
-            let sync_start = std::time::Instant::now();
-            let repo_count = run_privileged_operation_with_result(
-                "sync",
-                &[],
-                &[],
-                super::parallel_sync::sync_databases_parallel_with_count,
-            )
-            .await?;
-            finish_sync_step(sync_start, repo_count.unwrap_or(0));
-            Ok(())
+            run_sync_with(|| {
+                run_privileged_operation_with_result(
+                    "sync",
+                    &[],
+                    &[],
+                    super::parallel_sync::sync_databases_parallel_with_count,
+                )
+            })
+            .await
         })
     }
 
@@ -732,6 +730,17 @@ fn cmp_security_package_identity(
 async fn run_system_upgrade_transaction() -> AnyhowResult<()> {
     tracing::info!("Starting full system upgrade");
     run_alpm_transaction(Vec::new(), TransactionKind::SystemUpgrade).await
+}
+
+async fn run_sync_with<F, Fut>(sync_op: F) -> AnyhowResult<()>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = AnyhowResult<Option<usize>>>,
+{
+    let sync_start = std::time::Instant::now();
+    let repo_count = sync_op().await?;
+    finish_sync_step(sync_start, repo_count.unwrap_or(0));
+    Ok(())
 }
 
 fn finish_sync_step(sync_start: std::time::Instant, repo_count: usize) {
@@ -872,88 +881,104 @@ pub(super) mod tests {
         let start = std::time::Instant::now();
         finish_sync_step(start, 3);
         finish_sync_step(start, 0);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        runtime
+            .block_on(run_sync_with(|| async { Ok(Some(2)) }))
+            .expect("sync with count");
+        runtime
+            .block_on(run_sync_with(|| async { Ok(None) }))
+            .expect("sync without count");
+        assert!(
+            runtime
+                .block_on(run_sync_with(|| async {
+                    Err(anyhow::anyhow!("sync failed"))
+                }))
+                .is_err()
+        );
     }
 
     #[test]
     #[serial_test::serial]
     fn arch_manager_queries_alpm_directly_even_when_test_mode_is_enabled() {
         const NAME: &str = "package_managers::arch::tests::arch_manager_queries_alpm_directly_even_when_test_mode_is_enabled";
-        if crate::config::Settings::rerun_test_unprivileged(NAME) {
-            return;
+        if !crate::config::Settings::rerun_test_unprivileged(NAME) {
+            let dir = tempfile::tempdir().expect("temp arch fixture");
+            let root = dir.path().join("root");
+            let db = root.join("var/lib/pacman");
+            let local = db.join("local");
+            let sync = db.join("sync");
+            std::fs::create_dir_all(local.join("alpm-only-1.0-1")).expect("local pkg dir");
+            std::fs::create_dir_all(&sync).expect("sync dir");
+            std::fs::write(local.join("ALPM_DB_VERSION"), "9\n").expect("db version");
+            std::fs::write(
+                local.join("alpm-only-1.0-1/desc"),
+                "%NAME%\nalpm-only\n\n%VERSION%\n1.0-1\n\n%ARCH%\nx86_64\n\n%REASON%\n0\n\n",
+            )
+            .expect("local desc");
+            let conf = dir.path().join("pacman.conf");
+            std::fs::write(&conf, "[options]\nSigLevel = Never\n").expect("pacman.conf");
+
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("tokio runtime");
+
+            crate::core::paths::set_test_overrides(Some(root), Some(db));
+            super::super::clear_alpm_cache();
+            temp_env::with_vars(
+                [
+                    ("OMG_TEST_MODE", Some(std::ffi::OsStr::new("1"))),
+                    ("OMG_DATA_DIR", Some(dir.path().as_os_str())),
+                    ("OMG_PACMAN_CONF", Some(conf.as_os_str())),
+                    ("OMG_PACMAN_LOCAL_DIR", None),
+                    ("OMG_PACMAN_SYNC_DIR", None),
+                    ("OMG_CONFIG_DIR", Some(dir.path().as_os_str())),
+                ],
+                || {
+                    let manager = ArchPackageManager::new();
+                    assert!(
+                        runtime
+                            .block_on(manager.is_installed("alpm-only"))
+                            .expect("direct is_installed")
+                    );
+                    assert!(
+                        !runtime
+                            .block_on(manager.is_installed("pacman"))
+                            .expect("must not route to mock db")
+                    );
+                    let explicit = runtime
+                        .block_on(manager.list_explicit())
+                        .expect("direct list_explicit");
+                    assert_eq!(explicit, vec!["alpm-only"]);
+                    let installed = runtime
+                        .block_on(manager.list_installed())
+                        .expect("direct list_installed");
+                    assert_eq!(installed.len(), 1);
+                    assert_eq!(installed[0].name, "alpm-only");
+                    let info = runtime
+                        .block_on(manager.info("alpm-only"))
+                        .expect("direct info")
+                        .expect("alpm-only exists in local db");
+                    assert_eq!(info.name, "alpm-only");
+                    assert!(info.installed);
+                    let status = runtime
+                        .block_on(manager.get_status(false))
+                        .expect("direct get_status");
+                    assert_eq!(status, (1, 1, 0, 0));
+                    assert!(
+                        runtime
+                            .block_on(manager.search("alpm-only"))
+                            .expect("direct search")
+                            .is_empty()
+                    );
+                },
+            );
+            crate::core::paths::reset_test_overrides();
+            super::super::clear_alpm_cache();
         }
-        let dir = tempfile::tempdir().expect("temp arch fixture");
-        let root = dir.path().join("root");
-        let db = root.join("var/lib/pacman");
-        let local = db.join("local");
-        let sync = db.join("sync");
-        std::fs::create_dir_all(local.join("alpm-only-1.0-1")).expect("local pkg dir");
-        std::fs::create_dir_all(&sync).expect("sync dir");
-        std::fs::write(local.join("ALPM_DB_VERSION"), "9\n").expect("db version");
-        std::fs::write(
-            local.join("alpm-only-1.0-1/desc"),
-            "%NAME%\nalpm-only\n\n%VERSION%\n1.0-1\n\n%ARCH%\nx86_64\n\n%REASON%\n0\n\n",
-        )
-        .expect("local desc");
-        let conf = dir.path().join("pacman.conf");
-        std::fs::write(&conf, "[options]\nSigLevel = Never\n").expect("pacman.conf");
-
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("tokio runtime");
-
-        crate::core::paths::set_test_overrides(Some(root), Some(db));
-        super::super::clear_alpm_cache();
-        temp_env::with_vars(
-            [
-                ("OMG_TEST_MODE", Some(std::ffi::OsStr::new("1"))),
-                ("OMG_DATA_DIR", Some(dir.path().as_os_str())),
-                ("OMG_PACMAN_CONF", Some(conf.as_os_str())),
-                ("OMG_PACMAN_LOCAL_DIR", None),
-                ("OMG_PACMAN_SYNC_DIR", None),
-                ("OMG_CONFIG_DIR", Some(dir.path().as_os_str())),
-            ],
-            || {
-                let manager = ArchPackageManager::new();
-                assert!(
-                    runtime
-                        .block_on(manager.is_installed("alpm-only"))
-                        .expect("direct is_installed")
-                );
-                assert!(
-                    !runtime
-                        .block_on(manager.is_installed("pacman"))
-                        .expect("must not route to mock db")
-                );
-                let explicit = runtime
-                    .block_on(manager.list_explicit())
-                    .expect("direct list_explicit");
-                assert_eq!(explicit, vec!["alpm-only"]);
-                let installed = runtime
-                    .block_on(manager.list_installed())
-                    .expect("direct list_installed");
-                assert_eq!(installed.len(), 1);
-                assert_eq!(installed[0].name, "alpm-only");
-                let info = runtime
-                    .block_on(manager.info("alpm-only"))
-                    .expect("direct info")
-                    .expect("alpm-only exists in local db");
-                assert_eq!(info.name, "alpm-only");
-                assert!(info.installed);
-                let status = runtime
-                    .block_on(manager.get_status(false))
-                    .expect("direct get_status");
-                assert_eq!(status, (1, 1, 0, 0));
-                assert!(
-                    runtime
-                        .block_on(manager.search("alpm-only"))
-                        .expect("direct search")
-                        .is_empty()
-                );
-            },
-        );
-        crate::core::paths::reset_test_overrides();
-        super::super::clear_alpm_cache();
     }
 
     #[test]
@@ -992,6 +1017,20 @@ pub(super) mod tests {
                 ("PATH", Some(std::ffi::OsStr::new(""))),
             ],
             || {
+                assert_eq!(
+                    runtime.block_on(list_explicit()).expect("list_explicit"),
+                    vec!["pacman"]
+                );
+                assert!(
+                    runtime
+                        .block_on(is_installed("pacman"))
+                        .expect("is_installed pacman")
+                );
+                assert!(
+                    !runtime
+                        .block_on(is_installed("absent-pkg"))
+                        .expect("is_installed absent")
+                );
                 assert!(
                     runtime
                         .block_on(list_orphans())

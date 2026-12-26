@@ -391,11 +391,8 @@ mod tests {
     #[test]
     fn managed_runtime_accepts_node_and_resolves_bin_entries() -> Result<()> {
         let (owner, root) = fixture("node", &["node", "npm"])?;
-        let managed = ManagedRuntime::open(
-            "node",
-            &owner.path().join("tools"),
-            &RuntimeSecurity::fixture(),
-        )?;
+        let tools = owner.path().join("tools");
+        let managed = ManagedRuntime::open("node", &tools, &RuntimeSecurity::fixture())?;
         assert_eq!(
             managed.command_path("node")?,
             root.join("bin/node").canonicalize()?

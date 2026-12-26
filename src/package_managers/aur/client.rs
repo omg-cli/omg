@@ -2392,10 +2392,6 @@ impl AurClient {
 
     /// Query the AUR RPC `type=info` endpoint for one chunk of package names,
     /// retrying transient failures with exponential backoff.
-    async fn rpc_info_chunk(chunk: &[String]) -> Result<Vec<AurJsonPackage>> {
-        Self::rpc_info_chunk_at(AUR_RPC_URL, chunk).await
-    }
-
     async fn rpc_info_chunk_at(endpoint: &str, chunk: &[String]) -> Result<Vec<AurJsonPackage>> {
         let mut url = format!("{endpoint}?v=5&type=info");
         for name in chunk {
@@ -2518,6 +2514,14 @@ impl AurClient {
         &self,
         packages: &[String],
     ) -> Result<Vec<BuildJob>> {
+        self.build_jobs_for_updates_at(AUR_RPC_URL, packages).await
+    }
+
+    async fn build_jobs_for_updates_at(
+        &self,
+        endpoint: &str,
+        packages: &[String],
+    ) -> Result<Vec<BuildJob>> {
         if packages.is_empty() {
             return Ok(Vec::new());
         }
@@ -2527,7 +2531,7 @@ impl AurClient {
 
         let mut package_info = Vec::with_capacity(packages.len());
         for chunk in Self::chunk_aur_names(packages) {
-            package_info.extend(Self::rpc_info_chunk(&chunk).await?);
+            package_info.extend(Self::rpc_info_chunk_at(endpoint, &chunk).await?);
         }
         Self::build_jobs_from_package_info(packages, &package_info)
     }
@@ -2972,33 +2976,90 @@ impl AurClient {
         Ok(())
     }
 
+    fn authorize_outputs_box<'a>(
+        &'a self,
+        package: &'a str,
+        requested_outputs: &'a [String],
+    ) -> BoxFuture<'a, Result<AuthorizedBuild>> {
+        self.authorize_package_outputs(package, requested_outputs)
+            .boxed()
+    }
+
+    fn preacquire_privileges_box<'a>(
+        &'a self,
+        package: &'a str,
+        purpose: &'a str,
+    ) -> BoxFuture<'a, Result<()>> {
+        self.preacquire_install_privileges(package, purpose).boxed()
+    }
+
+    fn build_authorized_outputs_box<'a>(
+        &'a self,
+        authorized: AuthorizedBuild,
+        sudoloop: Option<&'a crate::core::sudoloop::SudoLoop>,
+    ) -> BoxFuture<'a, Result<BuiltPackages>> {
+        self.install_authorized_package_outputs(authorized, sudoloop)
+            .boxed()
+    }
+
+    fn install_built_batch_box<'a>(
+        batches: &'a [BuiltPackages],
+        sudoloop: Option<&'a crate::core::sudoloop::SudoLoop>,
+        attended: bool,
+    ) -> BoxFuture<'a, Result<()>> {
+        Self::install_built_packages_with_attended(batches, sudoloop, attended).boxed()
+    }
+
+    fn build_aur_dependency_box<'a>(
+        &'a self,
+        package: &'a str,
+        in_flight: &'a mut AHashSet<String>,
+        sudoloop: Option<&'a crate::core::sudoloop::SudoLoop>,
+    ) -> BoxFuture<'a, Result<BuiltPackages>> {
+        self.build_only(package, in_flight, sudoloop)
+    }
+
     pub(crate) async fn install_package_outputs(
         &self,
         package: &str,
         requested_outputs: &[String],
     ) -> Result<()> {
-        let authorized = self
-            .authorize_package_outputs(package, requested_outputs)
-            .await?;
-        if !crate::core::caps::can_write_pacman_db() {
-            self.preacquire_install_privileges(&authorized.package, "AUR build")
-                .await?;
+        self.install_package_outputs_with(
+            package,
+            requested_outputs,
+            !crate::core::caps::can_write_pacman_db(),
+            crate::core::sudoloop::can_use_sudoloop(),
+            &InstallOutputsOps {
+                authorize: Self::authorize_outputs_box,
+                preacquire: Self::preacquire_privileges_box,
+                build: Self::build_authorized_outputs_box,
+                install: Self::install_built_batch_box,
+            },
+        )
+        .await
+    }
+
+    async fn install_package_outputs_with(
+        &self,
+        package: &str,
+        requested_outputs: &[String],
+        needs_privileges: bool,
+        use_sudoloop: bool,
+        ops: &InstallOutputsOps,
+    ) -> Result<()> {
+        let authorized = (ops.authorize)(self, package, requested_outputs).await?;
+        if needs_privileges {
+            (ops.preacquire)(self, &authorized.package, "AUR build").await?;
         }
-        let sudoloop = crate::core::sudoloop::can_use_sudoloop().then(|| {
+        let sudoloop = use_sudoloop.then(|| {
             tracing::debug!("Starting sudoloop for AUR build");
             crate::core::sudoloop::SudoLoop::start()
         });
         let output_names = authorized.requested_outputs.join(", ");
-        let archives = self
-            .install_authorized_package_outputs(authorized, sudoloop.as_ref())
-            .await?;
+        let archives = (ops.build)(self, authorized, sudoloop.as_ref()).await?;
         crate::cli::modern_ui::print_info(&format!("Installing {output_names}"));
-        Self::install_built_packages_with_attended(
-            std::slice::from_ref(&archives),
-            sudoloop.as_ref(),
-            self.is_attended(),
-        )
-        .await?;
+        let batch = std::slice::from_ref(&archives);
+        (ops.install)(batch, sudoloop.as_ref(), self.is_attended()).await?;
         crate::cli::modern_ui::print_success(&format!("Installed {output_names}"));
         Ok(())
     }
@@ -3066,19 +3127,35 @@ impl AurClient {
         in_flight: &mut AHashSet<String>,
         sudoloop: Option<&crate::core::sudoloop::SudoLoop>,
     ) -> Result<()> {
+        self.install_aur_dependencies_with(
+            display_name,
+            aur_dependencies,
+            in_flight,
+            sudoloop,
+            Self::build_aur_dependency_box,
+            Self::install_built_batch_box,
+        )
+        .await
+    }
+
+    async fn install_aur_dependencies_with(
+        &self,
+        display_name: &str,
+        aur_dependencies: Vec<AurTarget>,
+        in_flight: &mut AHashSet<String>,
+        sudoloop: Option<&crate::core::sudoloop::SudoLoop>,
+        build_dep: BuildAurDependencyFn,
+        install_batch: InstallBuiltBatchFn,
+    ) -> Result<()> {
         for dep in aur_dependencies {
             crate::cli::modern_ui::print_info(&format!(
                 "Installing AUR dependency for {display_name}: {}",
                 dep.name
             ));
-            let dep_packages = self.build_only(&dep.name, in_flight, sudoloop).await?;
+            let dep_packages = build_dep(self, &dep.name, in_flight, sudoloop).await?;
             verify_built_aur_dependency(&dep, &dep_packages)?;
-            Self::install_built_packages_with_attended(
-                std::slice::from_ref(&dep_packages),
-                sudoloop,
-                self.is_attended(),
-            )
-            .await?;
+            let batch = std::slice::from_ref(&dep_packages);
+            install_batch(batch, sudoloop, self.is_attended()).await?;
             crate::cli::modern_ui::print_success(&format!("Installed dependency: {}", dep.name));
         }
         Ok(())
@@ -3395,7 +3472,11 @@ impl AurClient {
     /// lookup. Falls back to the input on any failure so offline callers keep
     /// their previous behavior instead of hard-failing.
     async fn resolve_package_base(&self, name: &str) -> Result<String> {
-        match Self::rpc_info_chunk(std::slice::from_ref(&name.to_string())).await {
+        self.resolve_package_base_at(AUR_RPC_URL, name).await
+    }
+
+    async fn resolve_package_base_at(&self, endpoint: &str, name: &str) -> Result<String> {
+        match Self::rpc_info_chunk_at(endpoint, std::slice::from_ref(&name.to_string())).await {
             Ok(results) => {
                 let candidate = results
                     .iter()
@@ -5188,31 +5269,41 @@ impl AurClient {
         // a build that may be awaiting user input or resolving dependencies.
         let _lifecycle_guard = BuildLifecycleLease::try_exclusive(self.open_lifecycle_lock()?)
             .context("Cannot clean AUR cache: a build or another cleanup may be active")?;
-        match std::fs::symlink_metadata(&self.build_dir) {
+        let user = original_user();
+        Self::clean_build_dir_with(&self.build_dir, user.as_deref(), run_sudo_as_user)?;
+        if let Some(cache) = PAIRED_BUILD_CACHE.get() {
+            cache
+                .lock()
+                .map_err(|_| anyhow::anyhow!("AUR paired-build cache lock was poisoned"))?
+                .clear();
+        }
+        Ok(())
+    }
+
+    fn clean_build_dir_with(
+        build_dir: &Path,
+        user: Option<&str>,
+        mut run_as_user: impl FnMut(&str, &str, &[&str], &Path) -> Result<std::process::ExitStatus>,
+    ) -> Result<()> {
+        match std::fs::symlink_metadata(build_dir) {
             Ok(meta) => {
                 anyhow::ensure!(
                     meta.file_type().is_dir(),
                     "Refusing to clean AUR build directory {}: path is not a real directory",
-                    self.build_dir.display()
+                    build_dir.display()
                 );
-                if let Some(user) = original_user() {
-                    let status = sudo_as_user_program(&user, "rm")?
-                        .args(["-rf", "--"])
-                        .arg(&self.build_dir)
-                        .status()?;
+                if let Some(user) = user {
+                    let status = run_as_user(user, "rm", &["-rf", "--"], build_dir)?;
                     if !status.success() {
                         anyhow::bail!("Failed to clean directory as user '{user}'");
                     }
-                    let status = sudo_as_user_program(&user, "mkdir")?
-                        .args(["-p", "--"])
-                        .arg(&self.build_dir)
-                        .status()?;
+                    let status = run_as_user(user, "mkdir", &["-p", "--"], build_dir)?;
                     if !status.success() {
                         anyhow::bail!("Failed to recreate directory as user '{user}'");
                     }
                 } else {
-                    std::fs::remove_dir_all(&self.build_dir)?;
-                    std::fs::create_dir_all(&self.build_dir)?;
+                    std::fs::remove_dir_all(build_dir)?;
+                    std::fs::create_dir_all(build_dir)?;
                 }
                 println!(
                     "{} Cleaned all AUR build directories",
@@ -5224,19 +5315,54 @@ impl AurClient {
                 return Err(error).with_context(|| {
                     format!(
                         "Failed to inspect AUR build directory {}",
-                        self.build_dir.display()
+                        build_dir.display()
                     )
                 });
             }
         }
-        if let Some(cache) = PAIRED_BUILD_CACHE.get() {
-            cache
-                .lock()
-                .map_err(|_| anyhow::anyhow!("AUR paired-build cache lock was poisoned"))?
-                .clear();
-        }
         Ok(())
     }
+}
+
+type AuthorizeOutputsFn =
+    for<'a> fn(&'a AurClient, &'a str, &'a [String]) -> BoxFuture<'a, Result<AuthorizedBuild>>;
+type PreacquirePrivilegesFn =
+    for<'a> fn(&'a AurClient, &'a str, &'a str) -> BoxFuture<'a, Result<()>>;
+type BuildAuthorizedOutputsFn = for<'a> fn(
+    &'a AurClient,
+    AuthorizedBuild,
+    Option<&'a crate::core::sudoloop::SudoLoop>,
+) -> BoxFuture<'a, Result<BuiltPackages>>;
+type InstallBuiltBatchFn = for<'a> fn(
+    &'a [BuiltPackages],
+    Option<&'a crate::core::sudoloop::SudoLoop>,
+    bool,
+) -> BoxFuture<'a, Result<()>>;
+type BuildAurDependencyFn = for<'a> fn(
+    &'a AurClient,
+    &'a str,
+    &'a mut AHashSet<String>,
+    Option<&'a crate::core::sudoloop::SudoLoop>,
+) -> BoxFuture<'a, Result<BuiltPackages>>;
+
+struct InstallOutputsOps {
+    authorize: AuthorizeOutputsFn,
+    preacquire: PreacquirePrivilegesFn,
+    build: BuildAuthorizedOutputsFn,
+    install: InstallBuiltBatchFn,
+}
+
+fn run_sudo_as_user(
+    user: &str,
+    program: &str,
+    args: &[&str],
+    dir: &Path,
+) -> Result<std::process::ExitStatus> {
+    sudo_as_user_program(user, program)?
+        .args(args)
+        .arg(dir)
+        .status()
+        .map_err(Into::into)
 }
 
 fn validate_index_entry_name(name: &str, expected: Option<&str>) -> Result<()> {
@@ -9401,12 +9527,10 @@ mod tests {
             ("any", Some(host), false),
             (host, Some("any"), false),
         ] {
-            std::fs::write(
-                pkg_dir.join(".SRCINFO"),
-                format!(
-                    "pkgbase = fixture\npkgver = 1.0\npkgrel = 1\narch = {declared}\npkgname = fixture\n"
-                ),
-            )?;
+            let srcinfo = format!(
+                "pkgbase = fixture\npkgver = 1.0\npkgrel = 1\narch = {declared}\npkgname = fixture\n"
+            );
+            std::fs::write(pkg_dir.join(".SRCINFO"), srcinfo)?;
             let mut pkginfo = "pkgname = fixture\npkgver = 1.0-1\npkgbase = fixture\n".to_string();
             if let Some(architecture) = actual {
                 use std::fmt::Write;
@@ -13489,10 +13613,8 @@ mod update_error_tests {
 
         let dir = tempfile::tempdir()?;
         std::fs::write(dir.path().join("PKGBUILD"), b"pkgname=demo\npkgver=1\n")?;
-        std::fs::write(
-            dir.path().join(".SRCINFO"),
-            b"pkgbase = demo\n\tpkgver = 1\n\tpkgrel = 1\npkgname = demo\n",
-        )?;
+        let srcinfo = b"pkgbase = demo\n\tpkgver = 1\n\tpkgrel = 1\npkgname = demo\n";
+        std::fs::write(dir.path().join(".SRCINFO"), srcinfo)?;
         let helper = dir.path().join("helper.sh");
         std::fs::write(&helper, b"#!/bin/sh\necho ok\n")?;
         std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755))?;
@@ -13559,6 +13681,271 @@ mod update_error_tests {
         assert!(
             cache.lock().expect("lock").is_empty(),
             "clean_all must clear PAIRED_BUILD_CACHE"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn reviewed_source_capture_propagates_nested_directory_error() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        std::fs::write(dir.path().join("PKGBUILD"), b"pkgname=demo\npkgver=1\n")?;
+        let srcinfo = b"pkgbase = demo\n\tpkgver = 1\n\tpkgrel = 1\npkgname = demo\n";
+        std::fs::write(dir.path().join(".SRCINFO"), srcinfo)?;
+        let nested = dir.path().join("nested");
+        std::fs::create_dir(&nested)?;
+        std::os::unix::fs::symlink("/etc/passwd", nested.join("escape"))?;
+
+        let err = ReviewedSource::capture(dir.path())
+            .expect_err("nested escaping symlink must propagate through recursive visit");
+        assert!(err.to_string().contains("relative"), "{err:#}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn search_at_logs_and_returns_transport_error() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut client = AurClient::test_client_in(dir.path().to_path_buf(), false);
+        client.settings.aur.use_metadata_archive = false;
+
+        let err = client
+            .search_at("://invalid-endpoint", "demo")
+            .await
+            .expect_err("invalid endpoint must return transport error");
+        assert!(
+            matches!(
+                err.downcast_ref::<AurRpcRequestError>(),
+                Some(AurRpcRequestError::Transport)
+            ),
+            "{err:#}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn build_jobs_for_updates_at_and_resolve_package_base_at_parse_rpc_info() -> Result<()> {
+        let body = r#"{"version":5,"type":"multiinfo","resultcount":1,"results":[{"Name":"demo-bin","PackageBase":"demo","Version":"1.0-1"}]}"#;
+        let response_bytes = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut socket, _) = listener.accept().await.expect("accept");
+                let mut req = [0_u8; 4096];
+                let _ = socket.read(&mut req).await.expect("read");
+                socket
+                    .write_all(response_bytes.as_bytes())
+                    .await
+                    .expect("write");
+            }
+        });
+
+        let dir = tempfile::tempdir()?;
+        let client = AurClient::test_client_in(dir.path().to_path_buf(), false);
+        assert!(client.build_jobs_for_updates(&[]).await?.is_empty());
+
+        let endpoint = format!("http://{addr}/rpc");
+        let requested = vec!["demo-bin".to_owned()];
+        let jobs = client
+            .build_jobs_for_updates_at(&endpoint, &requested)
+            .await?;
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].package, "demo");
+        assert_eq!(jobs[0].outputs, requested);
+
+        let base = client
+            .resolve_package_base_at(&endpoint, "demo-bin")
+            .await?;
+        assert_eq!(base, "demo");
+        let fallback = client
+            .resolve_package_base_at("://invalid", "demo-bin")
+            .await?;
+        assert_eq!(fallback, "demo-bin");
+        server.await.expect("rpc server");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn install_package_outputs_and_aur_dependencies_orchestrate_hooks() -> Result<()> {
+        fn fake_authorize<'a>(
+            client: &'a AurClient,
+            package: &'a str,
+            _outputs: &'a [String],
+        ) -> BoxFuture<'a, Result<AuthorizedBuild>> {
+            client.test_authorized_build(package).boxed()
+        }
+        fn fake_preacquire<'a>(
+            _client: &'a AurClient,
+            _package: &'a str,
+            _purpose: &'a str,
+        ) -> BoxFuture<'a, Result<()>> {
+            futures::future::ready(Ok(())).boxed()
+        }
+        fn fake_build<'a>(
+            client: &'a AurClient,
+            _authorized: AuthorizedBuild,
+            _sudoloop: Option<&'a crate::core::sudoloop::SudoLoop>,
+        ) -> BoxFuture<'a, Result<BuiltPackages>> {
+            futures::future::ready(AurClient::test_built_hooked_package(&client.build_dir)).boxed()
+        }
+        fn fake_install<'a>(
+            _batches: &'a [BuiltPackages],
+            _sudoloop: Option<&'a crate::core::sudoloop::SudoLoop>,
+            _attended: bool,
+        ) -> BoxFuture<'a, Result<()>> {
+            futures::future::ready(Ok(())).boxed()
+        }
+        fn fake_build_dep<'a>(
+            client: &'a AurClient,
+            _package: &'a str,
+            _in_flight: &'a mut AHashSet<String>,
+            _sudoloop: Option<&'a crate::core::sudoloop::SudoLoop>,
+        ) -> BoxFuture<'a, Result<BuiltPackages>> {
+            futures::future::ready(AurClient::test_built_hooked_package(&client.build_dir)).boxed()
+        }
+
+        let dir = tempfile::tempdir()?;
+        let client = AurClient::test_client_in(dir.path().to_path_buf(), false);
+
+        // Cover default install_package_outputs + authorize_outputs_box.
+        let invalid = client.install_package_outputs("../bad", &[]).await;
+        assert!(invalid.is_err());
+
+        // Cover install_package_outputs_with with privileges + sudoloop enabled.
+        let ops = InstallOutputsOps {
+            authorize: fake_authorize,
+            preacquire: fake_preacquire,
+            build: fake_build,
+            install: fake_install,
+        };
+        let outputs = vec!["wave-hook".to_owned()];
+        let run = client
+            .install_package_outputs_with("wave-hook", &outputs, true, true, &ops)
+            .await;
+        assert!(run.is_ok(), "{run:?}");
+
+        // Cover install_aur_dependencies + install_aur_dependencies_with.
+        let mut in_flight = AHashSet::new();
+        let empty = client
+            .install_aur_dependencies("demo", Vec::new(), &mut in_flight, None)
+            .await;
+        assert!(empty.is_ok(), "{empty:?}");
+        let deps = vec![AurTarget {
+            name: "wave-hook".to_owned(),
+            relations: vec!["wave-hook>=1".to_owned()],
+        }];
+        let dep_run = client
+            .install_aur_dependencies_with(
+                "demo",
+                deps,
+                &mut in_flight,
+                None,
+                fake_build_dep,
+                fake_install,
+            )
+            .await;
+        assert!(dep_run.is_ok(), "{dep_run:?}");
+
+        // Cover remaining thin box adapters offline without external side effects.
+        let _ = client.preacquire_privileges_box("demo", "AUR build").await;
+        let missing_auth = client.test_authorized_build("missing-pkg").await?;
+        let missing_res = client
+            .build_authorized_outputs_box(missing_auth, None)
+            .await;
+        assert!(missing_res.is_err());
+        let mut cycle = AHashSet::from(["cycle".to_owned()]);
+        let cycle_res = client
+            .build_aur_dependency_box("cycle", &mut cycle, None)
+            .await;
+        assert!(cycle_res.is_err());
+        let hooked = AurClient::test_built_hooked_package(&client.build_dir)?;
+        let install_res =
+            AurClient::install_built_batch_box(std::slice::from_ref(&hooked), None, false).await;
+        assert!(install_res.is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn clean_build_dir_with_handles_user_commands_and_inspect_errors() -> Result<()> {
+        use std::os::unix::process::ExitStatusExt;
+
+        let dir = tempfile::tempdir()?;
+        let build_dir = dir.path().join("aur");
+        std::fs::create_dir(&build_dir)?;
+
+        let rm_fail = AurClient::clean_build_dir_with(
+            &build_dir,
+            Some("builder"),
+            |_user, program, _args, _dir| {
+                let code = if program == "rm" { 256 } else { 0 };
+                Ok(std::process::ExitStatus::from_raw(code))
+            },
+        )
+        .expect_err("rm failure must bubble up");
+        assert!(
+            rm_fail
+                .to_string()
+                .contains("Failed to clean directory as user 'builder'")
+        );
+
+        let mkdir_fail = AurClient::clean_build_dir_with(
+            &build_dir,
+            Some("builder"),
+            |_user, program, _args, _dir| {
+                let code = if program == "mkdir" { 256 } else { 0 };
+                Ok(std::process::ExitStatus::from_raw(code))
+            },
+        )
+        .expect_err("mkdir failure must bubble up");
+        assert!(
+            mkdir_fail
+                .to_string()
+                .contains("Failed to recreate directory as user 'builder'")
+        );
+
+        let mut seen = Vec::new();
+        let cleaned = AurClient::clean_build_dir_with(
+            &build_dir,
+            Some("builder"),
+            |user, program, args, path| {
+                seen.push((
+                    user.to_owned(),
+                    program.to_owned(),
+                    args.len(),
+                    path.to_path_buf(),
+                ));
+                Ok(std::process::ExitStatus::from_raw(0))
+            },
+        );
+        assert!(cleaned.is_ok(), "{cleaned:?}");
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0].1, "rm");
+        assert_eq!(seen[1].1, "mkdir");
+
+        // Non-directory parent triggers ENOTDIR from symlink_metadata (not NotFound).
+        let blocker = dir.path().join("blocker");
+        std::fs::write(&blocker, b"file")?;
+        let inspect_err =
+            AurClient::clean_build_dir_with(&blocker.join("child"), None, run_sudo_as_user)
+                .expect_err("ENOTDIR must be reported with context");
+        assert!(
+            inspect_err
+                .to_string()
+                .contains("Failed to inspect AUR build directory")
+        );
+
+        // Missing directory is a no-op.
+        AurClient::clean_build_dir_with(&dir.path().join("missing"), None, run_sudo_as_user)?;
+
+        // Direct sudo helper rejects invalid user names before spawning anything.
+        let invalid_user = run_sudo_as_user("-invalid", "rm", &["-rf", "--"], &build_dir)
+            .expect_err("invalid user must be rejected");
+        assert!(
+            invalid_user
+                .to_string()
+                .contains("Invalid original user name")
         );
         Ok(())
     }

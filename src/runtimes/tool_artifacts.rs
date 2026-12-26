@@ -389,19 +389,25 @@ fn worker_panic(_: Box<dyn std::any::Any + Send>) -> anyhow::Error {
     anyhow::anyhow!("Owned worker panicked")
 }
 
+fn resolve_bridge_runtime(
+    init: &std::result::Result<tokio::runtime::Runtime, String>,
+) -> Result<&tokio::runtime::Runtime> {
+    match init {
+        Ok(runtime) => Ok(runtime),
+        Err(error) => anyhow::bail!("Failed to initialize shared async bridge runtime: {error}"),
+    }
+}
+
 fn shared_bridge_runtime() -> Result<&'static tokio::runtime::Runtime> {
     static RUNTIME: std::sync::OnceLock<std::result::Result<tokio::runtime::Runtime, String>> =
         std::sync::OnceLock::new();
-    match RUNTIME.get_or_init(|| {
+    resolve_bridge_runtime(RUNTIME.get_or_init(|| {
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             .enable_all()
             .build()
             .map_err(|error| error.to_string())
-    }) {
-        Ok(runtime) => Ok(runtime),
-        Err(error) => anyhow::bail!("Failed to initialize shared async bridge runtime: {error}"),
-    }
+    }))
 }
 
 fn block_on_catching_panic<T>(
@@ -1635,13 +1641,8 @@ esac
             completed: &completed,
             payload: b"trailing output",
         };
-        let bytes = read_bounded(
-            &mut reader,
-            1024,
-            &exceeded,
-            &completed,
-            Instant::now() + Duration::from_secs(5),
-        )?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let bytes = read_bounded(&mut reader, 1024, &exceeded, &completed, deadline)?;
         assert_eq!(bytes, b"trailing output");
         assert!(!exceeded.load(Ordering::Acquire));
 
@@ -1652,15 +1653,20 @@ esac
             }
         }
         let mut stalled = StalledReader;
-        let bytes = read_bounded(
-            &mut stalled,
-            1024,
-            &exceeded,
-            &completed,
-            Instant::now() + Duration::from_secs(5),
-        )?;
+        let bytes = read_bounded(&mut stalled, 1024, &exceeded, &completed, deadline)?;
         assert!(bytes.is_empty());
         Ok(())
+    }
+
+    #[test]
+    fn resolve_bridge_runtime_reports_init_error() {
+        let error = resolve_bridge_runtime(&Err("init failed".to_owned()))
+            .expect_err("runtime init failure must propagate");
+        assert!(
+            error
+                .to_string()
+                .contains("Failed to initialize shared async bridge runtime: init failed")
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

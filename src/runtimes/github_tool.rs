@@ -1977,4 +1977,26 @@ mod tests {
             .expect("non-github hosted asset skips github URL pin");
         Ok(())
     }
+
+    #[tokio::test]
+    async fn list_available_fetches_and_parses_github_releases() -> Result<()> {
+        let payload = br#"[{"tag_name":"v1.2.3","prerelease":false},{"tag_name":"v1.2.2","prerelease":false}]"#.to_vec();
+        let route = "/repos/omg-fixtures/registry/releases?per_page=30&page=1".to_owned();
+        let fixture =
+            super::super::test_https::HttpsFixture::new("api.github.com", vec![(route, payload)])
+                .await?;
+        let dir = tempfile::tempdir()?;
+        let manager = GenericToolManager {
+            security: super::super::security::RuntimeSecurity::fixture(),
+            spec: &INSTALL_FIXTURE,
+            versions_dir: dir.path().to_path_buf(),
+            client: fixture.client(true)?,
+        };
+        let versions = manager.list_available().await?;
+        assert_eq!(versions.len(), 2);
+        assert_eq!(versions[0].version, "1.2.3");
+        assert_eq!(versions[1].version, "1.2.2");
+        assert_eq!(fixture.finish().await?.len(), 1);
+        Ok(())
+    }
 }

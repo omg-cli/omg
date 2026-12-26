@@ -2340,6 +2340,74 @@ fn is_sealed_immutable_file(_file: &std::fs::File) -> bool {
     false
 }
 
+fn cached_sealed_archive_digest(
+    file: &std::fs::File,
+    archive_identity: &(std::path::PathBuf, u64, u64, u64),
+    previously_verified: Option<&[PreparedAdvisoryPackage]>,
+) -> Option<String> {
+    if !is_sealed_immutable_file(file) {
+        return None;
+    }
+    previously_verified.and_then(|verified| {
+        verified.iter().find_map(|item| {
+            (item.archive.as_ref() == Some(archive_identity))
+                .then(|| item.sha256.clone())
+                .flatten()
+        })
+    })
+}
+
+fn resolve_prepared_archive_digest(
+    file: std::fs::File,
+    metadata_len: u64,
+    archive_identity: &(std::path::PathBuf, u64, u64, u64),
+    signals: Option<&AdmissionSignals>,
+    previously_verified: Option<&[PreparedAdvisoryPackage]>,
+) -> Result<String> {
+    if let Some(digest) = cached_sealed_archive_digest(&file, archive_identity, previously_verified)
+    {
+        signals.map_or(Ok(()), AdmissionSignals::check)?;
+        return Ok(digest);
+    }
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let mut hash = Sha256::new();
+    let mut bytes = 0_u64;
+    let mut reader = file;
+    let mut buffer = vec![0_u8; 64 * 1024].into_boxed_slice();
+    // Verify sigaction ownership every 64 chunks (4 MiB) instead of
+    // 3 rt_sigaction syscalls per 64 KiB read, while checking the
+    // atomic cancellation flag on every chunk.
+    const SIGNAL_DISPOSITION_CHECK_STRIDE: u64 = 64;
+    let mut chunks = 0_u64;
+    loop {
+        if let Some(signals) = signals {
+            if chunks.is_multiple_of(SIGNAL_DISPOSITION_CHECK_STRIDE) {
+                signals.check()?;
+            } else {
+                AdmissionSignals::check_cancelled()?;
+            }
+        }
+        chunks += 1;
+        let count = reader.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        bytes += count as u64;
+        anyhow::ensure!(
+            bytes <= 8 * 1024 * 1024 * 1024,
+            "Prepared archive exceeds its byte budget"
+        );
+        hash.update(&buffer[..count]);
+    }
+    signals.map_or(Ok(()), AdmissionSignals::check)?;
+    anyhow::ensure!(
+        bytes == metadata_len,
+        "Prepared archive changed while hashing"
+    );
+    Ok(hex::encode(hash.finalize()))
+}
+
 fn prepared_advisory_packages(
     alpm: &alpm::Alpm,
     kind: TransactionKind,
@@ -2414,59 +2482,14 @@ fn prepared_advisory_packages(
                     metadata.ino(),
                     metadata.len(),
                 );
-                let cached_digest = if is_sealed_immutable_file(&file) {
-                    previously_verified.and_then(|verified| {
-                        verified.iter().find_map(|item| {
-                            (item.archive.as_ref() == Some(&archive_identity))
-                                .then(|| item.sha256.clone())
-                                .flatten()
-                        })
-                    })
-                } else {
-                    None
-                };
-                let digest = if let Some(digest) = cached_digest {
-                    signals.map_or(Ok(()), AdmissionSignals::check)?;
-                    digest
-                } else {
-                    use sha2::{Digest, Sha256};
-                    use std::io::Read;
-                    let mut hash = Sha256::new();
-                    let mut bytes = 0_u64;
-                    let mut reader = file;
-                    let mut buffer = vec![0_u8; 64 * 1024].into_boxed_slice();
-                    // Verify sigaction ownership every 64 chunks (4 MiB) instead of
-                    // 3 rt_sigaction syscalls per 64 KiB read, while checking the
-                    // atomic cancellation flag on every chunk.
-                    const SIGNAL_DISPOSITION_CHECK_STRIDE: u64 = 64;
-                    let mut chunks = 0_u64;
-                    loop {
-                        if let Some(signals) = signals {
-                            if chunks.is_multiple_of(SIGNAL_DISPOSITION_CHECK_STRIDE) {
-                                signals.check()?;
-                            } else {
-                                AdmissionSignals::check_cancelled()?;
-                            }
-                        }
-                        chunks += 1;
-                        let count = reader.read(&mut buffer)?;
-                        if count == 0 {
-                            break;
-                        }
-                        bytes += count as u64;
-                        anyhow::ensure!(
-                            bytes <= 8 * 1024 * 1024 * 1024,
-                            "Prepared archive exceeds its byte budget"
-                        );
-                        hash.update(&buffer[..count]);
-                    }
-                    signals.map_or(Ok(()), AdmissionSignals::check)?;
-                    anyhow::ensure!(
-                        bytes == metadata.len(),
-                        "Prepared archive changed while hashing"
-                    );
-                    hex::encode(hash.finalize())
-                };
+                let digest = resolve_prepared_archive_digest(
+                    file,
+                    metadata.len(),
+                    &archive_identity,
+                    signals,
+                    previously_verified,
+                );
+                let digest = digest?;
                 let origin = if kind == TransactionKind::InstallAurArtifact {
                     SecurityOrigin::AurArchive
                 } else {
@@ -2835,6 +2858,26 @@ async fn wait_for_admission_cancellation() {
     }
 }
 
+async fn run_cancellable_admission<T, E>(
+    watch_cancellation: bool,
+    future: impl std::future::Future<Output = std::result::Result<T, E>>,
+) -> Result<T>
+where
+    E: Into<anyhow::Error>,
+{
+    if watch_cancellation {
+        tokio::select! {
+            biased;
+            () = wait_for_admission_cancellation() => {
+                anyhow::bail!("FreshSnapshot admission interrupted before commit");
+            }
+            result = future => result.map_err(Into::into),
+        }
+    } else {
+        future.await.map_err(Into::into)
+    }
+}
+
 impl PreparedAdvisoryAdmission {
     fn new(
         alpm: &alpm::Alpm,
@@ -2862,14 +2905,9 @@ impl PreparedAdvisoryAdmission {
         let settings = crate::config::Settings::load()?;
         let profile = serde_json::to_vec(&settings.aur)?;
         let invoking_uid = crate::core::privilege::invoking_uid()?;
-        let packages = prepared_advisory_packages(
-            alpm,
-            kind,
-            &policy,
-            staged_targets,
-            signals.as_ref(),
-            None,
-        )?;
+        let packages =
+            prepared_advisory_packages(alpm, kind, &policy, staged_targets, signals.as_ref(), None);
+        let packages = packages?;
         for item in &packages {
             if matches!(
                 item.package.origin,
@@ -2937,22 +2975,11 @@ impl PreparedAdvisoryAdmission {
                     .build()?
                     .block_on(async move {
                         let scanner = VulnerabilityScanner::new();
-                        if watch_cancellation {
-                            tokio::select! {
-                                biased;
-                                () = wait_for_admission_cancellation() => {
-                                    anyhow::bail!("FreshSnapshot admission interrupted before commit");
-                                }
-                                result = scanner.assess_arch_operation(&subjects, use_case) => {
-                                    result.map_err(Into::into)
-                                }
-                            }
-                        } else {
-                            scanner
-                                .assess_arch_operation(&subjects, use_case)
-                                .await
-                                .map_err(Into::into)
-                        }
+                        run_cancellable_admission(
+                            watch_cancellation,
+                            scanner.assess_arch_operation(&subjects, use_case),
+                        )
+                        .await
                     })
             })
             .join()
@@ -3058,7 +3085,8 @@ impl PreparedAdvisoryAdmission {
             staged_targets,
             signals.as_ref(),
             Some(&self.packages),
-        )?;
+        );
+        let current = current?;
         anyhow::ensure!(
             current == self.packages,
             "Prepared package identity or archive changed after advisory admission"
@@ -3235,6 +3263,13 @@ fn format_trans_prepare_error(err: &str) -> String {
     )
 }
 
+fn map_set_mirrors_result(
+    result: std::result::Result<(), alpm::Error>,
+    repo_name: &str,
+) -> Result<()> {
+    result.with_context(|| format!("Failed to set mirrors for repository '{repo_name}'"))
+}
+
 /// Apply the same repository configuration used to set transaction policy.
 fn configure_mirrors(
     alpm: &mut alpm::Alpm,
@@ -3257,11 +3292,9 @@ fn configure_mirrors(
         configured.push((database, servers));
     }
     for (database, servers) in configured {
-        database
-            .set_servers(servers.iter().map(String::as_str))
-            .with_context(|| {
-                format!("Failed to set mirrors for repository '{}'", database.name())
-            })?;
+        let repo_name = database.name().to_owned();
+        let res = database.set_servers(servers.iter().map(String::as_str));
+        map_set_mirrors_result(res, &repo_name)?;
     }
     ensure_mirror_servers(alpm)
 }
@@ -6382,11 +6415,13 @@ mod tests {
         std::fs::write(&signature, b"preserve")?;
         std::os::unix::fs::symlink(&signature, &archive)?;
 
+        fn unlink_path(path: &std::path::Path) -> std::io::Result<()> {
+            std::fs::remove_file(path)
+        }
+
         let mut removed = 0;
         assert_eq!(
-            super::remove_cache_file_and_signature_with(&archive, &mut removed, |path| {
-                std::fs::remove_file(path)
-            }),
+            super::remove_cache_file_and_signature_with(&archive, &mut removed, unlink_path),
             0
         );
         assert_eq!(removed, 0);
@@ -6397,6 +6432,10 @@ mod tests {
 
     #[test]
     fn failed_cache_archive_removal_preserves_its_signature() {
+        fn unlink_path(path: &std::path::Path) -> std::io::Result<()> {
+            std::fs::remove_file(path)
+        }
+
         let owner = tempfile::tempdir().expect("private removal owner");
         let archive = owner.path().join("demo-1.0-1-x86_64.pkg.tar.zst");
         std::fs::create_dir(&archive).expect("archive unlink failure fixture");
@@ -6404,9 +6443,7 @@ mod tests {
         std::fs::write(&signature, b"preserve").expect("signature fixture");
         let mut removed = 0;
         assert_eq!(
-            super::remove_cache_file_and_signature_with(&archive, &mut removed, |path| {
-                std::fs::remove_file(path)
-            }),
+            super::remove_cache_file_and_signature_with(&archive, &mut removed, unlink_path),
             0
         );
         assert_eq!(removed, 0);
@@ -6684,92 +6721,94 @@ mod tests {
     #[serial_test::serial]
     fn daemon_rust_catalog_enforces_native_database_signature_policy() -> anyhow::Result<()> {
         const NAME: &str = "package_managers::alpm_ops::tests::daemon_rust_catalog_enforces_native_database_signature_policy";
-        if crate::config::Settings::rerun_test_unprivileged(NAME)
-            || crate::core::testing::run_isolated_test(NAME)
+        if !crate::config::Settings::rerun_test_unprivileged(NAME)
+            && !crate::core::testing::run_isolated_test(NAME)
         {
-            return Ok(());
-        }
-        let fixture = RepositoryFixture::new()?;
-        fixture.write_sync("core", &[("omg-sig-fixture", "1.0-1", "")])?;
-        let root_dir = fixture.directory.path().join("root");
-        let gpgdir = root_dir.join("etc/pacman.d/gnupg");
-        std::fs::create_dir_all(&gpgdir)?;
-        let config_path = root_dir.join("pacman.conf");
+            let fixture = RepositoryFixture::new()?;
+            fixture.write_sync("core", &[("omg-sig-fixture", "1.0-1", "")])?;
+            let root_dir = fixture.directory.path().join("root");
+            let gpgdir = root_dir.join("etc/pacman.d/gnupg");
+            std::fs::create_dir_all(&gpgdir)?;
+            let config_path = root_dir.join("pacman.conf");
 
-        struct Restore;
-        impl Drop for Restore {
-            fn drop(&mut self) {
-                crate::core::paths::reset_test_overrides();
-                crate::package_managers::alpm_direct::clear_alpm_cache();
-                let _ = crate::package_managers::pacman_db::invalidate_caches();
+            struct Restore;
+            impl Drop for Restore {
+                fn drop(&mut self) {
+                    crate::core::paths::reset_test_overrides();
+                    crate::package_managers::alpm_direct::clear_alpm_cache();
+                    let _ = crate::package_managers::pacman_db::invalidate_caches();
+                }
             }
+            let _restore = Restore;
+            crate::core::paths::set_test_overrides(
+                Some(root_dir.clone()),
+                Some(fixture.database()),
+            );
+
+            temp_env::with_vars(
+                [
+                    ("OMG_PACMAN_CONF", Some(config_path.as_os_str())),
+                    ("OMG_PACMAN_LOCAL_DIR", None),
+                    ("OMG_PACMAN_SYNC_DIR", None),
+                    ("OMG_CONFIG_DIR", Some(root_dir.as_os_str())),
+                    ("OMG_CACHE_DIR", Some(root_dir.as_os_str())),
+                ],
+                || -> anyhow::Result<()> {
+                    // Unsigned sync DB must fail when DatabaseRequired is active.
+                    std::fs::write(
+                        &config_path,
+                        format!(
+                            "[options]\nGPGDir = {}\nSigLevel = Required DatabaseRequired\n[core]\nServer = https://example.invalid/$repo/os/$arch\n",
+                            gpgdir.display()
+                        ),
+                    )
+                    .expect("write required pacman.conf");
+                    crate::package_managers::pacman_db::invalidate_caches()?;
+                    let error = super::validated_search_catalog()
+                        .expect_err("unsigned sync DB must be rejected under DatabaseRequired");
+                    assert!(
+                        format!("{error:#}").contains("failed native validation"),
+                        "unexpected signature policy error: {error:#}"
+                    );
+
+                    // Under DatabaseNever, the same repository passes native validation
+                    // and publishes through the Rust catalog; upgrade-only repos are skipped.
+                    std::fs::write(
+                        &config_path,
+                        format!(
+                            "[options]\nGPGDir = {}\nSigLevel = Never\n[upgrade-only]\nUsage = Upgrade\nServer = https://example.invalid/$repo/os/$arch\n[core]\nServer = https://example.invalid/$repo/os/$arch\n",
+                            gpgdir.display()
+                        ),
+                    )
+                    .expect("write pacman.conf");
+                    crate::package_managers::pacman_db::invalidate_caches().expect("invalidate");
+                    let packages =
+                        super::validated_search_catalog().expect("validated search catalog");
+                    assert_eq!(packages.len(), 1);
+                    assert_eq!(packages[0].name, "omg-sig-fixture");
+                    assert_eq!(packages[0].repo, "core");
+
+                    // Split-brain OMG_PACMAN_SYNC_DIR pointing elsewhere must fail closed.
+                    let alternate_sync = root_dir.join("alternate-sync");
+                    std::fs::create_dir_all(&alternate_sync).expect("create alternate sync dir");
+                    temp_env::with_var(
+                        "OMG_PACMAN_SYNC_DIR",
+                        Some(alternate_sync.as_os_str()),
+                        || {
+                            let error = super::validated_search_catalog()
+                                .expect_err("split-brain OMG_PACMAN_SYNC_DIR must fail closed");
+                            assert!(
+                                format!("{error:#}")
+                                    .contains("does not match ALPM database directory"),
+                                "unexpected split-brain error: {error:#}"
+                            );
+                        },
+                    );
+                    Ok(())
+                },
+            )
+            .expect("daemon rust catalog test");
         }
-        let _restore = Restore;
-        crate::core::paths::set_test_overrides(Some(root_dir.clone()), Some(fixture.database()));
-
-        temp_env::with_vars(
-            [
-                ("OMG_PACMAN_CONF", Some(config_path.as_os_str())),
-                ("OMG_PACMAN_LOCAL_DIR", None),
-                ("OMG_PACMAN_SYNC_DIR", None),
-                ("OMG_CONFIG_DIR", Some(root_dir.as_os_str())),
-                ("OMG_CACHE_DIR", Some(root_dir.as_os_str())),
-            ],
-            || -> anyhow::Result<()> {
-                // Unsigned sync DB must fail when DatabaseRequired is active.
-                std::fs::write(
-                    &config_path,
-                    format!(
-                        "[options]\nGPGDir = {}\nSigLevel = Required DatabaseRequired\n[core]\nServer = https://example.invalid/$repo/os/$arch\n",
-                        gpgdir.display()
-                    ),
-                )
-                .expect("write required pacman.conf");
-                crate::package_managers::pacman_db::invalidate_caches()?;
-                let error = super::validated_search_catalog()
-                    .expect_err("unsigned sync DB must be rejected under DatabaseRequired");
-                assert!(
-                    format!("{error:#}").contains("failed native validation"),
-                    "unexpected signature policy error: {error:#}"
-                );
-
-                // Under DatabaseNever, the same repository passes native validation
-                // and publishes through the Rust catalog; upgrade-only repos are skipped.
-                std::fs::write(
-                    &config_path,
-                    format!(
-                        "[options]\nGPGDir = {}\nSigLevel = Never\n[upgrade-only]\nUsage = Upgrade\nServer = https://example.invalid/$repo/os/$arch\n[core]\nServer = https://example.invalid/$repo/os/$arch\n",
-                        gpgdir.display()
-                    ),
-                )
-                .expect("write pacman.conf");
-                crate::package_managers::pacman_db::invalidate_caches().expect("invalidate");
-                let packages =
-                    super::validated_search_catalog().expect("validated search catalog");
-                assert_eq!(packages.len(), 1);
-                assert_eq!(packages[0].name, "omg-sig-fixture");
-                assert_eq!(packages[0].repo, "core");
-
-                // Split-brain OMG_PACMAN_SYNC_DIR pointing elsewhere must fail closed.
-                let alternate_sync = root_dir.join("alternate-sync");
-                std::fs::create_dir_all(&alternate_sync).expect("create alternate sync dir");
-                temp_env::with_var(
-                    "OMG_PACMAN_SYNC_DIR",
-                    Some(alternate_sync.as_os_str()),
-                    || {
-                        let error = super::validated_search_catalog()
-                            .expect_err("split-brain OMG_PACMAN_SYNC_DIR must fail closed");
-                        assert!(
-                            format!("{error:#}")
-                                .contains("does not match ALPM database directory"),
-                            "unexpected split-brain error: {error:#}"
-                        );
-                    },
-                );
-                Ok(())
-            },
-        )
-        .expect("daemon rust catalog test");
         Ok(())
     }
 
@@ -7242,12 +7281,124 @@ mod tests {
     #[serial_test::serial]
     fn wait_for_admission_cancellation_returns_when_cancelled() {
         use std::sync::atomic::Ordering;
+        struct ResetCancelled;
+        impl Drop for ResetCancelled {
+            fn drop(&mut self) {
+                super::ADMISSION_CANCELLED.store(false, Ordering::Release);
+            }
+        }
+        let _reset = ResetCancelled;
         super::ADMISSION_CANCELLED.store(true, Ordering::Release);
         let completed = super::block_on_test_future(async {
             super::wait_for_admission_cancellation().await;
             Ok(true)
         });
-        super::ADMISSION_CANCELLED.store(false, Ordering::Release);
         assert!(completed.expect("cancelled wait must resolve immediately"));
+
+        let interrupted = super::block_on_test_future(async {
+            super::run_cancellable_admission(
+                true,
+                std::future::pending::<std::result::Result<(), anyhow::Error>>(),
+            )
+            .await
+        })
+        .expect_err("cancelled admission must bail");
+        assert!(
+            interrupted
+                .to_string()
+                .contains("FreshSnapshot admission interrupted before commit")
+        );
+
+        let direct = super::block_on_test_future(async {
+            super::run_cancellable_admission(false, async { Ok::<_, anyhow::Error>(7_u8) }).await
+        });
+        assert_eq!(direct.expect("non-watching admission"), 7);
+
+        super::ADMISSION_CANCELLED.store(false, Ordering::Release);
+        let watched_ok = super::block_on_test_future(async {
+            super::run_cancellable_admission(true, async { Ok::<_, anyhow::Error>(9_u8) }).await
+        });
+        assert_eq!(watched_ok.expect("watched ready admission"), 9);
+    }
+
+    #[test]
+    fn block_on_test_future_uses_block_in_place_on_multi_thread_runtime() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("multi-thread runtime");
+        let value = rt
+            .block_on(async { super::block_on_test_future(async { Ok::<_, anyhow::Error>(42) }) });
+        assert_eq!(value.expect("block_in_place result"), 42);
+    }
+
+    #[test]
+    fn map_set_mirrors_result_wraps_alpm_error_with_repository_name() {
+        assert!(super::map_set_mirrors_result(Ok(()), "core").is_ok());
+        let err = super::map_set_mirrors_result(Err(alpm::Error::WrongArgs), "core")
+            .expect_err("alpm error must propagate");
+        assert!(
+            err.to_string()
+                .contains("Failed to set mirrors for repository 'core'")
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn resolve_prepared_archive_digest_reuses_sealed_memfd_cache_and_hashes_on_miss()
+    -> anyhow::Result<()> {
+        use crate::package_managers::types::{SecurityOrigin, SecurityPackage};
+        use rustix::fs::{MemfdFlags, SealFlags, fcntl_add_seals, memfd_create};
+        use std::io::{Seek, Write};
+        use std::os::unix::fs::MetadataExt;
+
+        let flags = MemfdFlags::ALLOW_SEALING | MemfdFlags::CLOEXEC;
+        let fd = memfd_create(c"omg-sealed-archive-test", flags)?;
+        let mut file = std::fs::File::from(fd);
+        file.write_all(b"sealed-archive-payload")?;
+        file.rewind()?;
+        let seals = SealFlags::WRITE | SealFlags::GROW | SealFlags::SHRINK | SealFlags::SEAL;
+        fcntl_add_seals(&file, seals)?;
+
+        let metadata = file.metadata()?;
+        let identity = (
+            std::path::PathBuf::from("/memfd/test.pkg.tar.zst"),
+            metadata.dev(),
+            metadata.ino(),
+            metadata.len(),
+        );
+        let cached = super::PreparedAdvisoryPackage {
+            package: SecurityPackage {
+                name: "sealed-pkg".into(),
+                version: "1.0-1".into(),
+                architecture: Some("x86_64".into()),
+                origin: SecurityOrigin::LocalArchive,
+                advisory_source: None,
+                description: String::new(),
+                licenses: Vec::new(),
+            },
+            sha256: Some("a".repeat(64)),
+            archive: Some(identity.clone()),
+        };
+
+        let cloned = file.try_clone()?;
+        let verified = [cached];
+        let hit = super::resolve_prepared_archive_digest(
+            cloned,
+            metadata.len(),
+            &identity,
+            None,
+            Some(&verified),
+        );
+        assert_eq!(hit?, "a".repeat(64));
+
+        file.rewind()?;
+        let hashed =
+            super::resolve_prepared_archive_digest(file, metadata.len(), &identity, None, None);
+        let hashed = hashed?;
+        assert_eq!(hashed.len(), 64);
+        assert_ne!(hashed, "a".repeat(64));
+        Ok(())
     }
 }
