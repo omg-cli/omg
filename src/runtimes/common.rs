@@ -238,6 +238,51 @@ pub(crate) fn pathdiff_relative(from: &Path, to: &Path) -> Result<PathBuf> {
     Ok(relative)
 }
 
+/// Parse and pin a remote URL to `https://{expected_host}` with no explicit
+/// port, credentials, query string, or fragment, and an optional required path
+/// prefix. When `allow_test_loopback` is true and [`crate::core::paths::test_mode()`]
+/// is active, plain `http://` loopback URLs (`localhost`, `127.0.0.1`, `[::1]`)
+/// are accepted while still rejecting credentials, queries, and fragments.
+pub(crate) fn validate_pinned_https_url(
+    raw_url: &str,
+    expected_host: &str,
+    required_path_prefix: Option<&str>,
+    allow_test_loopback: bool,
+    context: &str,
+) -> Result<reqwest::Url> {
+    let url = reqwest::Url::parse(raw_url).with_context(|| format!("Invalid {context} URL"))?;
+    anyhow::ensure!(
+        url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none(),
+        "{context} URL must not contain credentials, query parameters, or fragments"
+    );
+    if allow_test_loopback
+        && crate::core::paths::test_mode()
+        && url.scheme() == "http"
+        && url.host_str().is_some_and(|host| {
+            let bare = host.trim_start_matches('[').trim_end_matches(']');
+            bare.eq_ignore_ascii_case("localhost")
+                || bare
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback())
+        })
+    {
+        return Ok(url);
+    }
+    let prefix_ok = required_path_prefix.is_none_or(|prefix| url.path().starts_with(prefix));
+    anyhow::ensure!(
+        url.scheme() == "https"
+            && url.host_str() == Some(expected_host)
+            && url.port().is_none()
+            && prefix_ok,
+        "{context} URL must be under https://{expected_host}{}",
+        required_path_prefix.unwrap_or("")
+    );
+    Ok(url)
+}
+
 /// Pin a GitHub release asset URL to its exact `owner/repo`, `tag`, and
 /// `asset_name` under `https://github.com/` (rejecting redirects/queries/
 /// fragments/credentials and cross-repo substitution).
@@ -1017,7 +1062,6 @@ where
 /// require signature verification before extraction/publication; signing-key
 /// bundles require pinned-fingerprint validation before caching.
 pub(crate) async fn download_to_temp_for_signature(
-    _client: &reqwest::Client,
     url: &str,
     dest: &Path,
 ) -> Result<tempfile::TempPath> {
@@ -1064,8 +1108,7 @@ async fn download_with_progress_digest<D: Digest + Default>(
 }
 
 /// Download a file with progress bar and checksum verification.
-pub async fn download_with_progress(
-    _client: &reqwest::Client,
+pub(crate) async fn download_with_progress(
     url: &str,
     dest: &Path,
     expected_sha256: &str,
@@ -1077,8 +1120,7 @@ pub async fn download_with_progress(
 ///
 /// Structural mirror of [`download_with_progress`] for vendors that publish
 /// SHA-512 hashes (Microsoft's .NET release metadata).
-pub async fn download_with_progress_sha512(
-    _client: &reqwest::Client,
+pub(crate) async fn download_with_progress_sha512(
     url: &str,
     dest: &Path,
     expected_sha512: &str,
@@ -4174,9 +4216,8 @@ mod tests {
         };
         let directory = tempfile::tempdir()?;
         let dest = directory.path().join("archive.tar.gz");
-        let client = reqwest::Client::new();
         let digest = hex::encode(Sha256::digest(body));
-        let download = download_with_progress(&client, &url, &dest, &digest);
+        let download = download_with_progress(&url, &dest, &digest);
         let (server, download) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
             tokio::join!(server, download)
         })
@@ -7027,6 +7068,87 @@ ID_LIKE=\"debian\"
         assert!(pathdiff_relative(Path::new("/abs"), Path::new("rel")).is_err());
         assert!(pathdiff_relative(Path::new("/a/../b"), Path::new("/b/c")).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn validate_pinned_https_url_enforces_origin_prefix_and_test_loopback() {
+        let parsed = validate_pinned_https_url(
+            "https://example.org/dist/tool.tar.gz",
+            "example.org",
+            Some("/dist/"),
+            false,
+            "Test artifact",
+        )
+        .expect("valid pinned URL");
+        assert_eq!(parsed.as_str(), "https://example.org/dist/tool.tar.gz");
+        assert!(
+            validate_pinned_https_url(
+                "https://example.org/any/path",
+                "example.org",
+                None,
+                false,
+                "Test artifact",
+            )
+            .is_ok()
+        );
+
+        for bad in [
+            "not a url",
+            "http://example.org/dist/tool.tar.gz",
+            "https://other.org/dist/tool.tar.gz",
+            "https://example.org:8443/dist/tool.tar.gz",
+            "https://user@example.org/dist/tool.tar.gz",
+            "https://user:pass@example.org/dist/tool.tar.gz",
+            "https://example.org/dist/tool.tar.gz?token=1",
+            "https://example.org/dist/tool.tar.gz#frag",
+            "https://example.org/other/tool.tar.gz",
+        ] {
+            assert!(
+                validate_pinned_https_url(bad, "example.org", Some("/dist/"), false, "Test")
+                    .is_err(),
+                "must reject {bad}"
+            );
+        }
+
+        temp_env::with_var("OMG_TEST_MODE", Some("1"), || {
+            for loopback in [
+                "http://localhost:8080/dist/tool.tar.gz",
+                "http://127.0.0.1:8080/dist/tool.tar.gz",
+                "http://[::1]:8080/dist/tool.tar.gz",
+            ] {
+                assert!(
+                    validate_pinned_https_url(
+                        loopback,
+                        "example.org",
+                        Some("/dist/"),
+                        true,
+                        "Test",
+                    )
+                    .is_ok(),
+                    "test mode should allow loopback {loopback}"
+                );
+            }
+            assert!(
+                validate_pinned_https_url(
+                    "http://192.168.1.5:8080/dist/tool.tar.gz",
+                    "example.org",
+                    Some("/dist/"),
+                    true,
+                    "Test",
+                )
+                .is_err()
+            );
+            assert!(
+                validate_pinned_https_url(
+                    "http://localhost:8080/dist/tool.tar.gz?q=1",
+                    "example.org",
+                    Some("/dist/"),
+                    true,
+                    "Test",
+                )
+                .is_err()
+            );
+        });
     }
 
     #[test]
