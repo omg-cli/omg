@@ -2,7 +2,7 @@
 
 use anyhow::Result;
 use owo_colors::OwoColorize;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use crate::cli::style;
 use crate::core::env::fingerprint::EnvironmentState;
@@ -18,9 +18,10 @@ pub async fn run(from: Option<&str>, to: &str) -> Result<()> {
 
     // Load the "from" state (current env or specified file)
     let from_state = if let Some(from_path) = from {
+        let safe_from = style::sanitize_terminal_text(from_path);
         println!(
             "  From: {}",
-            style::maybe_color(from_path, |t| t.cyan().to_string())
+            style::maybe_color(&safe_from, |t| t.cyan().to_string())
         );
         EnvironmentState::load(from_path)?
     } else {
@@ -32,9 +33,10 @@ pub async fn run(from: Option<&str>, to: &str) -> Result<()> {
     };
 
     // Load the "to" state
+    let safe_to = style::sanitize_terminal_text(to);
     println!(
         "  To:   {}",
-        style::maybe_color(to, |t| t.cyan().to_string())
+        style::maybe_color(&safe_to, |t| t.cyan().to_string())
     );
     let to_state = EnvironmentState::load(to)?;
 
@@ -79,7 +81,7 @@ pub async fn run(from: Option<&str>, to: &str) -> Result<()> {
                 println!(
                     "      {} {}",
                     style::maybe_color("+", |t| t.green().to_string()),
-                    pkg
+                    style::sanitize_terminal_text(pkg)
                 );
             }
             if package_diff.added.len() > 10 {
@@ -97,7 +99,7 @@ pub async fn run(from: Option<&str>, to: &str) -> Result<()> {
                 println!(
                     "      {} {}",
                     style::maybe_color("-", |t| t.red().to_string()),
-                    pkg
+                    style::sanitize_terminal_text(pkg)
                 );
             }
             if package_diff.removed.len() > 10 {
@@ -140,48 +142,52 @@ pub async fn run(from: Option<&str>, to: &str) -> Result<()> {
 }
 
 fn target_lockfile_hint(target: &str) -> String {
+    let safe_target = style::sanitize_terminal_text(target);
     format!(
-        "Apply the runtime and package changes listed above to match {target}; local lockfiles are comparison inputs, not sync remotes."
+        "Apply the runtime and package changes listed above to match {safe_target}; local lockfiles are comparison inputs, not sync remotes."
     )
 }
 
 fn diff_runtimes(from: &BTreeMap<String, String>, to: &BTreeMap<String, String>) -> Vec<String> {
     let mut changes = Vec::new();
 
-    let all_runtimes: HashSet<_> = from.keys().chain(to.keys()).collect();
+    let all_runtimes: BTreeSet<&str> = from.keys().chain(to.keys()).map(String::as_str).collect();
 
     for runtime in all_runtimes {
-        let runtime = runtime.as_str();
+        let safe_runtime = style::sanitize_terminal_text(runtime);
         match (from.get(runtime), to.get(runtime)) {
             (Some(from_ver), Some(to_ver)) if from_ver != to_ver => {
+                let safe_from = style::sanitize_terminal_text(from_ver);
+                let safe_to = style::sanitize_terminal_text(to_ver);
                 changes.push(format!(
                     "{} {} → {}",
-                    style::path(runtime),
-                    style::dim(from_ver),
-                    style::version(to_ver)
+                    style::path(&safe_runtime),
+                    style::dim(&safe_from),
+                    style::version(&safe_to)
                 ));
             }
             (Some(from_ver), None) => {
+                let safe_from = style::sanitize_terminal_text(from_ver);
                 changes.push(format!(
                     "{} {} → {}",
                     style::maybe_color("-", |t| t.red().to_string()),
-                    runtime,
-                    style::dim(&format!("(removed, was {from_ver})"))
+                    safe_runtime,
+                    style::dim(&format!("(removed, was {safe_from})"))
                 ));
             }
             (None, Some(to_ver)) => {
+                let safe_to = style::sanitize_terminal_text(to_ver);
                 changes.push(format!(
                     "{} {} {}",
                     style::maybe_color("+", |t| t.green().to_string()),
-                    runtime,
-                    style::version(&format!("(added @ {to_ver})"))
+                    safe_runtime,
+                    style::version(&format!("(added @ {safe_to})"))
                 ));
             }
             _ => {}
         }
     }
 
-    changes.sort_unstable();
     changes
 }
 
@@ -238,9 +244,9 @@ mod tests {
         assert_eq!(
             diff_runtimes(&from, &to),
             vec![
+                "bash 4 → 5".to_string(),
                 "+ fish (added @ 3)".to_string(),
                 "- zsh → (removed, was 5)".to_string(),
-                "bash 4 → 5".to_string(),
             ]
         );
 
@@ -250,5 +256,32 @@ mod tests {
         );
         assert_eq!(packages.added, ["b", "c"]);
         assert_eq!(packages.removed, ["a", "z"]);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn diff_runtimes_preserves_name_order_with_color_and_sanitizes_control_chars() {
+        temp_env::with_vars(
+            [("NO_COLOR", None::<&str>), ("OMG_COLORS", Some("always"))],
+            || {
+                let from = BTreeMap::from([
+                    ("zsh\x1b[31m".to_string(), "5\u{202e}".to_string()),
+                    ("bash".to_string(), "4".to_string()),
+                ]);
+                let to = BTreeMap::from([
+                    ("fish".to_string(), "3\x07".to_string()),
+                    ("bash".to_string(), "5".to_string()),
+                ]);
+                let changes = diff_runtimes(&from, &to);
+                assert_eq!(changes.len(), 3);
+                assert!(changes[0].contains("bash"));
+                assert!(changes[1].contains("fish"));
+                assert!(changes[2].contains("zsh"));
+                assert!(!changes[1].contains('\x07'));
+                assert!(!changes[2].contains('\u{202e}'));
+            },
+        );
+        let hint = target_lockfile_hint("evil\x1b[31m.lock");
+        assert!(!hint.contains('\x1b'));
     }
 }

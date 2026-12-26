@@ -35,12 +35,48 @@ mod unix {
         (latest > *current && latest.pre.is_empty() && latest.build.is_empty()).then_some(latest)
     }
 
+    fn resolve_cache_parent(parent: &Path) -> Result<std::path::PathBuf> {
+        for component in parent.components() {
+            match component {
+                Component::RootDir | Component::Normal(_) => {}
+                _ => anyhow::bail!("Unsafe cache path"),
+            }
+        }
+        // Canonicalize the deepest existing ancestor above the private cache
+        // directory so symlinked system prefixes (e.g. macOS `/var -> /private/var`,
+        // Fedora Atomic `/home -> /var/home`, or a symlinked `~/.cache`) work while
+        // still rejecting a symlinked final cache directory via `O_NOFOLLOW`.
+        let Some(mut ancestor) = parent.parent() else {
+            return Ok(parent.to_path_buf());
+        };
+        let mut tail = vec![parent.file_name().context("Cache parent")?.to_os_string()];
+        loop {
+            match std::fs::canonicalize(ancestor) {
+                Ok(mut resolved) => {
+                    for component in tail.into_iter().rev() {
+                        resolved.push(component);
+                    }
+                    return Ok(resolved);
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    let Some(name) = ancestor.file_name() else {
+                        return Ok(parent.to_path_buf());
+                    };
+                    tail.push(name.to_os_string());
+                    ancestor = ancestor.parent().unwrap_or_else(|| Path::new("/"));
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+
     fn open_cache(path: &Path) -> Result<File> {
         use rustix::fs::{Mode, OFlags, mkdirat, open, openat};
         ensure!(path.is_absolute(), "Notice cache must be absolute");
+        let parent = resolve_cache_parent(path.parent().context("Cache parent")?)?;
         let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
         let mut directory = open("/", flags, Mode::empty())?;
-        for component in path.parent().context("Cache parent")?.components() {
+        for component in parent.components() {
             match component {
                 Component::RootDir => {}
                 Component::Normal(name) => {
@@ -237,6 +273,26 @@ mod unix {
             let dir_link = root.join("linked-dir");
             symlink(&root, &dir_link).unwrap();
             assert!(open_cache(&dir_link.join("other.json")).is_err());
+
+            let real_base = root.join("real-base");
+            std::fs::create_dir(&real_base).unwrap();
+            let linked_base = root.join("linked-base");
+            symlink(&real_base, &linked_base).unwrap();
+            let via_symlinked_ancestor = linked_base.join("omg").join("notice.json");
+            let file = open_cache(&via_symlinked_ancestor).unwrap();
+            drop(file);
+            assert!(real_base.join("omg").join("notice.json").is_file());
+
+            let nested_via_symlink = linked_base.join("sub").join("omg").join("notice.json");
+            let file = open_cache(&nested_via_symlink).unwrap();
+            drop(file);
+            assert!(
+                real_base
+                    .join("sub")
+                    .join("omg")
+                    .join("notice.json")
+                    .is_file()
+            );
         }
 
         #[test]

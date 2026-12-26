@@ -12,6 +12,7 @@ use std::io::{self, BufWriter, Write};
 pub struct Renderer<W: Write = BufWriter<io::Stdout>> {
     writer: W,
     no_color: bool,
+    route_warnings_to_stderr: bool,
 }
 
 impl Default for Renderer {
@@ -33,6 +34,7 @@ impl Renderer<BufWriter<io::Stdout>> {
         Self {
             writer: BufWriter::new(io::stdout()),
             no_color: colors_disabled(),
+            route_warnings_to_stderr: true,
         }
     }
 }
@@ -44,6 +46,7 @@ impl<W: Write> Renderer<W> {
         Self {
             writer,
             no_color: colors_disabled(),
+            route_warnings_to_stderr: false,
         }
     }
 
@@ -65,6 +68,7 @@ impl<W: Write> Renderer<W> {
 
     /// Print an info message
     pub fn info(&mut self, msg: &str) -> io::Result<()> {
+        let msg = crate::cli::style::sanitize_terminal_multiline(msg);
         if self.no_color {
             writeln!(self.writer, "  ℹ {msg}")
         } else {
@@ -74,6 +78,7 @@ impl<W: Write> Renderer<W> {
 
     /// Print a success message
     pub fn success(&mut self, msg: &str) -> io::Result<()> {
+        let msg = crate::cli::style::sanitize_terminal_multiline(msg);
         if self.no_color {
             writeln!(self.writer, "  ✓ {msg}")
         } else {
@@ -81,13 +86,41 @@ impl<W: Write> Renderer<W> {
         }
     }
 
-    /// Print a warning message
+    /// Print a warning message (routed to `stderr` for the default stdout renderer)
     pub fn warning(&mut self, msg: &str) -> io::Result<()> {
-        if self.no_color {
-            writeln!(self.writer, "  ⚠ {msg}")
+        let msg = crate::cli::style::sanitize_terminal_multiline(msg);
+        let line = if self.no_color {
+            format!("  ⚠ {msg}")
         } else {
-            writeln!(self.writer, "  {} {}", "⚠".yellow().bold(), msg)
+            format!("  {} {}", "⚠".yellow().bold(), msg)
+        };
+        if self.route_warnings_to_stderr {
+            self.writer.flush()?;
+            crate::cli::modern_ui::emit_or_defer_to(
+                crate::cli::modern_ui::OutputStream::Stderr,
+                line,
+            );
+            Ok(())
+        } else {
+            writeln!(self.writer, "{line}")
         }
+    }
+
+    /// Print styled text honoring [`crate::cli::tea::TextStyle`]
+    pub fn styled_text(&mut self, config: &crate::cli::tea::StyledTextConfig) -> io::Result<()> {
+        let text = crate::cli::style::sanitize_terminal_multiline(&config.text);
+        if self.no_color {
+            return writeln!(self.writer, "  {text}");
+        }
+        use crate::cli::tea::TextStyle;
+        use crate::cli::ui::{Color, Style};
+        let style = match config.style {
+            TextStyle::Bold => Style::new().foreground(Color::White).bold(true),
+            TextStyle::Success => Style::new().foreground(Color::Green).bold(true),
+            TextStyle::Info => Style::new().foreground(Color::Cyan),
+            TextStyle::Muted => Style::new().foreground(Color::Gray),
+        };
+        writeln!(self.writer, "  {}", style.render(&text))
     }
 
     /// Print a styled header
@@ -108,11 +141,12 @@ impl<W: Write> Renderer<W> {
         use comfy_table::modifiers::UTF8_ROUND_CORNERS;
         use comfy_table::presets::UTF8_FULL;
 
+        let title = crate::cli::style::sanitize_terminal_text(title);
         let mut table = Table::new();
         let rendered_title = if self.no_color {
-            title.to_string()
+            title
         } else {
-            crate::cli::ui::Style::new().bold(true).render(title)
+            crate::cli::ui::Style::new().bold(true).render(&title)
         };
         table
             .load_preset(UTF8_FULL)
@@ -288,5 +322,89 @@ mod tests {
         let card = output.find("My Card").expect("card present");
         let after = output.find("after").expect("trailing println present");
         assert!(before < card && card < after, "out of order: {output:?}");
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn styled_text_renders_all_styles_and_sanitizes_controls() {
+        use crate::cli::tea::{StyledTextConfig, TextStyle};
+
+        temp_env::with_vars([("NO_COLOR", None), ("OMG_COLORS", Some("always"))], || {
+            for style in [
+                TextStyle::Bold,
+                TextStyle::Success,
+                TextStyle::Info,
+                TextStyle::Muted,
+            ] {
+                let mut cursor = Cursor::new(Vec::new());
+                let mut renderer = Renderer::with_writer(&mut cursor);
+                renderer
+                    .styled_text(&StyledTextConfig {
+                        text: "hello\x1b]0;pwn\x07".to_string(),
+                        style,
+                    })
+                    .unwrap();
+                let output = String::from_utf8(cursor.into_inner()).unwrap();
+                assert!(
+                    output.contains("\u{1b}["),
+                    "expected ANSI style: {output:?}"
+                );
+                assert_eq!(console::strip_ansi_codes(&output), "  hello]0;pwn\n");
+            }
+        });
+
+        temp_env::with_var("NO_COLOR", Some("1"), || {
+            let mut cursor = Cursor::new(Vec::new());
+            let mut renderer = Renderer::with_writer(&mut cursor);
+            renderer
+                .styled_text(&StyledTextConfig {
+                    text: "plain\u{202e}".to_string(),
+                    style: TextStyle::Muted,
+                })
+                .unwrap();
+            let output = String::from_utf8(cursor.into_inner()).unwrap();
+            assert_eq!(output, "  plain\n");
+        });
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn default_renderer_routes_warnings_to_stderr_and_sanitizes() {
+        use crate::cli::modern_ui::{self, OutputStream};
+
+        temp_env::with_var("NO_COLOR", Some("1"), || {
+            modern_ui::configure_output(0, false);
+            let guard = modern_ui::quiesce_terminal();
+            let mut renderer = Renderer::new();
+            renderer.warning("careful\x1b[31m\u{202e}").unwrap();
+
+            let deferred = modern_ui::deferred_snapshot_for_test();
+            assert_eq!(deferred.len(), 1);
+            assert_eq!(deferred[0].0, OutputStream::Stderr);
+            assert_eq!(deferred[0].1, "  ⚠ careful[31m");
+            drop(guard);
+        });
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn renderer_sanitizes_info_success_warning_and_card_title() {
+        temp_env::with_var("NO_COLOR", Some("1"), || {
+            let mut cursor = Cursor::new(Vec::new());
+            let mut renderer = Renderer::with_writer(&mut cursor);
+            renderer.info("i\x1b]0;pwn\x07").unwrap();
+            renderer.success("s\u{202e}").unwrap();
+            renderer.warning("w\x1b[31m").unwrap();
+            renderer
+                .card("Title\x1b[31m", &["row".to_string()])
+                .unwrap();
+            let output = String::from_utf8(cursor.into_inner()).unwrap();
+            assert!(!output.contains('\u{1b}'), "{output:?}");
+            assert!(!output.contains('\u{07}'), "{output:?}");
+            assert!(!output.contains('\u{202e}'), "{output:?}");
+            assert!(output.contains("i]0;pwn"));
+            assert!(output.contains("w[31m"));
+            assert!(output.contains("Title[31m"));
+        });
     }
 }

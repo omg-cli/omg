@@ -17,11 +17,51 @@ use dialoguer::{Confirm, Select};
 #[cfg(feature = "arch")]
 use crate::package_managers::get_system_status;
 
-// Const slices for completion - avoids allocation on every call
-const TOOL_COMMANDS: &[&str] = &["install", "list", "remove", "update", "search", "registry"];
-const ENV_COMMANDS: &[&str] = &["export", "plan", "capture", "check", "share", "sync"];
-const NEW_TEMPLATES: &[&str] = &["rust", "react", "node", "python", "go"];
-const SHELL_COMPLETIONS: &[&str] = &["bash", "zsh", "fish", "powershell", "elvish"];
+fn subcommand_names(parent: &str) -> Vec<String> {
+    use clap::CommandFactory as _;
+
+    crate::cli::Cli::command()
+        .find_subcommand(parent)
+        .map(|command| {
+            command
+                .get_subcommands()
+                .filter(|subcommand| !subcommand.is_hide_set())
+                .map(|subcommand| subcommand.get_name().to_string())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn value_enum_names<T: clap::ValueEnum>() -> Vec<String> {
+    T::value_variants()
+        .iter()
+        .filter_map(|variant| {
+            variant
+                .to_possible_value()
+                .map(|value| value.get_name().to_string())
+        })
+        .collect()
+}
+
+fn tool_command_names() -> &'static [String] {
+    static NAMES: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    NAMES.get_or_init(|| subcommand_names("tool"))
+}
+
+fn env_command_names() -> &'static [String] {
+    static NAMES: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    NAMES.get_or_init(|| subcommand_names("env"))
+}
+
+fn new_template_names() -> &'static [String] {
+    static NAMES: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    NAMES.get_or_init(value_enum_names::<crate::cli::args::ProjectStack>)
+}
+
+fn shell_completion_names() -> &'static [String] {
+    static NAMES: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    NAMES.get_or_init(value_enum_names::<crate::cli::ShellKind>)
+}
 
 /// Convert runtime internal name to human-readable display label.
 ///
@@ -73,12 +113,12 @@ pub async fn complete(_shell: &str, current: &str, last: &str, full: Option<&str
             results.truncate(limit);
             results
         }
-        "use" | "sy" | "ls" | "list" | "which" => complete_runtime_names(&engine, current),
-        "tool" => complete_static_candidates(&engine, current, TOOL_COMMANDS),
-        "env" => complete_static_candidates(&engine, current, ENV_COMMANDS),
+        "use" | "ls" | "list" | "which" => complete_runtime_names(&engine, current),
+        "tool" => complete_static_candidates(&engine, current, tool_command_names()),
+        "env" => complete_static_candidates(&engine, current, env_command_names()),
         "run" => complete_task_names(&engine, current)?,
-        "new" | "create" => complete_static_candidates(&engine, current, NEW_TEMPLATES),
-        "completions" => complete_static_candidates(&engine, current, SHELL_COMPLETIONS),
+        "new" | "create" => complete_static_candidates(&engine, current, new_template_names()),
+        "completions" => complete_static_candidates(&engine, current, shell_completion_names()),
         _ => {
             let mut results = complete_fallback(&engine, current, last, in_tool, in_env)?;
             results.truncate(limit);
@@ -181,7 +221,7 @@ pub(crate) async fn available_package_names() -> Result<Vec<String>> {
         let mut names = names;
         if let Some(aur_names) = aur_names {
             names.extend(aur_names);
-            names.sort();
+            names.sort_unstable();
             names.dedup();
         }
         names
@@ -355,12 +395,9 @@ fn complete_runtime_names(
 fn complete_static_candidates(
     engine: &crate::core::completion::CompletionEngine,
     current: &str,
-    candidates: &[&str],
+    candidates: &[String],
 ) -> Vec<String> {
-    engine.fuzzy_match(
-        current,
-        candidates.iter().map(ToString::to_string).collect(),
-    )
+    engine.fuzzy_match(current, candidates.to_vec())
 }
 
 /// Complete task runner task names
@@ -399,13 +436,21 @@ fn complete_fallback(
 
     // Fallback to tool/env subcommands if in those contexts.
     if in_env {
-        return Ok(complete_static_candidates(engine, current, ENV_COMMANDS));
+        return Ok(complete_static_candidates(
+            engine,
+            current,
+            env_command_names(),
+        ));
     }
     if in_tool && last == "update" {
         return complete_installed_tools(engine, current, true);
     }
     if in_tool {
-        return Ok(complete_static_candidates(engine, current, TOOL_COMMANDS));
+        return Ok(complete_static_candidates(
+            engine,
+            current,
+            tool_command_names(),
+        ));
     }
 
     Ok(Vec::new())
@@ -1029,6 +1074,8 @@ pub fn history(
     let to_date = to.map(parse_date).transpose()?;
     let search_lower = search.map(str::to_lowercase);
 
+    let tz = (from_date.is_some() || to_date.is_some()).then(jiff::tz::TimeZone::system);
+
     // Filter entries
     let filtered: Vec<_> = entries
         .iter()
@@ -1053,21 +1100,16 @@ pub fn history(
             }
 
             // Filter by date range
-            if let Some(ref from_d) = from_date {
-                let entry_date = entry
-                    .timestamp
-                    .to_zoned(jiff::tz::TimeZone::system())
-                    .date();
-                if entry_date < *from_d {
+            if let Some(ref tz) = tz {
+                let entry_date = entry.timestamp.to_zoned(tz.clone()).date();
+                if let Some(ref from_d) = from_date
+                    && entry_date < *from_d
+                {
                     return false;
                 }
-            }
-            if let Some(ref to_d) = to_date {
-                let entry_date = entry
-                    .timestamp
-                    .to_zoned(jiff::tz::TimeZone::system())
-                    .date();
-                if entry_date > *to_d {
+                if let Some(ref to_d) = to_date
+                    && entry_date > *to_d
+                {
                     return false;
                 }
             }
@@ -1420,6 +1462,71 @@ fn ensure_arch_rollback_backend(backend: crate::package_managers::Backend) -> Re
     Ok(())
 }
 
+fn select_rollback_target_with<'a>(
+    entries: &'a [crate::core::history::Transaction],
+    id: Option<&str>,
+    attended: bool,
+    yes: bool,
+    select_interactive: impl FnOnce(&[crate::core::history::Transaction]) -> Result<usize>,
+) -> Result<&'a crate::core::history::Transaction> {
+    if let Some(target_id) = id {
+        return history_entry_by_prefix(entries, target_id);
+    }
+    if !attended || yes {
+        validate_rollback_consent(attended, yes)?;
+        return entries
+            .last()
+            .ok_or_else(|| anyhow::anyhow!("No history entries available for rollback"));
+    }
+    if entries.is_empty() {
+        anyhow::bail!("No history entries available for rollback");
+    }
+    let selection = select_interactive(entries)?;
+    entries
+        .len()
+        .checked_sub(1 + selection)
+        .and_then(|index| entries.get(index))
+        .ok_or_else(|| anyhow::anyhow!("Invalid selection"))
+}
+
+#[cfg(any(feature = "arch", feature = "debian"))]
+fn record_rollback_changes(
+    history_mgr: &crate::core::history::HistoryManager,
+    restored: &[(String, String)],
+    source: &str,
+    result: Result<()>,
+) -> Result<()> {
+    let changes = restored
+        .iter()
+        .map(|(name, version)| crate::core::history::PackageChange {
+            architecture: None,
+            name: name.clone(),
+            old_version: None,
+            new_version: Some(version.clone()),
+            source: source.to_string(),
+        })
+        .collect();
+    history_mgr.finish_operation(
+        crate::core::history::TransactionType::Install,
+        changes,
+        result,
+    )?;
+    Ok(())
+}
+
+#[cfg(any(feature = "arch", test))]
+fn format_aur_rollback_failure(official_restored: usize, aur_failed: usize) -> String {
+    if official_restored == 0 {
+        format!(
+            "{aur_failed} AUR package(s) could not be downgraded automatically (see messages above)"
+        )
+    } else {
+        format!(
+            "{official_restored} official package(s) restored; {aur_failed} AUR package(s) could not be downgraded automatically (see messages above)"
+        )
+    }
+}
+
 #[allow(
     clippy::unused_async,
     reason = "feature-gated implementations await while fallback builds do not"
@@ -1448,29 +1555,19 @@ async fn rollback_with_aur_rebuild(
 
     let history_mgr = crate::core::history::HistoryManager::new()?;
     let entries = history_mgr.load()?;
+    let attended = console::user_attended();
 
-    let target = if let Some(target_id) = id {
-        history_entry_by_prefix(&entries, &target_id)?
-    } else {
-        // Interactive selection
-        if entries.is_empty() {
-            anyhow::bail!("No history entries available for rollback");
-        }
-
+    let target = select_rollback_target_with(&entries, id.as_deref(), attended, yes, |entries| {
         ui::print_header("OMG", "Rollback Transaction");
         ui::print_spacer();
 
-        let options = rollback_options(&entries);
+        let options = rollback_options(entries);
 
-        let selection = Select::with_theme(&ui::prompt_theme())
+        Ok(Select::with_theme(&ui::prompt_theme())
             .items(&options)
             .default(0)
-            .interact()?;
-
-        entries
-            .get(entries.len() - 1 - selection)
-            .ok_or_else(|| anyhow::anyhow!("Invalid selection"))?
-    };
+            .interact()?)
+    })?;
 
     println!(
         "\n{} Rolling back to state from {} [{}]",
@@ -1481,7 +1578,6 @@ async fn rollback_with_aur_rebuild(
 
     let action = rollback_action(target)?;
 
-    let attended = console::user_attended();
     if !yes
         && attended
         && !Confirm::with_theme(&ui::prompt_theme())
@@ -1531,21 +1627,7 @@ async fn rollback_with_aur_rebuild(
                     let apt = crate::package_managers::AptPackageManager::new();
                     use crate::package_managers::PackageManager as _;
                     let result = apt.install(&to_install).await;
-                    let changes = packages
-                        .iter()
-                        .map(|(name, version)| crate::core::history::PackageChange {
-                            architecture: None,
-                            name: name.clone(),
-                            old_version: None,
-                            new_version: Some(version.clone()),
-                            source: "rollback".to_string(),
-                        })
-                        .collect();
-                    crate::core::history::HistoryManager::new()?.finish_operation(
-                        crate::core::history::TransactionType::Install,
-                        changes,
-                        result,
-                    )?;
+                    record_rollback_changes(&history_mgr, &packages, "rollback", result)?;
                     println!("{}", style::success("✓ Rollback completed successfully"));
                     return Ok(());
                 }
@@ -1581,21 +1663,7 @@ async fn rollback_with_aur_rebuild(
                     cached_packages.len()
                 );
                 let result = restore_arch_cached_packages(backend, &cached_packages).await;
-                let changes = packages
-                    .iter()
-                    .map(|(name, version)| crate::core::history::PackageChange {
-                        architecture: None,
-                        name: name.clone(),
-                        old_version: None,
-                        new_version: Some(version.clone()),
-                        source: "rollback".to_string(),
-                    })
-                    .collect();
-                crate::core::history::HistoryManager::new()?.finish_operation(
-                    crate::core::history::TransactionType::Install,
-                    changes,
-                    result,
-                )?;
+                record_rollback_changes(&history_mgr, &packages, "rollback", result)?;
             }
 
             #[cfg(not(feature = "arch"))]
@@ -1642,27 +1710,12 @@ async fn rollback_with_aur_rebuild(
                     }
                 }
                 if !restored.is_empty() {
-                    let changes = restored
-                        .iter()
-                        .map(|(name, version)| crate::core::history::PackageChange {
-                            architecture: None,
-                            name: name.clone(),
-                            old_version: None,
-                            new_version: Some(version.clone()),
-                            source: "rollback-aur".to_string(),
-                        })
-                        .collect();
-                    crate::core::history::HistoryManager::new()?.finish_operation(
-                        crate::core::history::TransactionType::Install,
-                        changes,
-                        Ok(()),
-                    )?;
+                    record_rollback_changes(&history_mgr, &restored, "rollback-aur", Ok(()))?;
                 }
                 if !failed.is_empty() {
                     anyhow::bail!(
-                        "{} official package(s) restored; {} AUR package(s) could not be downgraded automatically (see messages above)",
-                        packages.len(),
-                        failed.len()
+                        "{}",
+                        format_aur_rollback_failure(packages.len(), failed.len())
                     );
                 }
             }
@@ -2078,10 +2131,10 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn runtime_selection_alias_completes_the_same_names() {
+    fn sync_alias_does_not_complete_runtime_names() {
         let runtimes = emitted_completion_words("use");
         assert!(runtimes.iter().any(|runtime| runtime == "node"));
-        assert_eq!(emitted_completion_words("sy"), runtimes);
+        assert!(emitted_completion_words("sy").is_empty());
     }
 
     #[cfg(all(unix, debug_assertions))]
@@ -2144,8 +2197,20 @@ mod tests {
     #[test]
     fn tool_subcommand_completion_matches_the_command_enum() {
         assert_eq!(
-            TOOL_COMMANDS,
+            tool_command_names(),
             &["install", "list", "remove", "update", "search", "registry"]
+        );
+        assert_eq!(
+            env_command_names(),
+            &["export", "plan", "capture", "check", "share", "sync"]
+        );
+        assert_eq!(
+            new_template_names(),
+            &["rust", "react", "node", "python", "go"]
+        );
+        assert_eq!(
+            shell_completion_names(),
+            &["bash", "zsh", "fish", "powershell", "elvish"]
         );
 
         #[cfg(unix)]
@@ -2291,6 +2356,10 @@ mod tests {
             error
                 .to_string()
                 .contains("1 AUR package(s) could not be downgraded")
+        );
+        assert!(
+            !error.to_string().contains("0 official package(s) restored"),
+            "AUR-only failure must not report 0 official packages restored: {error}"
         );
         let entries = history.load()?;
         assert_eq!(entries.len(), 2);
@@ -2612,17 +2681,94 @@ mod tests {
         assert!(!options[0].contains('\x1b'));
     }
 
+    #[test]
+    fn select_rollback_target_respects_non_interactive_consent_and_most_recent_default()
+    -> Result<()> {
+        let mut older = transaction(
+            crate::core::history::TransactionType::Update,
+            "core",
+            Some("1.0-1"),
+            true,
+        );
+        older.id = "aaaa1111".to_string();
+        let mut latest = transaction(
+            crate::core::history::TransactionType::Update,
+            "core",
+            Some("2.0-1"),
+            true,
+        );
+        latest.id = "bbbb2222".to_string();
+        let entries = [older, latest];
+
+        let consent_err = select_rollback_target_with(&entries, None, false, false, |_| {
+            panic!("non-interactive rollback must not open an interactive selector")
+        })
+        .expect_err("unattended rollback without --yes must fail before prompting");
+        assert!(consent_err.to_string().contains("requires --yes"));
+
+        let chosen = select_rollback_target_with(&entries, None, false, true, |_| {
+            panic!("--yes rollback must not open an interactive selector")
+        })?;
+        assert_eq!(chosen.id, "bbbb2222");
+
+        let chosen_attended_yes = select_rollback_target_with(&entries, None, true, true, |_| {
+            panic!("attended --yes rollback must select most recent without prompting")
+        })?;
+        assert_eq!(chosen_attended_yes.id, "bbbb2222");
+
+        let chosen_interactive =
+            select_rollback_target_with(&entries, None, true, false, |_| Ok(1))?;
+        assert_eq!(chosen_interactive.id, "aaaa1111");
+
+        let invalid_selection = select_rollback_target_with(&entries, None, true, false, |_| Ok(5))
+            .expect_err("out-of-range selection must fail");
+        assert!(invalid_selection.to_string().contains("Invalid selection"));
+
+        let chosen_by_id =
+            select_rollback_target_with(&entries, Some("aaaa"), false, false, |_| {
+                panic!("explicit transaction ID must not open an interactive selector")
+            })?;
+        assert_eq!(chosen_by_id.id, "aaaa1111");
+
+        let empty_err = select_rollback_target_with(&[], None, false, true, |_| Ok(0))
+            .expect_err("empty history must fail");
+        assert!(empty_err.to_string().contains("No history entries"));
+
+        let empty_interactive_err = select_rollback_target_with(&[], None, true, false, |_| Ok(0))
+            .expect_err("empty interactive history must fail");
+        assert!(
+            empty_interactive_err
+                .to_string()
+                .contains("No history entries")
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn format_aur_rollback_failure_omits_zero_official_prefix() {
+        let aur_only = format_aur_rollback_failure(0, 2);
+        assert!(aur_only.starts_with("2 AUR package(s) could not be downgraded"));
+        assert!(!aur_only.contains("official"));
+
+        let mixed = format_aur_rollback_failure(3, 1);
+        assert!(mixed.starts_with("3 official package(s) restored; 1 AUR package(s)"));
+    }
+
     #[cfg(feature = "arch")]
     #[tokio::test]
-    #[serial_test::serial]
     async fn install_arch_rollback_packages_accepts_empty_slice() {
         restore_arch_cached_packages(crate::package_managers::Backend::Arch, &[])
             .await
             .expect("empty rollback package list succeeds");
         let client = crate::package_managers::AurClient::new().expect("aur client");
-        let err = temp_env::with_var("OMG_TEST_MODE", Some("1"), || {
-            futures::executor::block_on(default_aur_rebuild(&client, "pkg", "1.0"))
-        })
+        let err = default_aur_rebuild_with(
+            &client,
+            crate::package_managers::Backend::Mock,
+            "pkg",
+            "1.0",
+        )
+        .await
         .expect_err("mock backend must refuse arch AUR rollback");
         assert!(err.to_string().contains("Cannot restore Arch packages"));
         let err = default_aur_rebuild_with(
@@ -2634,31 +2780,6 @@ mod tests {
         .await
         .expect_err("invalid package name fails downgrade_from_history");
         assert!(!err.to_string().is_empty());
-
-        let hist_dir = tempfile::tempdir().expect("hist dir");
-        let hist_path = hist_dir.path().join("history.json");
-        let mgr = crate::core::history::HistoryManager::new_in(hist_path).expect("history mgr");
-        mgr.finish_operation(
-            crate::core::history::TransactionType::Install,
-            vec![crate::core::history::PackageChange {
-                architecture: None,
-                name: "vim".into(),
-                old_version: None,
-                new_version: Some("1.0".into()),
-                source: "extra".into(),
-            }],
-            Ok(()),
-        )
-        .expect("record install");
-        temp_env::with_vars(
-            [
-                ("OMG_TEST_MODE", Some(std::ffi::OsStr::new("1"))),
-                ("OMG_DATA_DIR", Some(hist_dir.path().as_os_str())),
-            ],
-            || {
-                let _ = futures::executor::block_on(rollback(None, false));
-            },
-        );
     }
 
     #[cfg(unix)]
@@ -2705,9 +2826,6 @@ mod tests {
                 daemon_at(&sock_path, false).expect("daemon reports already running");
             },
         );
-        temp_env::with_var("OMG_DISABLE_DAEMON", Some("1"), || {
-            let _ = daemon(false);
-        });
         server.join().expect("server thread");
     }
 }

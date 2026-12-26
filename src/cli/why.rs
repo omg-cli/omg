@@ -12,7 +12,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 ))]
 use crate::cli::tea::Cmd;
 
-#[cfg(feature = "arch")]
+#[cfg(any(feature = "arch", feature = "debian", feature = "debian-pure"))]
 const REVERSE_DEPENDENCY_DISPLAY_LIMIT: usize = 20;
 
 /// Explain why a package is installed
@@ -28,15 +28,7 @@ const REVERSE_DEPENDENCY_DISPLAY_LIMIT: usize = 20;
     )
 )]
 pub async fn run(package: &str, reverse: bool) -> Result<()> {
-    let backend = crate::package_managers::resolve_backend()?;
-    anyhow::ensure!(
-        backend != crate::package_managers::Backend::MacOS,
-        "Package dependency analysis is not implemented for Homebrew"
-    );
-    anyhow::ensure!(
-        backend != crate::package_managers::Backend::Mock,
-        "Package dependency analysis is not implemented for the mock backend"
-    );
+    let backend = crate::cli::size::resolve_analysis_backend("Package dependency analysis")?;
     #[cfg(feature = "fedora")]
     if backend == crate::package_managers::Backend::Fedora {
         crate::cli::tea::run_report(show_reason_fedora(package, reverse).await?)?;
@@ -56,21 +48,18 @@ pub async fn run(package: &str, reverse: bool) -> Result<()> {
     }
 
     #[cfg(feature = "arch")]
-    {
+    if backend == crate::package_managers::Backend::Arch {
         let cmd = if reverse {
             show_reverse_deps(package)?
         } else {
             show_dependency_chain(package)?
         };
         crate::cli::tea::run_report(cmd)?;
-        Ok(())
+        return Ok(());
     }
 
-    #[cfg(not(feature = "arch"))]
-    {
-        let _ = reverse;
-        anyhow::bail!("Package dependency analysis requires a supported package backend")
-    }
+    let _ = (backend, reverse);
+    anyhow::bail!("Package dependency analysis requires a supported package backend")
 }
 
 #[cfg(feature = "fedora")]
@@ -144,20 +133,18 @@ fn show_dependency_chain(package: &str) -> Result<Cmd<()>> {
     let localdb = handle.localdb();
 
     // Check if package is installed
-    match localdb.pkg(package) {
-        Ok(pkg) => Ok(show_dependency_chain_for_pkg(&handle, pkg, package)),
-        Err(alpm::Error::PkgNotFound) => Ok(not_installed(package)),
-        Err(error) => Err(anyhow::anyhow!(
-            "Failed to look up '{package}' in the local database: {error}"
-        )),
-    }
+    let Some(pkg) = map_local_pkg_lookup(localdb.pkg(package), package)? else {
+        return Ok(not_installed(package));
+    };
+    Ok(show_dependency_chain_for_pkg(&handle, pkg, package))
 }
 
-#[cfg(feature = "arch")]
+#[cfg(any(feature = "arch", feature = "debian", feature = "debian-pure"))]
 fn not_installed(package: &str) -> Cmd<()> {
     use crate::cli::components::Components;
+    let safe_package = crate::cli::style::sanitize_terminal_text(package);
     Components::error_with_suggestion(
-        format!("Package '{package}' is not installed"),
+        format!("Package '{safe_package}' is not installed"),
         "Try 'omg search' to find available packages",
     )
 }
@@ -300,37 +287,75 @@ fn optional_dependency_report(mut users: Vec<String>) -> Option<Cmd<()>> {
 }
 
 #[cfg(feature = "arch")]
+fn build_reverse_dep_graph(localdb: &alpm::Db) -> (HashMap<&str, Vec<&str>>, HashMap<&str, bool>) {
+    let pkgs = localdb.pkgs();
+    let pkg_count = pkgs.len();
+    let mut providers: HashMap<&str, Vec<&str>> = HashMap::with_capacity(pkg_count);
+    let mut explicit_map: HashMap<&str, bool> = HashMap::with_capacity(pkg_count);
+
+    for pkg in pkgs {
+        let name = pkg.name();
+        explicit_map.insert(name, matches!(pkg.reason(), alpm::PackageReason::Explicit));
+        providers.entry(name).or_default().push(name);
+        for prov in pkg.provides() {
+            let prov_name = prov.name();
+            if prov_name != name {
+                providers.entry(prov_name).or_default().push(name);
+            }
+        }
+    }
+
+    let mut rev_deps: HashMap<&str, Vec<&str>> = HashMap::with_capacity(pkg_count);
+    for pkg in localdb.pkgs() {
+        let owner = pkg.name();
+        for dep in pkg.depends() {
+            if let Some(satisfying) = providers.get(dep.name()) {
+                for &provider in satisfying {
+                    if provider != owner {
+                        rev_deps.entry(provider).or_default().push(owner);
+                    }
+                }
+            }
+        }
+    }
+
+    (rev_deps, explicit_map)
+}
+
+#[cfg(feature = "arch")]
 fn build_dependency_path(handle: &alpm::Alpm, target: &str) -> Option<Vec<(String, String)>> {
-    // BFS upward through reverse dependencies until we reach an explicitly
-    // installed root package (or fall back to the furthest discovered root).
+    // Build reverse-dependency adjacency in a single O(N + E) pass, then BFS
+    // upward until we reach an explicitly installed root (or fall back to the
+    // furthest discovered root).
     let localdb = handle.localdb();
-    let mut visited = HashSet::new();
-    let mut queue = VecDeque::new();
+    let target_name = localdb.pkg(target).ok()?.name();
+    let (rev_deps, explicit_map) = build_reverse_dep_graph(localdb);
+
+    let mut visited: HashSet<&str> = HashSet::new();
+    let mut queue: VecDeque<&str> = VecDeque::new();
     // child_of[dependent] = dependency closer to `target`
-    let mut child_of: HashMap<String, String> = HashMap::new();
+    let mut child_of: HashMap<&str, &str> = HashMap::new();
 
-    visited.insert(target.to_string());
-    queue.push_back(target.to_string());
+    visited.insert(target_name);
+    queue.push_back(target_name);
 
-    let mut chosen_root: Option<String> = None;
-    let mut fallback_root: Option<String> = None;
+    let mut chosen_root: Option<&str> = None;
+    let mut fallback_root: Option<&str> = None;
 
     while let Some(current) = queue.pop_front() {
-        let rev_deps = crate::cli::local_reverse_deps(handle, &current);
-        for parent in rev_deps {
-            if !visited.insert(parent.clone()) {
+        let Some(parents) = rev_deps.get(current) else {
+            continue;
+        };
+        for &parent in parents {
+            if !visited.insert(parent) {
                 continue;
             }
-            child_of.insert(parent.clone(), current.clone());
-            let is_explicit = localdb
-                .pkg(parent.as_bytes())
-                .ok()
-                .is_some_and(|pkg| matches!(pkg.reason(), alpm::PackageReason::Explicit));
-            if is_explicit {
+            child_of.insert(parent, current);
+            if explicit_map.get(parent).copied().unwrap_or(false) {
                 chosen_root = Some(parent);
                 break;
             }
-            fallback_root = Some(parent.clone());
+            fallback_root = Some(parent);
             queue.push_back(parent);
         }
         if chosen_root.is_some() {
@@ -339,25 +364,21 @@ fn build_dependency_path(handle: &alpm::Alpm, target: &str) -> Option<Vec<(Strin
     }
 
     let root = chosen_root.or(fallback_root)?;
-    let mut path = vec![root.clone()];
-    let mut cursor = root.as_str();
-    while let Some(next) = child_of.get(cursor) {
-        path.push(next.clone());
-        cursor = next.as_str();
-        if cursor == target {
+    let mut path = vec![root];
+    let mut cursor = root;
+    while let Some(&next) = child_of.get(cursor) {
+        path.push(next);
+        cursor = next;
+        if cursor == target_name {
             break;
         }
     }
 
     let mut result = Vec::with_capacity(path.len());
-    for (i, p) in path.iter().enumerate() {
+    for (i, &p) in path.iter().enumerate() {
         let role = if i == path.len() - 1 {
             "target package"
-        } else if localdb
-            .pkg(p.as_bytes())
-            .ok()
-            .is_some_and(|pkg| matches!(pkg.reason(), alpm::PackageReason::Explicit))
-        {
+        } else if explicit_map.get(p).copied().unwrap_or(false) {
             "explicit"
         } else {
             "dependency"
@@ -472,25 +493,26 @@ fn show_reverse_deps_in(handle: &alpm::Alpm, package: &str) -> Result<Cmd<()>> {
 }
 
 #[cfg(any(feature = "debian", feature = "debian-pure"))]
-fn show_deps_debian(package: &str) -> Cmd<()> {
-    use crate::cli::components::Components;
-    use crate::package_managers::debian_db;
-
-    let safe_package = crate::cli::style::sanitize_terminal_text(package);
-    let (deps, _) = match debian_db::lookup_package_dependencies(package) {
-        Ok(Some(edges)) => edges,
-        Ok(None) => {
-            return Components::error_with_suggestion(
-                format!("Package '{safe_package}' is not installed"),
-                "Try 'omg search' to find available packages",
-            );
-        }
+fn lookup_debian_edges(package: &str) -> std::result::Result<(Vec<String>, Vec<String>), Cmd<()>> {
+    match crate::package_managers::debian_db::lookup_package_dependencies(package) {
+        Ok(Some(edges)) => Ok(edges),
+        Ok(None) => Err(not_installed(package)),
         Err(err) => {
-            return Cmd::error(format!(
+            let safe_package = crate::cli::style::sanitize_terminal_text(package);
+            Err(Cmd::error(format!(
                 "Failed to read Debian package database for '{safe_package}': {}",
                 crate::cli::style::sanitize_terminal_text(&err.to_string())
-            ));
+            )))
         }
+    }
+}
+
+#[cfg(any(feature = "debian", feature = "debian-pure"))]
+fn show_deps_debian(package: &str) -> Cmd<()> {
+    let safe_package = crate::cli::style::sanitize_terminal_text(package);
+    let (deps, _) = match lookup_debian_edges(package) {
+        Ok(edges) => edges,
+        Err(cmd) => return cmd,
     };
 
     if deps.is_empty() {
@@ -513,26 +535,8 @@ fn show_deps_debian(package: &str) -> Cmd<()> {
 }
 
 #[cfg(any(feature = "debian", feature = "debian-pure"))]
-fn show_reverse_deps_debian(package: &str) -> Cmd<()> {
+fn render_reverse_deps_debian(safe_package: String, deps: Vec<String>) -> Cmd<()> {
     use crate::cli::components::Components;
-    use crate::package_managers::debian_db;
-
-    let safe_package = crate::cli::style::sanitize_terminal_text(package);
-    let (_, deps) = match debian_db::lookup_package_dependencies(package) {
-        Ok(Some(edges)) => edges,
-        Ok(None) => {
-            return Components::error_with_suggestion(
-                format!("Package '{safe_package}' is not installed"),
-                "Try 'omg search' to find available packages",
-            );
-        }
-        Err(err) => {
-            return Cmd::error(format!(
-                "Failed to read Debian package database for '{safe_package}': {}",
-                crate::cli::style::sanitize_terminal_text(&err.to_string())
-            ));
-        }
-    };
 
     if deps.is_empty() {
         return Cmd::batch(vec![
@@ -545,19 +549,33 @@ fn show_reverse_deps_debian(package: &str) -> Cmd<()> {
         ]);
     }
 
+    let safe_deps: Vec<String> = deps
+        .into_iter()
+        .map(|d| crate::cli::style::sanitize_terminal_text(&d))
+        .collect();
     Cmd::batch(vec![
         Cmd::header(
             "Reverse Dependencies",
             format!("packages that depend on {safe_package}"),
         ),
         Cmd::spacer(),
-        Components::kv_list(
-            Some(format!("Dependents ({})", deps.len())),
-            deps.into_iter()
-                .map(|d| (crate::cli::style::sanitize_terminal_text(&d), String::new()))
-                .collect(),
+        Components::limited_card(
+            format!("Dependents ({})", safe_deps.len()),
+            safe_deps,
+            REVERSE_DEPENDENCY_DISPLAY_LIMIT,
         ),
     ])
+}
+
+#[cfg(any(feature = "debian", feature = "debian-pure"))]
+fn show_reverse_deps_debian(package: &str) -> Cmd<()> {
+    let safe_package = crate::cli::style::sanitize_terminal_text(package);
+    let (_, deps) = match lookup_debian_edges(package) {
+        Ok(edges) => edges,
+        Err(cmd) => return cmd,
+    };
+
+    render_reverse_deps_debian(safe_package, deps)
 }
 
 #[cfg(all(test, feature = "arch"))]
@@ -610,6 +628,9 @@ fn arch_dependency_path_and_reverse_deps_cover_diamond_optional_and_errors() {
     // Optional dependency package -> exercises optional_report in both chain & reverse_deps.
     write_pkg("optlib", 1, "");
     write_pkg("player", 0, "%OPTDEPENDS%\noptlib: codec\n\n");
+    // Virtual provider with an explicit consumer -> exercises provides + explicit root.
+    write_pkg("virt-impl", 1, "%PROVIDES%\nvirt-api=1\n\n");
+    write_pkg("app", 0, "%DEPENDS%\nvirt-api\n\n");
 
     let handle = alpm::Alpm::new(
         dir.path().to_string_lossy().into_owned(),
@@ -620,6 +641,12 @@ fn arch_dependency_path_and_reverse_deps_cover_diamond_optional_and_errors() {
     let path = build_dependency_path(&handle, "leaf").expect("dependency path");
     assert!(path.iter().any(|(_, role)| role == "dependency"));
 
+    let virt_path = build_dependency_path(&handle, "virt-impl").expect("virtual provider path");
+    assert_eq!(virt_path.len(), 2);
+    assert_eq!(virt_path[0].1, "explicit");
+    assert_eq!(virt_path[1].1, "target package");
+    assert!(build_dependency_path(&handle, "does-not-exist").is_none());
+
     let opt_pkg = handle.localdb().pkg("optlib").expect("optlib pkg");
     let _chain = show_dependency_chain_for_pkg(&handle, opt_pkg, "optlib");
     let _rev_opt = show_reverse_deps_in(&handle, "optlib").expect("optlib reverse deps");
@@ -628,6 +655,39 @@ fn arch_dependency_path_and_reverse_deps_cover_diamond_optional_and_errors() {
         map_local_pkg_lookup(Err(alpm::Error::WrongArgs), "broken").expect_err("alpm error");
     let _dep_err =
         lookup_dependent_reason(handle.localdb(), "missing-dep".to_string()).expect_err("missing");
+}
+
+#[cfg(all(
+    test,
+    any(feature = "arch", feature = "debian", feature = "debian-pure")
+))]
+#[test]
+fn not_installed_sanitizes_terminal_escapes() {
+    use crate::cli::tea::View;
+    let cmd = not_installed("pkg\u{1b}[31m");
+    let Cmd::Batch(items) = cmd else {
+        panic!("expected batch command");
+    };
+    let has_sanitized = items.iter().any(|item| match item {
+        Cmd::View(View::Error(msg)) => !msg.contains('\u{1b}') && msg.contains("pkg"),
+        _ => false,
+    });
+    assert!(has_sanitized, "not_installed must sanitize package name");
+}
+
+#[cfg(all(test, any(feature = "debian", feature = "debian-pure")))]
+#[test]
+fn debian_reverse_deps_limits_display_rows() {
+    use crate::cli::tea::View;
+    let deps: Vec<String> = (0..25).map(|i| format!("dep-{i}")).collect();
+    let Cmd::Batch(items) = render_reverse_deps_debian("libc6".to_string(), deps) else {
+        panic!("expected batch command");
+    };
+    let card_rows = items.iter().find_map(|item| match item {
+        Cmd::View(View::Card(title, rows)) if title == "Dependents (25)" => Some(rows.len()),
+        _ => None,
+    });
+    assert_eq!(card_rows, Some(REVERSE_DEPENDENCY_DISPLAY_LIMIT));
 }
 
 #[cfg(all(
@@ -664,29 +724,9 @@ mod tests {
         let error = run("tree", false)
             .await
             .expect_err("why requires a backend");
-        use crate::core::env::distro::Distro;
-        let expected = match crate::core::env::distro::detect_distro() {
-            Distro::MacOS => "Package dependency analysis is not implemented for Homebrew",
-            Distro::Arch => {
-                "This omg binary lacks the arch package backend required by Arch. Install the matching distro build, or rebuild with --no-default-features --features arch,pgp,license"
-            }
-            Distro::Debian => {
-                "This omg binary lacks the debian package backend required by Debian. Install the matching distro build, or rebuild with --no-default-features --features debian,pgp,license"
-            }
-            Distro::Ubuntu => {
-                "This omg binary lacks the debian package backend required by Ubuntu. Install the matching distro build, or rebuild with --no-default-features --features debian,pgp,license"
-            }
-            Distro::Fedora => {
-                "This omg binary lacks the fedora package backend required by Fedora. Install the matching distro build, or rebuild with --no-default-features --features fedora,pgp,license"
-            }
-            Distro::Unknown => {
-                "Unsupported Linux distribution: no live package backend can be selected"
-            }
-        };
-        assert_eq!(
-            error.to_string(),
-            expected,
-            "selected backend must fail with its own unsupported-operation cause: {error}"
+        crate::cli::size::assert_without_backend_error(
+            &error,
+            "Package dependency analysis is not implemented for Homebrew",
         );
     }
 }

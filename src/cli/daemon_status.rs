@@ -2,6 +2,8 @@
 //!
 //! Shows detailed daemon information including uptime, metrics, and health.
 
+#[cfg(unix)]
+use anyhow::Context as _;
 use anyhow::Result;
 
 #[cfg(unix)]
@@ -68,12 +70,12 @@ async fn run_at(socket_path: std::path::PathBuf, probe_direct: bool) -> Result<(
     let socket_uid = match socket_owner(&socket_path) {
         Ok(Some(uid)) => uid,
         Err(error) => {
+            let safe_error = style::sanitize_terminal_text(&error.to_string());
             eprintln!(
-                "  {} Cannot inspect daemon socket at {socket_label}: {}",
+                "  {} Cannot inspect daemon socket at {socket_label}: {safe_error}",
                 style::error("✗"),
-                style::sanitize_terminal_text(&error.to_string())
             );
-            return Ok(());
+            anyhow::bail!("Cannot inspect daemon socket at {socket_label}: {safe_error}");
         }
         Ok(None) => {
             println!("  {} Daemon socket not found", style::error("✗"));
@@ -83,7 +85,7 @@ async fn run_at(socket_path: std::path::PathBuf, probe_direct: bool) -> Result<(
                 "  {} Run 'omg daemon' to start the daemon",
                 style::dim("Tip:")
             );
-            return Ok(());
+            anyhow::bail!("Daemon socket not found at {socket_label}");
         }
     };
 
@@ -98,7 +100,7 @@ async fn run_at(socket_path: std::path::PathBuf, probe_direct: bool) -> Result<(
         Err(e) => {
             let current_uid = rustix::process::getuid().as_raw();
             report_connect_failure(&e, socket_uid, current_uid);
-            return Ok(());
+            return Err(e).context("Failed to connect to daemon");
         }
     };
 
@@ -113,11 +115,13 @@ async fn run_at(socket_path: std::path::PathBuf, probe_direct: bool) -> Result<(
                 style::error("✗"),
                 style::sanitize_terminal_text(&e.to_string())
             );
-            return Ok(());
+            return Err(e).context("Daemon not responding");
         }
     }
 
     println!("    Socket: {socket_label}");
+
+    let mut rpc_failed = false;
 
     // Get metrics
     match client.call(Request::Metrics { id: 0 }).await {
@@ -168,9 +172,11 @@ async fn run_at(socket_path: std::path::PathBuf, probe_direct: bool) -> Result<(
             println!("    Bytes sent:         {}", style::dim(&bytes_sent));
         }
         Ok(_) => {
+            rpc_failed = true;
             eprintln!("  {} Unexpected response from daemon", style::warning("⚠"));
         }
         Err(e) => {
+            rpc_failed = true;
             eprintln!(
                 "  {} Failed to get metrics: {}",
                 style::warning("⚠"),
@@ -241,6 +247,7 @@ async fn run_at(socket_path: std::path::PathBuf, probe_direct: bool) -> Result<(
     } else {
         // Metrics failures are reported above; do the same for the
         // package-cache request instead of silently omitting the section.
+        rpc_failed = true;
         eprintln!(
             "  {} Failed to get package cache status from daemon",
             style::warning("⚠")
@@ -248,6 +255,9 @@ async fn run_at(socket_path: std::path::PathBuf, probe_direct: bool) -> Result<(
     }
 
     println!();
+    if rpc_failed {
+        anyhow::bail!("Daemon status query reported one or more RPC failures");
+    }
     Ok(())
 }
 
@@ -307,16 +317,29 @@ mod tests {
         let dir = tempfile::tempdir()?;
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))?;
 
+        // 0. Missing socket -> socket_owner Ok(None) branch must fail
+        let missing = dir.path().join("missing.sock");
+        assert!(
+            run_at(missing, true).await.is_err(),
+            "missing socket must return an error"
+        );
+
         // 1. Regular file at socket path -> socket_owner Err branch
         let reg = dir.path().join("not-a-sock");
         std::fs::write(&reg, b"x")?;
-        run_at(reg, true).await?;
+        assert!(
+            run_at(reg, true).await.is_err(),
+            "non-socket path must return an error"
+        );
 
         // 2. Stale socket (listener dropped) -> connect Err branch + foreign UID warning
         let stale = dir.path().join("stale.sock");
         let stale_listener = std::os::unix::net::UnixListener::bind(&stale)?;
         drop(stale_listener);
-        run_at(stale, true).await?;
+        assert!(
+            run_at(stale, true).await.is_err(),
+            "stale socket must return an error"
+        );
         report_connect_failure(&anyhow::anyhow!("refused"), 99999, 1000);
 
         // 3. Socket closes immediately on ping -> ping Err branch
@@ -326,7 +349,10 @@ mod tests {
             let (stream, _) = drop_listener.accept().await.expect("accept");
             drop(stream);
         });
-        run_at(drop_sock, true).await?;
+        assert!(
+            run_at(drop_sock, true).await.is_err(),
+            "ping failure must return an error"
+        );
         drop_task.await?;
 
         // 4. Ping ok, Metrics returns unexpected Ping variant, Status returns Error
@@ -359,7 +385,10 @@ mod tests {
                     .expect("send");
             }
         });
-        run_at(weird_sock, true).await?;
+        assert!(
+            run_at(weird_sock, true).await.is_err(),
+            "unexpected metrics response and status error must return an error"
+        );
         weird_task.await?;
 
         // 5. Ping ok, Metrics returns Error, Status returns Error
@@ -393,14 +422,17 @@ mod tests {
                     .expect("send");
             }
         });
-        run_at(err_sock, true).await?;
+        assert!(
+            run_at(err_sock, true).await.is_err(),
+            "metrics and status errors must return an error"
+        );
         err_task.await?;
 
-        // 6. Ping ok, Status with orphans > 0 and updates == 0
-        let ok_sock = dir.path().join("ok.sock");
-        let ok_listener = UnixListener::bind(&ok_sock)?;
-        let ok_task = tokio::spawn(async move {
-            let (stream, _) = ok_listener.accept().await.expect("accept");
+        // 6. Ping ok, Metrics returns Error, Status succeeds -> partial failure still returns Err
+        let partial_sock = dir.path().join("partial.sock");
+        let partial_listener = UnixListener::bind(&partial_sock)?;
+        let partial_task = tokio::spawn(async move {
+            let (stream, _) = partial_listener.accept().await.expect("accept");
             let mut framed = Framed::new(stream, LengthDelimitedCodec::new());
             for reply in [
                 Response::Success {
@@ -411,6 +443,52 @@ mod tests {
                     id: 0,
                     code: -1,
                     message: "skip metrics".into(),
+                },
+                Response::Success {
+                    id: 0,
+                    result: ResponseResult::Status(crate::daemon::protocol::StatusResult {
+                        total_packages: 10,
+                        explicit_packages: 5,
+                        orphan_packages: 2,
+                        updates_available: 0,
+                        security_vulnerabilities: 0,
+                        vulnerabilities_scanned: true,
+                        security_unknown_packages: Some(0),
+                        runtime_versions: Vec::new(),
+                    }),
+                },
+            ] {
+                let req_bytes = framed.next().await.expect("frame").expect("bytes");
+                let (_, payload) = split_frame(&req_bytes).expect("split");
+                let _req: Request = bitcode::deserialize(payload).expect("decode");
+                framed
+                    .send(encode_frame(&reply).expect("encode").into())
+                    .await
+                    .expect("send");
+            }
+        });
+        assert!(
+            run_at(partial_sock, true).await.is_err(),
+            "partial RPC failure must return an error"
+        );
+        partial_task.await?;
+
+        // 7. Ping, Metrics, and Status all succeed -> returns Ok(())
+        let ok_sock = dir.path().join("ok.sock");
+        let ok_listener = UnixListener::bind(&ok_sock)?;
+        let ok_task = tokio::spawn(async move {
+            let (stream, _) = ok_listener.accept().await.expect("accept");
+            let mut framed = Framed::new(stream, LengthDelimitedCodec::new());
+            for reply in [
+                Response::Success {
+                    id: 1,
+                    result: ResponseResult::Ping("pong".into()),
+                },
+                Response::Success {
+                    id: 0,
+                    result: ResponseResult::Metrics(
+                        crate::core::metrics::GLOBAL_METRICS.snapshot(),
+                    ),
                 },
                 Response::Success {
                     id: 0,

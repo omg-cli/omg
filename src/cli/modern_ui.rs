@@ -100,25 +100,31 @@ pub struct TerminalQuiesceGuard {
 
 impl Drop for TerminalQuiesceGuard {
     fn drop(&mut self) {
-        let flushed = {
-            let mut state = lock_quiesce_state();
-            state.count = state.count.saturating_sub(1);
-            if state.count == 0 {
-                if output_mode() == OutputMode::Interactive {
-                    progress_registry().set_draw_target(ProgressDrawTarget::stderr());
-                }
-                std::mem::take(&mut state.deferred)
-            } else {
-                Vec::new()
-            }
-        };
+        let mut state = lock_quiesce_state();
+        state.count = state.count.saturating_sub(1);
+        if state.count != 0 {
+            return;
+        }
+        let flushed = std::mem::take(&mut state.deferred);
         for entry in flushed {
             match entry.stream {
                 OutputStream::Stdout => println!("{}", entry.line),
                 OutputStream::Stderr => eprintln!("{}", entry.line),
             }
         }
+        if output_mode() == OutputMode::Interactive {
+            progress_registry().set_draw_target(ProgressDrawTarget::stderr());
+        }
     }
+}
+
+#[cfg(test)]
+pub(crate) fn deferred_snapshot_for_test() -> Vec<(OutputStream, String)> {
+    lock_quiesce_state()
+        .deferred
+        .iter()
+        .map(|entry| (entry.stream, entry.line.clone()))
+        .collect()
 }
 
 fn progress_registry() -> &'static MultiProgress {
@@ -293,11 +299,15 @@ pub fn aur_build_progress(package: &str, log_path: &Path) -> AurBuildProgress {
             Some(progress)
         }
         OutputMode::Verbose => {
-            println!("  Building {package} (verbose output; log: {log_display})");
+            emit_or_defer(format!(
+                "  Building {package} (verbose output; log: {log_display})"
+            ));
             None
         }
         OutputMode::Plain => {
-            println!("  + Building {package} from AUR (log: {log_display})");
+            emit_or_defer(format!(
+                "  + Building {package} from AUR (log: {log_display})"
+            ));
             None
         }
         OutputMode::Quiet => None,
@@ -352,6 +362,8 @@ pub fn modern_spinner(phase: &str, action: &str) -> ProgressBar {
             .tick_chars("⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"),
     );
 
+    let phase = crate::cli::style::sanitize_terminal_text(phase);
+    let action = crate::cli::style::sanitize_terminal_text(action);
     let msg = if crate::cli::style::colors_enabled() {
         format!("{} {}", phase.dimmed(), action)
     } else {
@@ -378,6 +390,8 @@ pub fn print_finished_step(phase: &str, result: &str) {
     if output_mode() == OutputMode::Quiet {
         return;
     }
+    let phase = crate::cli::style::sanitize_terminal_text(phase);
+    let result = crate::cli::style::sanitize_terminal_text(result);
     let message = if crate::cli::style::colors_enabled() {
         format!("{} {} {}", "✓".green().bold(), phase.dimmed(), result)
     } else {
@@ -410,6 +424,8 @@ pub fn print_source_lane(lane: &str, count: usize, elapsed: std::time::Duration)
     if output_mode() == OutputMode::Quiet {
         return;
     }
+    let lane = crate::cli::style::sanitize_terminal_text(lane);
+    let lane = lane.as_str();
     let elapsed_text = format!("{:.2}s", elapsed.as_secs_f64());
     let line = if crate::cli::style::colors_enabled() {
         let palette = crate::cli::chrome::palette();
@@ -454,11 +470,13 @@ pub(crate) fn accent_bar() -> String {
 }
 
 pub(crate) fn phase_header_text(phase: &str, context: &str) -> String {
+    let phase = crate::cli::style::sanitize_terminal_text(phase);
+    let context = crate::cli::style::sanitize_terminal_text(context);
     if crate::cli::style::colors_enabled() {
         format!(
             "\n  {} {}\n    {}",
             accent_bar(),
-            crate::cli::chrome::gradient_text(phase),
+            crate::cli::chrome::gradient_text(&phase),
             context.dimmed()
         )
     } else {
@@ -490,12 +508,13 @@ pub fn print_section(label: &str) {
     if output_mode() == OutputMode::Quiet {
         return;
     }
-    println!();
-    if crate::cli::style::colors_enabled() {
-        println!("  {} {}", accent_bar(), label.bold());
+    let label = crate::cli::style::sanitize_terminal_text(label);
+    let line = if crate::cli::style::colors_enabled() {
+        format!("\n  {} {}", accent_bar(), label.bold())
     } else {
-        println!("  | {label}");
-    }
+        format!("\n  | {label}")
+    };
+    emit_or_defer(line);
 }
 
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -509,36 +528,27 @@ pub fn print_success(msg: &str) {
     }
     let msg = crate::cli::style::sanitize_terminal_multiline(msg);
     let line = if crate::cli::style::colors_enabled() {
-        format!("  {} {}", "✓".green().bold(), msg.bold())
+        format!("\n  {} {}\n", "✓".green().bold(), msg.bold())
     } else {
-        format!("  ✓ {msg}")
+        format!("\n  ✓ {msg}\n")
     };
-    {
-        let mut state = lock_quiesce_state();
-        if state.count > 0 {
-            state.deferred.push(DeferredLine {
-                stream: OutputStream::Stdout,
-                line,
-            });
-            return;
-        }
-    }
-    println!();
-    println!("{line}");
-    println!();
+    emit_or_defer(line);
 }
 
 /// Success with package list
 pub fn print_success_with_packages(msg: &str, packages: &[String]) {
+    use std::fmt::Write as _;
+
     if output_mode() == OutputMode::Quiet {
         return;
     }
     let msg = crate::cli::style::sanitize_terminal_multiline(msg);
-    println!();
+    let mut output = String::new();
+    let _ = writeln!(output);
     if crate::cli::style::colors_enabled() {
-        println!("  {} {}", "✓".green().bold(), msg.bold());
+        let _ = writeln!(output, "  {} {}", "✓".green().bold(), msg.bold());
     } else {
-        println!("  ✓ {msg}");
+        let _ = writeln!(output, "  ✓ {msg}");
     }
 
     // Show up to 10 packages, then summarize
@@ -546,24 +556,29 @@ pub fn print_success_with_packages(msg: &str, packages: &[String]) {
     for pkg in packages.iter().take(show_limit) {
         let pkg = crate::cli::style::sanitize_terminal_text(pkg);
         if crate::cli::style::colors_enabled() {
-            println!("    {} {}", "·".dimmed(), pkg.cyan());
+            let _ = writeln!(output, "    {} {}", "·".dimmed(), pkg.cyan());
         } else {
-            println!("    · {pkg}");
+            let _ = writeln!(output, "    · {pkg}");
         }
     }
 
     if packages.len() > show_limit {
         if crate::cli::style::colors_enabled() {
-            println!(
+            let _ = writeln!(
+                output,
                 "    {} {} more packages",
                 "·".dimmed(),
                 (packages.len() - show_limit).to_string().dimmed()
             );
         } else {
-            println!("    · {} more packages", packages.len() - show_limit);
+            let _ = writeln!(
+                output,
+                "    · {} more packages",
+                packages.len() - show_limit
+            );
         }
     }
-    println!();
+    emit_or_defer(output);
 }
 
 /// Error state - clean X with message (routed to `stderr`).
@@ -608,14 +623,18 @@ pub fn print_info(msg: &str) {
 
 /// Print update summary (pnpm-style)
 pub fn print_update_summary(updates: &[crate::package_managers::types::UpdateInfo]) {
+    use std::fmt::Write as _;
+
     if output_mode() == OutputMode::Quiet {
         return;
     }
-    println!();
+    let mut output = String::new();
+    let _ = writeln!(output);
 
     let total = updates.len();
     if crate::cli::style::colors_enabled() {
-        println!(
+        let _ = writeln!(
+            output,
             "  {} {} {}",
             accent_bar(),
             total.to_string().bold(),
@@ -627,7 +646,8 @@ pub fn print_update_summary(updates: &[crate::package_managers::types::UpdateInf
             .dimmed()
         );
     } else {
-        println!(
+        let _ = writeln!(
+            output,
             "  | {total} {}",
             if total == 1 {
                 "update available"
@@ -637,7 +657,7 @@ pub fn print_update_summary(updates: &[crate::package_managers::types::UpdateInf
         );
     }
 
-    println!();
+    let _ = writeln!(output);
 
     // Group by source
     let official_count = updates
@@ -651,24 +671,29 @@ pub fn print_update_summary(updates: &[crate::package_managers::types::UpdateInf
 
     if official_count > 0 {
         if crate::cli::style::colors_enabled() {
-            println!(
+            let _ = writeln!(
+                output,
                 "    {} official packages",
                 official_count.to_string().cyan()
             );
         } else {
-            println!("    {official_count} official packages");
+            let _ = writeln!(output, "    {official_count} official packages");
         }
     }
 
     if aur_count > 0 {
         if crate::cli::style::colors_enabled() {
-            println!("    {} AUR packages", aur_count.to_string().magenta());
+            let _ = writeln!(
+                output,
+                "    {} AUR packages",
+                aur_count.to_string().magenta()
+            );
         } else {
-            println!("    {aur_count} AUR packages");
+            let _ = writeln!(output, "    {aur_count} AUR packages");
         }
     }
 
-    println!();
+    let _ = writeln!(output);
 
     // Show sample of updates (up to 15), one line each with the source
     // badge inline so long update lists stay scannable.
@@ -690,7 +715,8 @@ pub fn print_update_summary(updates: &[crate::package_managers::types::UpdateInf
                 repo.as_str().dimmed().to_string()
             };
 
-            println!(
+            let _ = writeln!(
+                output,
                 "    {} {} {} {} {}",
                 name.cyan(),
                 old_version.dimmed(),
@@ -699,24 +725,25 @@ pub fn print_update_summary(updates: &[crate::package_managers::types::UpdateInf
                 repo_badge
             );
         } else {
-            println!("    {name} {old_version} → {new_version} ({repo})");
+            let _ = writeln!(output, "    {name} {old_version} → {new_version} ({repo})");
         }
     }
 
     if updates.len() > display_limit {
-        println!();
+        let _ = writeln!(output);
         if crate::cli::style::colors_enabled() {
-            println!(
+            let _ = writeln!(
+                output,
                 "    {} and {} more",
                 "·".dimmed(),
                 (updates.len() - display_limit).to_string().dimmed()
             );
         } else {
-            println!("    · and {} more", updates.len() - display_limit);
+            let _ = writeln!(output, "    · and {} more", updates.len() - display_limit);
         }
     }
 
-    println!();
+    emit_or_defer(output);
 }
 
 /// Print "up to date" status
@@ -724,17 +751,16 @@ pub fn print_up_to_date() {
     if output_mode() == OutputMode::Quiet {
         return;
     }
-    println!();
-    if crate::cli::style::colors_enabled() {
-        println!(
-            "  {} {}",
+    let line = if crate::cli::style::colors_enabled() {
+        format!(
+            "\n  {} {}\n",
             crate::cli::chrome::accent_rail(),
             "System is up to date".green().bold()
-        );
+        )
     } else {
-        println!("  | System is up to date");
-    }
-    println!();
+        "\n  | System is up to date\n".to_string()
+    };
+    emit_or_defer(line);
 }
 
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -770,12 +796,14 @@ pub fn print_aur_build_phase(phase: &str, package: &str) {
     if output_mode() == OutputMode::Quiet {
         return;
     }
+    let phase = crate::cli::style::sanitize_terminal_text(phase);
     let package = crate::cli::style::sanitize_terminal_text(package);
-    if crate::cli::style::colors_enabled() {
-        println!("  {} {} {}", "·".magenta(), phase.dimmed(), package.cyan());
+    let line = if crate::cli::style::colors_enabled() {
+        format!("  {} {} {}", "·".magenta(), phase.dimmed(), package.cyan())
     } else {
-        println!("  · {phase} {package}");
-    }
+        format!("  · {phase} {package}")
+    };
+    emit_or_defer(line);
 }
 
 #[cfg(test)]
@@ -1201,6 +1229,48 @@ pub(crate) mod tests {
             configure_output(0, true);
             print_up_to_date();
             configure_output(0, false);
+        });
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn print_helpers_respect_quiesce_and_sanitize_controls() {
+        temp_env::with_var("NO_COLOR", Some("1"), || {
+            OUTPUT_MODE.store(OutputMode::Plain as u8, Ordering::Relaxed);
+            let pb = modern_spinner("Sync\x1b[31m", "repos\u{202e}");
+            assert_eq!(pb.message(), "Sync[31m repos");
+            pb.finish_and_clear();
+
+            let guard = quiesce_terminal();
+            print_section("Section\x1b]0;pwn\x07");
+            print_finished_step("Step\x1b[31m", "done\u{202e}");
+            print_source_lane("aur\x1b[31m", 1, Duration::from_secs(1));
+            print_success_with_packages("Installed", &["pkg\x1b[31m".to_string()]);
+            print_up_to_date();
+            print_aur_build_phase("Building\x1b[31m", "yay\u{202e}");
+            let _aur = aur_build_progress("demo", std::path::Path::new("/tmp/demo.log"));
+
+            let deferred = deferred_snapshot_for_test();
+            assert_eq!(
+                deferred.len(),
+                7,
+                "all print helpers must defer while quiesced"
+            );
+            for (stream, line) in &deferred {
+                assert_eq!(*stream, OutputStream::Stdout);
+                assert!(!line.contains('\u{1b}'), "{line:?}");
+                assert!(!line.contains('\u{202e}'), "{line:?}");
+            }
+            assert!(deferred[0].1.contains("Section]0;pwn"));
+            assert!(deferred[1].1.contains("Step[31m done"));
+            assert!(deferred[2].1.contains("aur[31m"));
+            assert!(deferred[3].1.contains("pkg[31m"));
+            assert!(deferred[4].1.contains("System is up to date"));
+            assert!(deferred[5].1.contains("Building[31m yay"));
+            assert!(deferred[6].1.contains("Building demo from AUR"));
+            drop(guard);
+
+            assert!(deferred_snapshot_for_test().is_empty());
         });
     }
 }

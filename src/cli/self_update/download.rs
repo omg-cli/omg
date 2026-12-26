@@ -1,6 +1,6 @@
 //! Release target selection, latest-version lookup, and SHA-256 verified downloads.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use futures::StreamExt;
@@ -8,7 +8,7 @@ use semver::Version;
 use sha2::{Digest, Sha256};
 
 use crate::cli::progress::{Accent, Outcome, ProgressTask, TaskKind, TaskSpec};
-use crate::core::env::distro::{Distro, detect_distro};
+use crate::core::env::distro::Distro;
 
 const GITHUB_RELEASES_PAGE: &str = "https://github.com/omg-cli/omg/releases";
 pub(super) const RELEASES_BASE_URL: &str = "https://releases.omg.latham.cloud";
@@ -19,13 +19,16 @@ const LATEST_VERSION_URL: &str = "https://releases.omg.latham.cloud/latest-versi
 pub(super) const MAX_LATEST_VERSION_BYTES: usize = 256;
 const MAX_CHECKSUM_BYTES: usize = 1024;
 
-/// Hard cap on the update archive download: bounds both `Vec` preallocation
-/// driven by the server-reported `Content-Length` and streaming growth, so a
-/// hostile release server cannot trigger runaway allocation.
+/// Hard cap on the update archive download so a hostile release server cannot
+/// exhaust disk space while streaming to the staged file.
 pub(super) const MAX_DOWNLOAD_BYTES: usize = 256 * 1024 * 1024;
 
-/// Cap on `Vec::with_capacity` preallocation before streaming proves the size.
-const MAX_PREALLOC_BYTES: usize = 16 * 1024 * 1024;
+#[derive(Debug)]
+pub(super) struct StagedArchive {
+    pub(super) dir: tempfile::TempDir,
+    pub(super) path: PathBuf,
+    pub(super) file: std::fs::File,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct LatestVersion(Version);
@@ -206,19 +209,11 @@ pub(super) fn release_artifact_for(
     })
 }
 
-pub(super) fn release_artifact(version: &Version) -> Result<ReleaseArtifact> {
-    release_artifact_for(
-        version,
-        detect_distro(),
-        std::env::consts::ARCH,
-        Path::new("/"),
-    )
-}
-
 pub(super) async fn fetch_release_archive_from(
     base_url: &str,
     artifact: &ReleaseArtifact,
-) -> Result<Vec<u8>> {
+    staging_base: &Path,
+) -> Result<StagedArchive> {
     let archive_url = artifact.archive_url_for(base_url);
     let checksum_url = format!("{archive_url}.sha256");
     let expected_digest = fetch_checksum(&checksum_url).await?;
@@ -227,6 +222,7 @@ pub(super) async fn fetch_release_archive_from(
         artifact.object_name(),
         &expected_digest,
         MAX_DOWNLOAD_BYTES,
+        staging_base,
     )
     .await
 }
@@ -239,19 +235,7 @@ pub(super) async fn fetch_checksum(url: &str) -> Result<String> {
 }
 
 pub(super) fn parse_checksum(body: &str) -> Result<String> {
-    let line = body
-        .lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty())
-        .ok_or_else(|| anyhow::anyhow!("checksum sidecar is empty"))?;
-    let digest = line
-        .split_whitespace()
-        .next()
-        .ok_or_else(|| anyhow::anyhow!("checksum sidecar has no digest field"))?;
-    if digest.len() != 64 || hex::decode(digest).is_err() {
-        anyhow::bail!("checksum sidecar does not contain a valid SHA-256 digest");
-    }
-    Ok(digest.to_ascii_lowercase())
+    crate::runtimes::common::parse_sha256_digest(body, "checksum sidecar")
 }
 
 #[cfg(test)]
@@ -261,10 +245,14 @@ pub(super) fn check_download_size(streamed: usize, chunk: usize) -> Result<()> {
 
 fn check_download_size_limit(streamed: usize, chunk: usize, max_bytes: usize) -> Result<()> {
     if streamed.saturating_add(chunk) > max_bytes {
-        anyhow::bail!(
-            "Update download exceeded the {} MiB size cap",
-            MAX_DOWNLOAD_BYTES / (1024 * 1024)
-        );
+        const MIB: usize = 1024 * 1024;
+        if max_bytes >= MIB && max_bytes.is_multiple_of(MIB) {
+            anyhow::bail!(
+                "Update download exceeded the {} MiB size cap",
+                max_bytes / MIB
+            );
+        }
+        anyhow::bail!("Update download exceeded the {max_bytes} byte size cap");
     }
     Ok(())
 }
@@ -274,21 +262,28 @@ async fn download_verified_with_limit(
     archive_name: String,
     expected_digest: &str,
     max_bytes: usize,
-) -> Result<Vec<u8>> {
-    let safe_url = crate::core::http::redact_url(url);
-    let response = crate::core::http::download_client()
-        .get(url)
-        .send()
-        .await
-        .with_context(|| format!("Failed to download update archive from {safe_url}"))?;
-    if !response.status().is_success() {
-        anyhow::bail!("Update download failed: {} ({safe_url})", response.status());
-    }
+    staging_base: &Path,
+) -> Result<StagedArchive> {
+    use std::io::Seek as _;
+    use tokio::io::AsyncWriteExt as _;
 
-    let prealloc = response
-        .content_length()
-        .and_then(|len| usize::try_from(len).ok())
-        .map_or(0, |len| len.min(MAX_PREALLOC_BYTES));
+    let safe_url = crate::core::http::redact_url(url);
+    let response = send_get(crate::core::http::download_client(), url, &safe_url)
+        .await
+        .context("Update download failed")?;
+
+    let dir = tempfile::Builder::new()
+        .prefix("omg-self-update-attestation-")
+        .tempdir_in(staging_base)
+        .context("Failed to create private directory for update staging")?;
+    let staged_file = tempfile::Builder::new()
+        .prefix("archive-")
+        .tempfile_in(dir.path())
+        .context("Failed to stage update archive")?;
+    let (std_file, path) = staged_file
+        .keep()
+        .context("Failed to retain staged update archive")?;
+    let mut async_file = tokio::fs::File::from_std(std_file);
 
     let task = ProgressTask::start(&TaskSpec {
         label: archive_name,
@@ -298,7 +293,7 @@ async fn download_verified_with_limit(
         accent: Accent::Network,
     });
 
-    let mut bytes = Vec::with_capacity(prealloc);
+    let mut streamed = 0usize;
     let mut hasher = Sha256::new();
 
     let mut stream = response.bytes_stream();
@@ -310,12 +305,20 @@ async fn download_verified_with_limit(
                 return Err(error);
             }
         };
-        if let Err(error) = check_download_size_limit(bytes.len(), chunk.len(), max_bytes) {
+        if let Err(error) = check_download_size_limit(streamed, chunk.len(), max_bytes) {
             task.finish(Outcome::Failed);
             return Err(error);
         }
         hasher.update(&chunk);
-        bytes.extend_from_slice(&chunk);
+        if let Err(error) = async_file
+            .write_all(&chunk)
+            .await
+            .context("Failed to write update archive chunk to staging file")
+        {
+            task.finish(Outcome::Failed);
+            return Err(error);
+        }
+        streamed += chunk.len();
         task.inc(chunk.len() as u64);
     }
 
@@ -327,40 +330,27 @@ async fn download_verified_with_limit(
              expected SHA-256 {expected_digest}, got {actual_digest}"
         );
     }
+    async_file
+        .sync_all()
+        .await
+        .context("Failed to sync staged update archive")?;
+    let mut file = async_file.into_std().await;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        file.set_permissions(std::fs::Permissions::from_mode(0o400))
+            .context("Failed to lock archive permissions for attestation verification")?;
+    }
+    file.rewind()
+        .context("Failed to rewind staged update archive")?;
     task.finish(Outcome::Done);
-    Ok(bytes)
+    Ok(StagedArchive { dir, path, file })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-
-    async fn serve_responses(responses: Vec<Vec<u8>>) -> (String, tokio::task::JoinHandle<()>) {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind loopback listener");
-        let base_url = format!("http://{}", listener.local_addr().expect("local addr"));
-        let server = tokio::spawn(async move {
-            for response in responses {
-                let (mut stream, _) = listener.accept().await.expect("accept connection");
-                let mut req_buf = [0u8; 1024];
-                let _ = stream.read(&mut req_buf).await.expect("read request");
-                stream.write_all(&response).await.expect("write response");
-                stream.shutdown().await.expect("shutdown stream");
-            }
-        });
-        (base_url, server)
-    }
-
-    fn http_response(status: &str, content_length: usize, body: &[u8]) -> Vec<u8> {
-        let mut raw = format!(
-            "HTTP/1.1 {status}\r\nContent-Length: {content_length}\r\nConnection: close\r\n\r\n"
-        )
-        .into_bytes();
-        raw.extend_from_slice(body);
-        raw
-    }
+    use crate::cli::self_update::tests::{http_response, serve_responses};
 
     #[test]
     fn release_artifact_selects_supported_and_rejects_unsupported_platforms() {
@@ -382,6 +372,8 @@ mod tests {
 
     #[tokio::test]
     async fn fetch_release_archive_and_download_verified_cover_all_paths() {
+        use std::io::Read as _;
+
         let payload = b"verified-release-archive-bytes";
         let digest = hex::encode(Sha256::digest(payload));
         let sidecar = format!("{digest}  omg-v1.2.3-x86_64-linux-arch.tar.gz\n");
@@ -390,17 +382,24 @@ mod tests {
             arch: "x86_64",
             target: "linux-arch",
         };
+        let staging = tempfile::tempdir().expect("staging tempdir");
 
         let (base_url, server) = serve_responses(vec![
             http_response("200 OK", sidecar.len(), sidecar.as_bytes()),
             http_response("200 OK", payload.len(), payload),
         ])
         .await;
-        let downloaded = fetch_release_archive_from(&base_url, &artifact)
+        let mut downloaded = fetch_release_archive_from(&base_url, &artifact, staging.path())
             .await
             .expect("valid archive download");
         server.await.expect("server join");
-        assert_eq!(downloaded, payload);
+        let mut bytes = Vec::new();
+        downloaded
+            .file
+            .read_to_end(&mut bytes)
+            .expect("read staged archive");
+        assert_eq!(bytes, payload);
+        assert_eq!(std::fs::read(&downloaded.path).expect("path"), payload);
 
         let (base_url, server) = serve_responses(vec![
             http_response("404 Not Found", 0, b""),
@@ -411,16 +410,22 @@ mod tests {
         .await;
         let url = format!("{base_url}/archive.tar.gz");
 
-        let status_err =
-            download_verified_with_limit(&url, "a.tar.gz".to_string(), &digest, MAX_DOWNLOAD_BYTES)
-                .await
-                .expect_err("404 must fail");
+        let status_err = download_verified_with_limit(
+            &url,
+            "a.tar.gz".to_string(),
+            &digest,
+            MAX_DOWNLOAD_BYTES,
+            staging.path(),
+        )
+        .await
+        .expect_err("404 must fail");
         assert!(status_err.to_string().contains("Update download failed"));
 
-        let cap_err = download_verified_with_limit(&url, "a.tar.gz".to_string(), &digest, 4)
-            .await
-            .expect_err("size cap must fail");
-        assert!(cap_err.to_string().contains("size cap"));
+        let cap_err =
+            download_verified_with_limit(&url, "a.tar.gz".to_string(), &digest, 4, staging.path())
+                .await
+                .expect_err("size cap must fail");
+        assert!(cap_err.to_string().contains("4 byte size cap"));
 
         let bad_digest = "0".repeat(64);
         let digest_err = download_verified_with_limit(
@@ -428,15 +433,21 @@ mod tests {
             "a.tar.gz".to_string(),
             &bad_digest,
             MAX_DOWNLOAD_BYTES,
+            staging.path(),
         )
         .await
         .expect_err("digest mismatch must fail");
         assert!(digest_err.to_string().contains("integrity verification"));
 
-        let trunc_err =
-            download_verified_with_limit(&url, "a.tar.gz".to_string(), &digest, MAX_DOWNLOAD_BYTES)
-                .await
-                .expect_err("truncated body must fail");
+        let trunc_err = download_verified_with_limit(
+            &url,
+            "a.tar.gz".to_string(),
+            &digest,
+            MAX_DOWNLOAD_BYTES,
+            staging.path(),
+        )
+        .await
+        .expect_err("truncated body must fail");
         assert!(
             trunc_err
                 .to_string()

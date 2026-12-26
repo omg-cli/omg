@@ -166,9 +166,19 @@ fn display_detailed_info(
     backend: crate::package_managers::Backend,
 ) -> Result<()> {
     let selector = daemon_installation_selector(backend, info);
-    let source_label = daemon_info_source_label(info, backend);
     let installed = crate::package_managers::is_installed_fast(&selector)
         .context("Failed to query local package installation state")?;
+    display_detailed_info_with_installed(info, backend, installed);
+    Ok(())
+}
+
+#[cfg(unix)]
+fn display_detailed_info_with_installed(
+    info: &crate::daemon::protocol::DetailedPackageInfo,
+    backend: crate::package_managers::Backend,
+    installed: bool,
+) {
+    let source_label = daemon_info_source_label(info, backend);
     ui::print_package_info(
         &ui::InfoCore {
             name: &info.name,
@@ -189,7 +199,6 @@ fn display_detailed_info(
             out_of_date: false,
         },
     );
-    Ok(())
 }
 
 #[cfg(unix)]
@@ -270,13 +279,12 @@ async fn info_text(package: &str, sync_missed: bool) -> Result<()> {
 }
 
 #[cfg(feature = "arch")]
-fn aur_package_installed_with(name: &str, lookup: Result<bool>) -> Result<bool> {
-    lookup.with_context(|| format!("Failed to query local installation state for {name}"))
-}
-
-#[cfg(feature = "arch")]
-fn aur_package_installed(name: &str) -> Result<bool> {
-    aur_package_installed_with(name, crate::package_managers::is_installed_fast(name))
+async fn aur_package_installed(name: &str) -> Result<bool> {
+    let pkg = name.to_owned();
+    tokio::task::spawn_blocking(move || crate::package_managers::is_installed_fast(&pkg))
+        .await
+        .context("Local installation check task failed")?
+        .with_context(|| format!("Failed to query local installation state for {name}"))
 }
 
 async fn info_json(package: &str) -> Result<()> {
@@ -325,8 +333,13 @@ async fn info_json_at(package: &str, #[cfg(feature = "arch")] aur_rpc: &str) -> 
 
     #[cfg(feature = "debian")]
     if backend == crate::package_managers::Backend::Debian {
-        let info = crate::package_managers::apt_get_sync_pkg_info(package)?
-            .with_context(|| format!("Package '{package}' not found"))?;
+        let pkg = package.to_owned();
+        let info = tokio::task::spawn_blocking(move || {
+            crate::package_managers::apt_get_sync_pkg_info(&pkg)
+        })
+        .await
+        .context("APT package lookup task failed")??
+        .with_context(|| format!("Package '{package}' not found"))?;
         let (name, version, description, installed) =
             (info.name, info.version, info.description, info.installed);
         let json_obj = serde_json::json!({
@@ -346,28 +359,35 @@ async fn info_json_at(package: &str, #[cfg(feature = "arch")] aur_rpc: &str) -> 
     let pm = get_package_manager()?;
     if pm.name() == "pacman" {
         #[cfg(feature = "arch")]
-        if let Some(info) = crate::package_managers::get_sync_pkg_info(package)
-            .with_context(|| format!("Failed to look up {package} in official repositories"))?
         {
-            let json_obj = serde_json::json!({
-                "name": info.name,
-                "version": info.version.to_string(),
-                "description": info.description,
-                "url": info.url,
-                "size": info.size,
-                "install_size": info.install_size,
-                "download_size": info.download_size,
-                "repo": info.repo,
-                "depends": info.depends,
-                "licenses": info.licenses,
-                "installed": info.installed,
-            });
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&json_obj)
-                    .context("Failed to serialize package info as JSON")?
-            );
-            return Ok(());
+            let pkg = package.to_owned();
+            if let Some(info) = tokio::task::spawn_blocking(move || {
+                crate::package_managers::get_sync_pkg_info(&pkg)
+            })
+            .await
+            .context("Official package lookup task failed")?
+            .with_context(|| format!("Failed to look up {package} in official repositories"))?
+            {
+                let json_obj = serde_json::json!({
+                    "name": info.name,
+                    "version": info.version.to_string(),
+                    "description": info.description,
+                    "url": info.url,
+                    "size": info.size,
+                    "install_size": info.install_size,
+                    "download_size": info.download_size,
+                    "repo": info.repo,
+                    "depends": info.depends,
+                    "licenses": info.licenses,
+                    "installed": info.installed,
+                });
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json_obj)
+                        .context("Failed to serialize package info as JSON")?
+                );
+                return Ok(());
+            }
         }
 
         // Fall back to AUR in JSON mode just like text mode when the daemon is
@@ -380,7 +400,7 @@ async fn info_json_at(package: &str, #[cfg(feature = "arch")] aur_rpc: &str) -> 
                     .with_context(|| format!("Timed out looking up {package} on the AUR"))?
                     .with_context(|| format!("Failed to look up {package} on the AUR"))?;
             if let Some(pkg) = details {
-                let installed = aur_package_installed(&pkg.name)?;
+                let installed = aur_package_installed(&pkg.name).await?;
                 let json_obj = serde_json::json!({
                     "name": pkg.name,
                     "version": pkg.version,
@@ -418,6 +438,75 @@ async fn info_json_at(package: &str, #[cfg(feature = "arch")] aur_rpc: &str) -> 
     anyhow::bail!("Package '{package}' not found")
 }
 
+/// Async equivalent of `info_sync` so Tokio worker threads never block on
+/// synchronous daemon sockets or ALPM/APT database reads.
+#[cfg_attr(
+    not(any(unix, feature = "arch", feature = "debian")),
+    allow(clippy::unused_async)
+)]
+async fn info_direct_async(
+    package: &str,
+    backend: crate::package_managers::Backend,
+) -> Result<bool> {
+    #[cfg(not(any(unix, feature = "arch", feature = "debian")))]
+    let _ = package;
+    #[cfg(not(any(unix, feature = "debian")))]
+    let _ = backend;
+
+    #[cfg(feature = "debian")]
+    if backend == crate::package_managers::Backend::Debian {
+        let pkg = package.to_owned();
+        if let Some(info) = tokio::task::spawn_blocking(move || {
+            crate::package_managers::apt_get_sync_pkg_info(&pkg)
+        })
+        .await
+        .context("APT package lookup task failed")??
+        {
+            display_package_info(&info);
+            return Ok(true);
+        }
+        return Ok(false);
+    }
+
+    #[cfg(unix)]
+    if let Ok(Ok(info)) = tokio::time::timeout(DAEMON_INFO_TIMEOUT, async {
+        let mut client = crate::core::client::DaemonClient::connect().await?;
+        client.info(package).await
+    })
+    .await
+    {
+        let selector = daemon_installation_selector(backend, &info);
+        let installed = get_package_manager()?
+            .is_installed(&selector)
+            .await
+            .context("Failed to query local package installation state")?;
+        display_detailed_info_with_installed(&info, backend, installed);
+        crate::core::usage::track_info();
+        return Ok(true);
+    }
+
+    let pm = get_package_manager()?;
+    if pm.name() == "pacman" {
+        #[cfg(feature = "arch")]
+        {
+            let pkg = package.to_owned();
+            if let Some(info) = tokio::task::spawn_blocking(move || {
+                crate::package_managers::get_sync_pkg_info(&pkg)
+            })
+            .await
+            .context("Official package lookup task failed")?
+            .with_context(|| format!("Failed to look up {package} in official repositories"))?
+            {
+                crate::package_managers::display_pkg_info(&info);
+                crate::core::usage::track_info();
+                return Ok(true);
+            }
+        }
+    }
+
+    Ok(false)
+}
+
 async fn info_fallback(
     package: &str,
     sync_missed: bool,
@@ -433,7 +522,7 @@ async fn info_fallback(
         return Ok(());
     }
 
-    if !sync_missed && info_sync(package)? {
+    if !sync_missed && info_direct_async(package, backend).await? {
         return Ok(());
     }
 
@@ -485,7 +574,7 @@ async fn info_fallback(
         let description = pkg.description.as_deref().unwrap_or_default();
         let maintainer = pkg.maintainer.as_deref().unwrap_or("orphan");
         let source = style::warning("AUR (Arch User Repository)");
-        let installed = aur_package_installed(&pkg.name)?;
+        let installed = aur_package_installed(&pkg.name).await?;
         ui::print_package_info(
             &ui::InfoCore {
                 name: &pkg.name,
@@ -583,14 +672,8 @@ mod tests {
     fn info_json_aur_fallback_serializes_metadata_and_propagates_local_db_errors() {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
-        let catalog = tempfile::tempdir().expect("catalog tempdir");
-        let root = catalog.path().join("root");
-        let db = catalog.path().join("db");
+        let (catalog, root, db) = super::super::test_support::create_alpm_fixture();
         let conf = catalog.path().join("pacman.conf");
-        std::fs::create_dir(&root).expect("root dir");
-        std::fs::create_dir_all(db.join("local")).expect("local db dir");
-        std::fs::create_dir(db.join("sync")).expect("sync db dir");
-        std::fs::write(db.join("local/ALPM_DB_VERSION"), "9\n").expect("db version");
         std::fs::write(
             &conf,
             format!(
@@ -608,12 +691,6 @@ mod tests {
             .build()
             .expect("test runtime");
 
-        assert!(super::aur_package_installed_with("aur-demo", Ok(true)).expect("ok state"));
-        assert!(
-            super::aur_package_installed_with("aur-demo", Err(anyhow::anyhow!("db error")))
-                .is_err()
-        );
-
         temp_env::with_vars(
             [
                 ("OMG_TEST_MODE", None::<&str>),
@@ -630,8 +707,14 @@ mod tests {
                 ("OMG_DISABLE_DAEMON", Some("1")),
             ],
             || {
+                let _restore = super::super::test_support::RestoreAlpm;
                 crate::package_managers::alpm_direct::clear_alpm_cache();
                 rt.block_on(async {
+                    assert!(
+                        !super::aur_package_installed("aur-demo")
+                            .await
+                            .expect("absent aur package is not installed")
+                    );
                     let server = tokio::net::TcpListener::bind("127.0.0.1:0")
                         .await
                         .expect("bind mock aur");
@@ -661,7 +744,6 @@ mod tests {
                     );
                     reply.await.expect("server join");
                 });
-                crate::package_managers::alpm_direct::clear_alpm_cache();
             },
         );
     }

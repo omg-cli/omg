@@ -113,7 +113,11 @@ fn icon(unicode: &str, ascii: &str) -> String {
 /// Header with arrow prefix (e.g., "==> Installing packages")
 #[must_use]
 pub fn header(msg: &str) -> String {
-    maybe_color(msg, |m| format!("{} {}", "==>".magenta().bold(), m.bold()))
+    format!(
+        "{} {}",
+        maybe_color("==>", |prefix| prefix.magenta().bold().to_string()),
+        maybe_color(msg, |m| m.bold().to_string())
+    )
 }
 
 fn strip_status_prefix<'a>(message: &'a str, unicode: &str) -> &'a str {
@@ -122,66 +126,45 @@ fn strip_status_prefix<'a>(message: &'a str, unicode: &str) -> &'a str {
         .map_or(message, str::trim_start)
 }
 
+fn format_status(msg: &str, unicode: &str, ascii: &str, color: impl Fn(&str) -> String) -> String {
+    let message = strip_status_prefix(msg, unicode);
+    let glyph = icon(unicode, ascii);
+    let styled_icon = maybe_color(&glyph, color);
+    if message.is_empty() {
+        styled_icon
+    } else {
+        format!("{styled_icon} {message}")
+    }
+}
+
 /// Success message with checkmark
 #[must_use]
 pub fn success(msg: &str) -> String {
-    maybe_color(msg, |message| {
-        let message = strip_status_prefix(message, "✓");
-        let icon = icon("✓", "OK").green().bold().to_string();
-        if message.is_empty() {
-            icon
-        } else {
-            format!("{icon} {message}")
-        }
-    })
+    format_status(msg, "✓", "OK", |s| s.green().bold().to_string())
 }
 
 /// Error message with X
 #[must_use]
 pub fn error(msg: &str) -> String {
-    maybe_color(msg, |message| {
-        let message = strip_status_prefix(message, "✗");
-        let icon = icon("✗", "X").red().bold().to_string();
-        if message.is_empty() {
-            icon
-        } else {
-            format!("{icon} {message}")
-        }
-    })
+    format_status(msg, "✗", "X", |s| s.red().bold().to_string())
 }
 
 /// Info message with i
 #[must_use]
 pub fn info(msg: &str) -> String {
-    maybe_color(msg, |message| {
-        let message = strip_status_prefix(message, "ℹ");
-        let icon = icon("ℹ", "i").blue().bold().to_string();
-        if message.is_empty() {
-            icon
-        } else {
-            format!("{icon} {message}")
-        }
-    })
+    format_status(msg, "ℹ", "i", |s| s.blue().bold().to_string())
 }
 
 /// Warning message with triangle
 #[must_use]
 pub fn warning(msg: &str) -> String {
-    maybe_color(msg, |message| {
-        let message = strip_status_prefix(message, "⚠");
-        let icon = icon("⚠", "!").yellow().bold().to_string();
-        if message.is_empty() {
-            icon
-        } else {
-            format!("{icon} {message}")
-        }
-    })
+    format_status(msg, "⚠", "!", |s| s.yellow().bold().to_string())
 }
 
 /// Arrow prefix for sub-items
 #[must_use]
 pub fn arrow(msg: &str) -> String {
-    maybe_color(msg, |m| format!("{} {}", icon("→", ">").cyan().bold(), m))
+    format_status(msg, "→", ">", |s| s.cyan().bold().to_string())
 }
 
 /// Bold text for labels and totals.
@@ -235,7 +218,7 @@ pub fn dim(msg: &str) -> String {
 /// Inline code/command formatting
 #[must_use]
 pub fn command(cmd: &str) -> String {
-    maybe_color(cmd, |c| format!("`{}`", c.cyan()))
+    format!("`{}`", maybe_color(cmd, |c| c.cyan().to_string()))
 }
 
 /// Remove terminal-control and bidi-override characters from remote text.
@@ -365,12 +348,14 @@ pub fn size(bytes: u64) -> String {
 #[must_use]
 #[expect(clippy::expect_used, clippy::literal_string_with_formatting_args)] // Static indicatif templates are always valid; braces are template syntax not Rust format args
 pub fn spinner(msg: &str) -> ProgressBar {
-    if crate::cli::modern_ui::output_mode() == crate::cli::modern_ui::OutputMode::Quiet {
+    let msg = sanitize_terminal_text(msg);
+    let mode = crate::cli::modern_ui::output_mode();
+    if mode == crate::cli::modern_ui::OutputMode::Quiet {
         let pb = ProgressBar::hidden();
-        pb.set_message(msg.to_string());
+        pb.set_message(msg);
         return pb;
     }
-    let pb = ProgressBar::new_spinner();
+    let pb = crate::cli::modern_ui::register_spinner(ProgressBar::new_spinner());
 
     // Use appropriate spinner style based on terminal capabilities
     let tick_chars = if use_unicode() {
@@ -391,8 +376,10 @@ pub fn spinner(msg: &str) -> ProgressBar {
             .expect("static template")
             .tick_chars(tick_chars),
     );
-    pb.set_message(msg.to_string());
-    pb.enable_steady_tick(std::time::Duration::from_millis(80));
+    pb.set_message(msg);
+    if mode == crate::cli::modern_ui::OutputMode::Interactive {
+        pb.enable_steady_tick(std::time::Duration::from_millis(80));
+    }
     pb
 }
 
@@ -655,5 +642,52 @@ mod tests {
         let pb = spinner("quiet work");
         assert!(pb.is_hidden());
         crate::cli::modern_ui::configure_output(0, false);
+    }
+
+    #[test]
+    #[serial]
+    fn status_header_arrow_and_command_keep_prefixes_without_color() {
+        temp_env::with_vars([("NO_COLOR", Some("1")), ("OMG_UNICODE", None)], || {
+            assert_eq!(header("Install"), "==> Install");
+            assert_eq!(success("done"), "OK done");
+            assert_eq!(success("✓"), "OK");
+            assert_eq!(error("failed"), "X failed");
+            assert_eq!(info("details"), "i details");
+            assert_eq!(warning("caution"), "! caution");
+            assert_eq!(arrow("sub-item"), "> sub-item");
+            assert_eq!(arrow("→"), ">");
+            assert_eq!(command("omg status"), "`omg status`");
+            for rendered in [
+                header("Install"),
+                success("done"),
+                error("failed"),
+                info("details"),
+                warning("caution"),
+                arrow("sub-item"),
+                command("omg status"),
+            ] {
+                assert!(!rendered.contains('\u{1b}'), "{rendered:?}");
+            }
+        });
+
+        temp_env::with_vars(
+            [("NO_COLOR", Some("1")), ("OMG_UNICODE", Some("1"))],
+            || {
+                assert_eq!(success("done"), "✓ done");
+                assert_eq!(error("failed"), "✗ failed");
+                assert_eq!(info("details"), "ℹ details");
+                assert_eq!(warning("caution"), "⚠ caution");
+                assert_eq!(arrow("sub-item"), "→ sub-item");
+            },
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn spinner_sanitizes_message_and_respects_plain_mode() {
+        crate::cli::modern_ui::configure_output(0, false);
+        let pb = spinner("Checking \x1b]0;pwn\x07pkg\u{202e}");
+        assert_eq!(pb.message(), "Checking ]0;pwnpkg");
+        pb.finish_and_clear();
     }
 }

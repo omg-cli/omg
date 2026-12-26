@@ -9,6 +9,7 @@ use crate::config::Settings;
 use crate::core::telemetry::{is_telemetry_opt_out, purge_persisted_queue};
 
 const MAX_PRIVACY_EXPORT_FILE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_PRIVACY_EXPORT_TOTAL_BYTES: u64 = 128 * 1024 * 1024;
 
 // =============================================================================
 // Privacy Rights (GDPR/CCPA - Available Globally)
@@ -80,7 +81,16 @@ fn collect_local_privacy_data_from(
     data_dir: &Path,
     config_dir: &Path,
 ) -> Result<serde_json::Value> {
+    collect_local_privacy_data_with_budget(data_dir, config_dir, MAX_PRIVACY_EXPORT_TOTAL_BYTES)
+}
+
+fn collect_local_privacy_data_with_budget(
+    data_dir: &Path,
+    config_dir: &Path,
+    max_total_bytes: u64,
+) -> Result<serde_json::Value> {
     let mut files = serde_json::Map::new();
+    let mut remaining_bytes = max_total_bytes;
 
     for name in [
         "usage.json",
@@ -90,12 +100,13 @@ fn collect_local_privacy_data_from(
         "completion-cache.json",
         ".installed",
     ] {
-        if let Some(value) = read_json_file(&data_dir.join(name))? {
+        if let Some(value) = read_json_file(&data_dir.join(name), &mut remaining_bytes)? {
             files.insert(name.to_string(), value);
         }
     }
 
-    if let Some(value) = read_license_export(&data_dir.join("license.json"))? {
+    if let Some(value) = read_license_export(&data_dir.join("license.json"), &mut remaining_bytes)?
+    {
         files.insert("license.json".to_string(), value);
     }
 
@@ -104,28 +115,35 @@ fn collect_local_privacy_data_from(
         "license-clock.highwater",
         "history.json.archive.jsonl",
     ] {
-        if let Some(value) = read_text_file(&data_dir.join(name))? {
+        if let Some(value) = read_text_file(&data_dir.join(name), &mut remaining_bytes)? {
             files.insert(name.to_string(), serde_json::Value::String(value));
         }
     }
 
-    if let Some(value) = collect_text_directory(&data_dir.join("audit"), |name| {
-        name == "audit.jsonl"
-            || name
-                .strip_prefix("audit.jsonl.")
-                .is_some_and(|suffix| suffix.parse::<usize>().is_ok())
-    })? {
+    if let Some(value) = collect_text_directory(
+        &data_dir.join("audit"),
+        |name| {
+            name == "audit.jsonl"
+                || name
+                    .strip_prefix("audit.jsonl.")
+                    .is_some_and(|suffix| suffix.parse::<usize>().is_ok())
+        },
+        &mut remaining_bytes,
+    )? {
         files.insert("audit".to_string(), value);
     }
 
     for category in ["sbom", "snapshots"] {
-        if let Some(value) = collect_json_directory(&data_dir.join(category))? {
+        if let Some(value) = collect_json_directory(&data_dir.join(category), &mut remaining_bytes)?
+        {
             files.insert(category.to_string(), value);
         }
     }
 
-    if let Some(config) = read_text_file(&config_dir.join("config.toml"))? {
-        files.insert("config.toml".to_string(), serde_json::Value::String(config));
+    for name in ["config.toml", "golden-paths.toml"] {
+        if let Some(config) = read_text_file(&config_dir.join(name), &mut remaining_bytes)? {
+            files.insert(name.to_string(), serde_json::Value::String(config));
+        }
     }
 
     Ok(serde_json::Value::Object(files))
@@ -135,7 +153,7 @@ fn write_private_export(path: &Path, contents: &[u8]) -> Result<()> {
     crate::core::safe_ops::atomic_write_file_sync_private(path, contents)
 }
 
-fn read_bounded_regular_file(path: &Path) -> Result<Option<Vec<u8>>> {
+fn read_bounded_regular_file(path: &Path, remaining_total: &mut u64) -> Result<Option<Vec<u8>>> {
     let metadata = match std::fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -163,24 +181,54 @@ fn read_bounded_regular_file(path: &Path) -> Result<Option<Vec<u8>>> {
         open_options
             .custom_flags((nix::fcntl::OFlag::O_NOFOLLOW | nix::fcntl::OFlag::O_NONBLOCK).bits());
     }
-    let mut bytes = Vec::new();
-    open_options
+    let file = open_options
         .open(path)
-        .with_context(|| format!("Failed to open {}", path.display()))?
-        .take(MAX_PRIVACY_EXPORT_FILE_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .with_context(|| format!("Failed to read {}", path.display()))?;
+        .with_context(|| format!("Failed to open {}", path.display()))?;
+    // Re-validate the opened file descriptor to close the lstat-to-open TOCTOU
+    // window against FIFO or special-device swaps.
+    let fd_metadata = file
+        .metadata()
+        .with_context(|| format!("Failed to inspect opened {}", path.display()))?;
     anyhow::ensure!(
-        bytes.len() as u64 <= MAX_PRIVACY_EXPORT_FILE_BYTES,
+        fd_metadata.file_type().is_file(),
+        "Privacy export source is not a regular file: {}",
+        path.display()
+    );
+    anyhow::ensure!(
+        fd_metadata.len() <= MAX_PRIVACY_EXPORT_FILE_BYTES,
         "Privacy export source exceeds the {} byte limit: {}",
         MAX_PRIVACY_EXPORT_FILE_BYTES,
         path.display()
     );
+    anyhow::ensure!(
+        fd_metadata.len() <= *remaining_total,
+        "Privacy export exceeds the aggregate size limit while reading {}",
+        path.display()
+    );
+
+    let read_limit = MAX_PRIVACY_EXPORT_FILE_BYTES.min(*remaining_total);
+    let mut bytes = Vec::new();
+    file.take(read_limit.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("Failed to read {}", path.display()))?;
+    let read_len = bytes.len() as u64;
+    anyhow::ensure!(
+        read_len <= MAX_PRIVACY_EXPORT_FILE_BYTES,
+        "Privacy export source exceeds the {} byte limit: {}",
+        MAX_PRIVACY_EXPORT_FILE_BYTES,
+        path.display()
+    );
+    anyhow::ensure!(
+        read_len <= *remaining_total,
+        "Privacy export exceeds the aggregate size limit while reading {}",
+        path.display()
+    );
+    *remaining_total -= read_len;
     Ok(Some(bytes))
 }
 
-fn read_json_file(path: &Path) -> Result<Option<serde_json::Value>> {
-    read_bounded_regular_file(path)?
+fn read_json_file(path: &Path, remaining_total: &mut u64) -> Result<Option<serde_json::Value>> {
+    read_bounded_regular_file(path, remaining_total)?
         .map(|bytes| {
             serde_json::from_slice(&bytes)
                 .with_context(|| format!("Failed to parse {}", path.display()))
@@ -188,8 +236,11 @@ fn read_json_file(path: &Path) -> Result<Option<serde_json::Value>> {
         .transpose()
 }
 
-fn read_license_export(path: &Path) -> Result<Option<serde_json::Value>> {
-    let Some(bytes) = read_bounded_regular_file(path)? else {
+fn read_license_export(
+    path: &Path,
+    remaining_total: &mut u64,
+) -> Result<Option<serde_json::Value>> {
+    let Some(bytes) = read_bounded_regular_file(path, remaining_total)? else {
         return Ok(None);
     };
     let license: crate::core::license::StoredLicense = serde_json::from_slice(&bytes)
@@ -204,8 +255,8 @@ fn read_license_export(path: &Path) -> Result<Option<serde_json::Value>> {
     })))
 }
 
-fn read_text_file(path: &Path) -> Result<Option<String>> {
-    read_bounded_regular_file(path)?
+fn read_text_file(path: &Path, remaining_total: &mut u64) -> Result<Option<String>> {
+    read_bounded_regular_file(path, remaining_total)?
         .map(|bytes| {
             String::from_utf8(bytes)
                 .with_context(|| format!("{} is not valid UTF-8", path.display()))
@@ -244,7 +295,10 @@ fn regular_directory_entries(path: &Path) -> Result<Option<Vec<(String, std::pat
     Ok(Some(entries))
 }
 
-fn collect_json_directory(path: &Path) -> Result<Option<serde_json::Value>> {
+fn collect_json_directory(
+    path: &Path,
+    remaining_total: &mut u64,
+) -> Result<Option<serde_json::Value>> {
     let Some(entries) = regular_directory_entries(path)? else {
         return Ok(None);
     };
@@ -253,7 +307,7 @@ fn collect_json_directory(path: &Path) -> Result<Option<serde_json::Value>> {
         if entry_path
             .extension()
             .is_some_and(|extension| extension == "json")
-            && let Some(value) = read_json_file(&entry_path)?
+            && let Some(value) = read_json_file(&entry_path, remaining_total)?
         {
             files.insert(name, value);
         }
@@ -264,6 +318,7 @@ fn collect_json_directory(path: &Path) -> Result<Option<serde_json::Value>> {
 fn collect_text_directory(
     path: &Path,
     include: impl Fn(&str) -> bool,
+    remaining_total: &mut u64,
 ) -> Result<Option<serde_json::Value>> {
     let Some(entries) = regular_directory_entries(path)? else {
         return Ok(None);
@@ -271,7 +326,7 @@ fn collect_text_directory(
     let mut files = serde_json::Map::new();
     for (name, entry_path) in entries {
         if include(&name)
-            && let Some(value) = read_text_file(&entry_path)?
+            && let Some(value) = read_text_file(&entry_path, remaining_total)?
         {
             files.insert(name, serde_json::Value::String(value));
         }
@@ -459,6 +514,26 @@ mod tests {
 
         assert!(error.to_string().contains("exceeds the"));
         assert!(error.to_string().contains(&path.display().to_string()));
+    }
+
+    #[test]
+    fn privacy_export_enforces_aggregate_budget_and_includes_golden_paths() {
+        let directory = tempfile::tempdir().expect("temp directory");
+        let data_dir = directory.path().join("data");
+        let config_dir = directory.path().join("config");
+        std::fs::create_dir_all(&data_dir).expect("data directory");
+        std::fs::create_dir_all(&config_dir).expect("config directory");
+        std::fs::write(data_dir.join("machine-id"), "1234567890").expect("write machine-id");
+        std::fs::write(config_dir.join("golden-paths.toml"), "templates = []\n")
+            .expect("write golden-paths");
+
+        let export = collect_local_privacy_data_with_budget(&data_dir, &config_dir, 1024)
+            .expect("collect within budget");
+        assert_eq!(export["golden-paths.toml"], "templates = []\n");
+
+        let err = collect_local_privacy_data_with_budget(&data_dir, &config_dir, 12)
+            .expect_err("aggregate budget must reject cumulative overflow");
+        assert!(err.to_string().contains("aggregate size limit"));
     }
 
     #[cfg(unix)]

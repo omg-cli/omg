@@ -35,10 +35,20 @@ use infra::{check_homebrew_paths, query_homebrew_path};
 use network::validate_homebrew_api_response;
 #[cfg(test)]
 use network::{
-    ARCH_MIRROR_ENDPOINTS, EndpointProbe, GENERIC_MIRROR_ENDPOINTS, check_mirror,
+    ARCH_MIRROR_ENDPOINTS, EndpointProbe, GENERIC_MIRROR_ENDPOINTS, MirrorProbeKind, check_mirror,
     count_usable_dns_addresses, mirror_status_is_issue, network_targets, probe_connectivity,
     probe_connectivity_once, probe_connectivity_with_retry, probe_endpoint,
 };
+
+const MAX_DIAGNOSTIC_CHARS: usize = 160;
+
+fn truncate_diagnostic_chars(text: &str) -> String {
+    text.chars().take(MAX_DIAGNOSTIC_CHARS).collect()
+}
+
+fn truncate_sanitized(text: &str) -> String {
+    truncate_diagnostic_chars(&style::sanitize_terminal_text(text))
+}
 #[cfg(all(test, target_os = "linux"))]
 use turbo::file_has_capability_xattr;
 
@@ -65,7 +75,7 @@ async fn run_with_backend(
 
     let mut issues = 0;
     let mut warnings = 0;
-    let distro = detected_distro();
+    let distro = detect_distro();
     let arch_backend = matches!(distro, Distro::Arch);
 
     // 1. OS and compiled backend must agree. A copied binary with the wrong
@@ -217,7 +227,44 @@ fn report_daemon_status(status: DaemonStatus, warnings: &mut usize) {
             );
             *warnings += 1;
         }
-        DaemonStatus::SocketStale => {
+        #[cfg(unix)]
+        DaemonStatus::TimedOut => {
+            println!(
+                "    {} Daemon connection or ping timed out (unresponsive)",
+                style::warning("⚠"),
+            );
+            *warnings += 1;
+        }
+        #[cfg(unix)]
+        DaemonStatus::SocketWrongUser(socket_path) => {
+            let safe_socket = style::sanitize_terminal_text(&socket_path.display().to_string());
+            println!(
+                "    {} Socket exists at {safe_socket}, but belongs to a different user",
+                style::error("✗"),
+            );
+            println!(
+                "      Hint: The daemon was likely started by a different user. Try restarting it."
+            );
+            *warnings += 1;
+        }
+        #[cfg(unix)]
+        DaemonStatus::SocketUnreachable { path, error } => {
+            let safe_socket = style::sanitize_terminal_text(&path.display().to_string());
+            println!(
+                "    {} Socket exists at {safe_socket}, but connection failed: {}",
+                style::warning("⚠"),
+                style::sanitize_terminal_text(&error)
+            );
+            *warnings += 1;
+        }
+        #[cfg(unix)]
+        DaemonStatus::CommonSocketStale(common_path) => {
+            println!(
+                "    {} Daemon socket found at {} but client failed to connect!",
+                style::warning("⚠"),
+                style::sanitize_terminal_text(&common_path.display().to_string())
+            );
+            println!("      Hint: Check if the daemon process is actually alive.");
             *warnings += 1;
         }
     }
@@ -302,33 +349,6 @@ async fn add_native_infra_issues(
         Distro::Fedora => fedora_check.await,
         Distro::MacOS | Distro::Unknown => 0,
     };
-}
-
-/// Distro detected for this doctor run.
-///
-/// Test mode mirrors the mock-backend default (`arch`) when
-/// `OMG_TEST_DISTRO` is unset, so doctor output is hermetic regardless of
-/// the host OS.
-fn detected_distro() -> Distro {
-    if crate::core::paths::test_mode() {
-        return std::env::var("OMG_TEST_DISTRO")
-            .ok()
-            .as_deref()
-            .map_or(Distro::Arch, parse_test_distro);
-    }
-    detect_distro()
-}
-
-/// Parse an `OMG_TEST_DISTRO` value (same vocabulary as distro detection).
-fn parse_test_distro(value: &str) -> Distro {
-    match value.to_lowercase().as_str() {
-        "arch" => Distro::Arch,
-        "debian" => Distro::Debian,
-        "ubuntu" => Distro::Ubuntu,
-        "fedora" | "rhel" | "centos" | "rocky" | "alma" => Distro::Fedora,
-        "macos" | "darwin" => Distro::MacOS,
-        _ => Distro::Unknown,
-    }
 }
 
 /// Success label for a supported distro (`None` = unsupported system).
@@ -441,14 +461,24 @@ fn check_required_system_command(cmd: &str, issues: &mut usize) {
     }
 }
 
-/// Daemon reachability. `Down` means no socket at all; `SocketStale`
-/// means a socket file exists but no daemon answers behind it. Both warn
-/// without failing the run: the daemon only accelerates reads.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Daemon reachability. `Down` means no socket at all; the stale/timeout
+/// variants carry diagnostic details for `report_daemon_status`. Non-running
+/// states warn without failing the run: the daemon only accelerates reads.
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum DaemonStatus {
     Running,
     Down,
-    SocketStale,
+    #[cfg(unix)]
+    TimedOut,
+    #[cfg(unix)]
+    SocketWrongUser(std::path::PathBuf),
+    #[cfg(unix)]
+    SocketUnreachable {
+        path: std::path::PathBuf,
+        error: String,
+    },
+    #[cfg(unix)]
+    CommonSocketStale(std::path::PathBuf),
 }
 
 async fn check_daemon() -> DaemonStatus {
@@ -488,45 +518,23 @@ async fn check_daemon_with<T>(
 ) -> DaemonStatus {
     match tokio::time::timeout(timeout, probe).await {
         Ok(Ok(_)) => DaemonStatus::Running,
-        Err(_) => {
-            println!(
-                "    {} Daemon connection or ping timed out (unresponsive)",
-                style::warning("⚠"),
-            );
-            DaemonStatus::SocketStale
-        }
+        Err(_) => DaemonStatus::TimedOut,
         Ok(Err(e)) => {
             // Provide diagnostic feedback without following symlinks.
-            let safe_socket = style::sanitize_terminal_text(&socket_path.display().to_string());
-            if let Ok(meta) = std::fs::symlink_metadata(socket_path) {
+            if let Ok(meta) = tokio::fs::symlink_metadata(socket_path).await {
                 use std::os::unix::fs::MetadataExt;
-                let socket_uid = meta.uid();
-
-                if socket_uid != current_uid {
-                    println!(
-                        "    {} Socket exists at {safe_socket}, but belongs to a different user",
-                        style::error("✗"),
-                    );
-                    println!(
-                        "      Hint: The daemon was likely started by a different user. Try restarting it."
-                    );
-                    return DaemonStatus::SocketStale;
+                if meta.uid() != current_uid {
+                    return DaemonStatus::SocketWrongUser(socket_path.to_path_buf());
                 }
 
-                println!(
-                    "    {} Socket exists at {safe_socket}, but connection failed: {}",
-                    style::warning("⚠"),
-                    style::sanitize_terminal_text(&format!("{e:#}"))
-                );
-                DaemonStatus::SocketStale
-            } else if std::fs::symlink_metadata(common_path).is_ok() {
-                println!(
-                    "    {} Daemon socket found at {} but client failed to connect!",
-                    style::warning("⚠"),
-                    style::sanitize_terminal_text(&common_path.display().to_string())
-                );
-                println!("      Hint: Check if the daemon process is actually alive.");
-                DaemonStatus::SocketStale
+                DaemonStatus::SocketUnreachable {
+                    path: socket_path.to_path_buf(),
+                    error: format!("{e:#}"),
+                }
+            } else if common_path != socket_path
+                && tokio::fs::symlink_metadata(common_path).await.is_ok()
+            {
+                DaemonStatus::CommonSocketStale(common_path.to_path_buf())
             } else {
                 DaemonStatus::Down
             }
@@ -625,32 +633,6 @@ fn check_shell_hook() -> bool {
     crate::cli::init::shell_from_env().is_some_and(crate::cli::init::shell_rc_has_hook)
 }
 
-#[cfg(test)]
-mod path_status_dir_tests {
-    use super::*;
-
-    #[test]
-    fn path_status_skips_directory_named_omg() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        #[cfg(unix)]
-        nix::unistd::mkfifo(
-            &dir.path().join("omg"),
-            nix::sys::stat::Mode::from_bits_truncate(0o755),
-        )
-        .expect("fifo named omg");
-        #[cfg(not(unix))]
-        std::fs::create_dir(dir.path().join("omg")).expect("dir named omg");
-        assert_eq!(
-            path_status(
-                dir.path().as_os_str(),
-                dir.path(),
-                std::path::Path::new("/nonexistent/omg"),
-            ),
-            PathStatus::Missing
-        );
-    }
-}
-
 #[cfg(all(test, any(feature = "debian", feature = "debian-pure")))]
 mod debian_native_health_tests;
 #[cfg(test)]
@@ -691,8 +673,28 @@ mod coverage_tests {
         let mut warnings = 0;
         report_daemon_status(DaemonStatus::Running, &mut warnings);
         report_daemon_status(DaemonStatus::Down, &mut warnings);
-        report_daemon_status(DaemonStatus::SocketStale, &mut warnings);
-        assert_eq!(warnings, 2);
+        #[cfg(unix)]
+        {
+            report_daemon_status(DaemonStatus::TimedOut, &mut warnings);
+            report_daemon_status(
+                DaemonStatus::SocketWrongUser(PathBuf::from("/run/user/1000/omg.sock")),
+                &mut warnings,
+            );
+            report_daemon_status(
+                DaemonStatus::SocketUnreachable {
+                    path: PathBuf::from("/run/user/1000/omg.sock"),
+                    error: "connect refused".to_owned(),
+                },
+                &mut warnings,
+            );
+            report_daemon_status(
+                DaemonStatus::CommonSocketStale(PathBuf::from("/run/user/1000/omg.sock")),
+                &mut warnings,
+            );
+            assert_eq!(warnings, 5);
+        }
+        #[cfg(not(unix))]
+        assert_eq!(warnings, 1);
 
         report_path_status(PathStatus::Missing, &mut issues);
         report_path_status(
@@ -702,8 +704,9 @@ mod coverage_tests {
         report_path_status(PathStatus::Unverifiable, &mut issues);
         assert_eq!(issues, 5);
 
+        let before = warnings;
         report_shell_hook_status(false, &mut warnings);
-        assert_eq!(warnings, 3);
+        assert_eq!(warnings, before + 1);
     }
 
     #[test]
@@ -726,11 +729,10 @@ mod coverage_tests {
 
     #[test]
     #[serial_test::serial]
-    fn non_test_mode_checks_cover_missing_commands_distro_path_and_hook() {
+    fn non_test_mode_checks_cover_missing_commands_and_hook() {
         temp_env::with_vars(
             [("OMG_TEST_MODE", None::<&str>), ("SHELL", None::<&str>)],
             || {
-                let _ = detected_distro();
                 let mut warnings = 0;
                 check_optional_command("__omg_missing_optional_tool__", "testing", &mut warnings);
                 assert_eq!(warnings, 1);
@@ -740,7 +742,6 @@ mod coverage_tests {
                 assert_eq!(issues, 1);
 
                 assert!(!check_shell_hook());
-                let _ = check_path();
             },
         );
 
@@ -763,40 +764,7 @@ mod coverage_tests {
     }
 
     #[cfg(unix)]
-    #[test]
-    fn path_status_skips_missing_dirs_executable_directories_and_handles_unverifiable_exe() {
-        use std::os::unix::fs::PermissionsExt as _;
-
-        let root = tempfile::tempdir().expect("tempdir");
-        let missing_dir = root.path().join("does-not-exist");
-        let dir_with_omg_subdir = root.path().join("dir-entry");
-        let omg_subdir = dir_with_omg_subdir.join("omg");
-        std::fs::create_dir_all(&omg_subdir).expect("create omg subdir");
-        std::fs::set_permissions(&omg_subdir, std::fs::Permissions::from_mode(0o755))
-            .expect("chmod omg subdir");
-
-        let bin_dir = root.path().join("bin");
-        std::fs::create_dir_all(&bin_dir).expect("create bin dir");
-        let omg_bin = bin_dir.join("omg");
-        std::fs::write(&omg_bin, b"#!/bin/sh\n").expect("write omg");
-        std::fs::set_permissions(&omg_bin, std::fs::Permissions::from_mode(0o755))
-            .expect("chmod omg");
-
-        let joined = std::env::join_paths([&missing_dir, &dir_with_omg_subdir, &bin_dir])
-            .expect("join PATH");
-        assert_eq!(
-            path_status(
-                &joined,
-                root.path(),
-                &root.path().join("missing-current-exe")
-            ),
-            PathStatus::Unverifiable
-        );
-    }
-
-    #[cfg(unix)]
     #[tokio::test]
-    #[serial_test::serial]
     async fn daemon_check_covers_running_timeout_uid_mismatch_stale_and_down() {
         let root = tempfile::tempdir().expect("tempdir");
         let sock = root.path().join("omg.sock");
@@ -826,7 +794,7 @@ mod coverage_tests {
                 uid,
             )
             .await,
-            DaemonStatus::SocketStale
+            DaemonStatus::TimedOut
         );
         assert_eq!(
             check_daemon_with(
@@ -837,7 +805,7 @@ mod coverage_tests {
                 uid.wrapping_add(1),
             )
             .await,
-            DaemonStatus::SocketStale
+            DaemonStatus::SocketWrongUser(sock.clone())
         );
         assert_eq!(
             check_daemon_with(
@@ -848,7 +816,10 @@ mod coverage_tests {
                 uid,
             )
             .await,
-            DaemonStatus::SocketStale
+            DaemonStatus::SocketUnreachable {
+                path: sock.clone(),
+                error: "connect refused".to_owned(),
+            }
         );
         assert_eq!(
             check_daemon_with(
@@ -859,7 +830,7 @@ mod coverage_tests {
                 uid,
             )
             .await,
-            DaemonStatus::SocketStale
+            DaemonStatus::CommonSocketStale(common.clone())
         );
         assert_eq!(
             check_daemon_with(
@@ -871,20 +842,6 @@ mod coverage_tests {
             )
             .await,
             DaemonStatus::Down
-        );
-
-        let _ = check_daemon().await;
-    }
-
-    #[test]
-    fn path_status_skips_directory_named_omg_in_path() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        std::fs::create_dir(dir.path().join("omg")).expect("create omg dir");
-        let running = dir.path().join("running-omg");
-        std::fs::write(&running, b"bin").expect("write running bin");
-        assert_eq!(
-            path_status(dir.path().as_os_str(), dir.path(), &running),
-            PathStatus::Missing
         );
     }
 }

@@ -25,9 +25,6 @@ pub struct MigrationManifest {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct PackageMapping {
     pub original_name: String,
-    pub category: String,
-    pub description: Option<String>,
-    pub alternatives: Vec<String>,
 }
 
 pub async fn export(output: &str) -> Result<()> {
@@ -89,6 +86,10 @@ pub async fn export(output: &str) -> Result<()> {
 }
 
 pub async fn import(manifest_path: &str, dry_run: bool) -> Result<()> {
+    import_with(manifest_path, dry_run, &LiveImportOps).await
+}
+
+async fn import_with(manifest_path: &str, dry_run: bool, ops: &impl ImportOps) -> Result<()> {
     let manifest_path = crate::core::safe_ops::validate_path_syntax(manifest_path)?;
 
     println!(
@@ -184,7 +185,7 @@ pub async fn import(manifest_path: &str, dry_run: bool) -> Result<()> {
         return Ok(());
     }
 
-    if import_plan.has_mutations() && !confirm_import(&import_plan).await? {
+    if import_plan.has_mutations() && !ops.confirm(&import_plan).await? {
         println!();
         println!(
             "  {} Migration import cancelled; no changes made",
@@ -206,7 +207,7 @@ pub async fn import(manifest_path: &str, dry_run: bool) -> Result<()> {
             style::sanitize_terminal_text(runtime),
             style::sanitize_terminal_text(version)
         );
-        if let Err(e) = install_import_runtime(runtime, version).await {
+        if let Err(e) = ops.install_runtime(runtime, version).await {
             println!(
                 "      {} Failed to install {runtime}: {e}",
                 style::maybe_color("✗", |t| t.red().to_string())
@@ -222,7 +223,7 @@ pub async fn import(manifest_path: &str, dry_run: bool) -> Result<()> {
             "    Installing {} packages...",
             import_plan.packages.to_install.len()
         );
-        if let Err(e) = install_import_packages(&import_plan.packages.to_install).await {
+        if let Err(e) = ops.install_packages(&import_plan.packages.to_install).await {
             println!(
                 "      {} Package installation failed: {e}",
                 style::maybe_color("✗", |t| t.red().to_string())
@@ -293,88 +294,51 @@ struct PackageMigrationPlan {
     unmapped: Vec<String>,
 }
 
-#[cfg(test)]
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum ImportEvent {
-    Consent,
-    Runtime {
-        name: String,
-        version: String,
-    },
-    Packages {
-        names: Vec<String>,
-        assume_yes: bool,
-    },
+trait ImportOps: Sync {
+    fn confirm(
+        &self,
+        plan: &ImportPlan<'_>,
+    ) -> impl std::future::Future<Output = Result<bool>> + Send;
+    fn install_runtime(
+        &self,
+        runtime: &str,
+        version: &str,
+    ) -> impl std::future::Future<Output = Result<()>> + Send;
+    fn install_packages(
+        &self,
+        packages: &[String],
+    ) -> impl std::future::Future<Output = Result<()>> + Send;
 }
 
-#[cfg(test)]
-#[derive(Clone)]
-struct ImportTestState {
-    inner: std::rc::Rc<std::cell::RefCell<ImportTestStateInner>>,
-}
+struct LiveImportOps;
 
-#[cfg(test)]
-struct ImportTestStateInner {
-    attended: bool,
-    confirmed: bool,
-    events: Vec<ImportEvent>,
-}
+impl ImportOps for LiveImportOps {
+    async fn confirm(&self, plan: &ImportPlan<'_>) -> Result<bool> {
+        validate_import_consent(console::user_attended())?;
 
-#[cfg(test)]
-impl ImportTestState {
-    fn new(attended: bool, confirmed: bool) -> Self {
-        Self {
-            inner: std::rc::Rc::new(std::cell::RefCell::new(ImportTestStateInner {
-                attended,
-                confirmed,
-                events: Vec::new(),
-            })),
-        }
+        let package_count = plan.packages.to_install.len();
+        let runtime_count = plan.runtimes.len();
+        tokio::task::spawn_blocking(move || {
+            dialoguer::Confirm::with_theme(&crate::cli::ui::prompt_theme())
+                .with_prompt(format!(
+                    "Apply this migration plan ({package_count} package installation(s), \
+                     {runtime_count} runtime installation(s))?"
+                ))
+                .default(false)
+                .interact()
+        })
+        .await
+        .map_err(|error| anyhow::anyhow!("Migration confirmation prompt task failed: {error}"))?
+        .map_err(Into::into)
     }
 
-    fn events(&self) -> Vec<ImportEvent> {
-        self.inner.borrow().events.clone()
+    async fn install_runtime(&self, runtime: &str, version: &str) -> Result<()> {
+        crate::cli::runtimes::restore_version(runtime, version).await
     }
 
-    fn confirm(&self) -> Result<bool> {
-        let mut inner = self.inner.borrow_mut();
-        validate_import_consent(inner.attended)?;
-        inner.events.push(ImportEvent::Consent);
-        Ok(inner.confirmed)
+    async fn install_packages(&self, packages: &[String]) -> Result<()> {
+        crate::cli::packages::install(packages, true, false, false).await
     }
-
-    fn record(&self, event: ImportEvent) {
-        self.inner.borrow_mut().events.push(event);
-    }
-}
-
-#[cfg(test)]
-thread_local! {
-    static IMPORT_TEST_STATE: std::cell::RefCell<Option<ImportTestState>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-#[cfg(test)]
-struct ImportTestStateGuard(Option<ImportTestState>);
-
-#[cfg(test)]
-impl Drop for ImportTestStateGuard {
-    fn drop(&mut self) {
-        IMPORT_TEST_STATE.with(|slot| {
-            slot.replace(self.0.take());
-        });
-    }
-}
-
-#[cfg(test)]
-fn install_import_test_state(state: ImportTestState) -> ImportTestStateGuard {
-    let previous = IMPORT_TEST_STATE.with(|slot| slot.replace(Some(state)));
-    ImportTestStateGuard(previous)
-}
-
-#[cfg(test)]
-fn import_test_state() -> Option<ImportTestState> {
-    IMPORT_TEST_STATE.with(|slot| slot.borrow().clone())
 }
 
 fn validate_import_consent(attended: bool) -> Result<()> {
@@ -384,56 +348,6 @@ fn validate_import_consent(attended: bool) -> Result<()> {
          Review the plan with --dry-run, then run the import from an interactive terminal."
     );
     Ok(())
-}
-
-async fn confirm_import(plan: &ImportPlan<'_>) -> Result<bool> {
-    #[cfg(test)]
-    if let Some(state) = import_test_state() {
-        return state.confirm();
-    }
-
-    validate_import_consent(console::user_attended())?;
-
-    let package_count = plan.packages.to_install.len();
-    let runtime_count = plan.runtimes.len();
-    tokio::task::spawn_blocking(move || {
-        dialoguer::Confirm::with_theme(&crate::cli::ui::prompt_theme())
-            .with_prompt(format!(
-                "Apply this migration plan ({package_count} package installation(s), \
-                 {runtime_count} runtime installation(s))?"
-            ))
-            .default(false)
-            .interact()
-    })
-    .await
-    .map_err(|error| anyhow::anyhow!("Migration confirmation prompt task failed: {error}"))?
-    .map_err(Into::into)
-}
-
-async fn install_import_runtime(runtime: &str, version: &str) -> Result<()> {
-    #[cfg(test)]
-    if let Some(state) = import_test_state() {
-        state.record(ImportEvent::Runtime {
-            name: runtime.to_owned(),
-            version: version.to_owned(),
-        });
-        return Ok(());
-    }
-
-    crate::cli::runtimes::restore_version(runtime, version).await
-}
-
-async fn install_import_packages(packages: &[String]) -> Result<()> {
-    #[cfg(test)]
-    if let Some(state) = import_test_state() {
-        state.record(ImportEvent::Packages {
-            names: packages.to_vec(),
-            assume_yes: true,
-        });
-        return Ok(());
-    }
-
-    crate::cli::packages::install(packages, true, false, false).await
 }
 
 fn plan_package_migration(
@@ -464,34 +378,7 @@ fn plan_package_migration(
 fn create_package_mapping(name: &str) -> PackageMapping {
     PackageMapping {
         original_name: name.to_string(),
-        category: categorize_package(name).to_string(),
-        description: None,
-        alternatives: get_alternatives(name),
     }
-}
-
-fn categorize_package(name: &str) -> &'static str {
-    if name.contains("lib") {
-        "library"
-    } else if name.contains("dev") {
-        "development"
-    } else if name.ends_with("-doc") || name.ends_with("-docs") {
-        "documentation"
-    } else {
-        "application"
-    }
-}
-
-fn get_alternatives(name: &str) -> Vec<String> {
-    let alternatives: &[&str] = match name {
-        "vim" => &["vim", "vim-nox", "neovim"],
-        "gcc" | "make" => &[name, "build-essential"],
-        "git" | "curl" | "wget" => &[name],
-        "python" => &["python3", "python"],
-        "nodejs" => &["nodejs", "node"],
-        _ => &[],
-    };
-    alternatives.iter().map(ToString::to_string).collect()
 }
 
 fn map_package(name: &str, from: &str, to: &str) -> String {
@@ -520,23 +407,83 @@ fn map_package(name: &str, from: &str, to: &str) -> String {
 mod tests {
     use super::*;
 
-    #[test]
-    fn test_categorize_package() {
-        assert_eq!(categorize_package("libc6"), "library");
-        assert_eq!(categorize_package("libssl-dev"), "library");
-        assert_eq!(categorize_package("python3-dev"), "development");
-        assert_eq!(categorize_package("gcc-docs"), "documentation");
-        assert_eq!(categorize_package("firefox"), "application");
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    enum ImportEvent {
+        Consent,
+        Runtime {
+            name: String,
+            version: String,
+        },
+        Packages {
+            names: Vec<String>,
+            assume_yes: bool,
+        },
+    }
+
+    struct MockImportOps {
+        attended: bool,
+        confirmed: bool,
+        events: std::sync::Mutex<Vec<ImportEvent>>,
+    }
+
+    impl MockImportOps {
+        fn new(attended: bool, confirmed: bool) -> Self {
+            Self {
+                attended,
+                confirmed,
+                events: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+
+        fn events(&self) -> Vec<ImportEvent> {
+            self.events.lock().expect("mock events lock").clone()
+        }
+    }
+
+    impl ImportOps for MockImportOps {
+        async fn confirm(&self, _plan: &ImportPlan<'_>) -> Result<bool> {
+            validate_import_consent(self.attended)?;
+            self.events
+                .lock()
+                .expect("mock events lock")
+                .push(ImportEvent::Consent);
+            Ok(self.confirmed)
+        }
+
+        async fn install_runtime(&self, runtime: &str, version: &str) -> Result<()> {
+            self.events
+                .lock()
+                .expect("mock events lock")
+                .push(ImportEvent::Runtime {
+                    name: runtime.to_owned(),
+                    version: version.to_owned(),
+                });
+            Ok(())
+        }
+
+        async fn install_packages(&self, packages: &[String]) -> Result<()> {
+            self.events
+                .lock()
+                .expect("mock events lock")
+                .push(ImportEvent::Packages {
+                    names: packages.to_vec(),
+                    assume_yes: true,
+                });
+            Ok(())
+        }
     }
 
     #[test]
-    fn test_get_alternatives() {
-        let alts = get_alternatives("vim");
-        assert!(alts.contains(&"neovim".to_string()));
-        assert!(alts.contains(&"vim".to_string()));
+    fn package_mapping_deserializes_minimal_and_legacy_v1_fields() {
+        let minimal: PackageMapping =
+            serde_json::from_str(r#"{"original_name":"git"}"#).expect("minimal mapping");
+        assert_eq!(minimal.original_name, "git");
 
-        let empty = get_alternatives("nonexistent-pkg-123");
-        assert!(empty.is_empty());
+        let legacy: PackageMapping = serde_json::from_str(
+            r#"{"original_name":"vim","category":"application","description":null,"alternatives":["neovim"]}"#,
+        )
+        .expect("legacy v1.0 mapping");
+        assert_eq!(legacy.original_name, "vim");
     }
 
     #[test]
@@ -626,55 +573,51 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn dry_run_returns_before_consent_or_mutation() {
         let (_dir, path) = import_fixture();
-        let state = ImportTestState::new(false, false);
-        let _guard = install_import_test_state(state.clone());
+        let ops = MockImportOps::new(false, false);
 
-        import(path.to_str().expect("UTF-8 path"), true)
+        import_with(path.to_str().expect("UTF-8 path"), true, &ops)
             .await
             .expect("dry run");
 
-        assert!(state.events().is_empty());
+        assert!(ops.events().is_empty());
     }
 
     #[tokio::test(flavor = "current_thread")]
     async fn cancelled_import_performs_no_mutations() {
         let (_dir, path) = import_fixture();
-        let state = ImportTestState::new(true, false);
-        let _guard = install_import_test_state(state.clone());
+        let ops = MockImportOps::new(true, false);
 
-        import(path.to_str().expect("UTF-8 path"), false)
+        import_with(path.to_str().expect("UTF-8 path"), false, &ops)
             .await
             .expect("cancelled import");
 
-        assert_eq!(state.events(), vec![ImportEvent::Consent]);
+        assert_eq!(ops.events(), vec![ImportEvent::Consent]);
     }
 
     #[tokio::test(flavor = "current_thread")]
     async fn unattended_import_fails_before_consent_or_mutation() {
         let (_dir, path) = import_fixture();
-        let state = ImportTestState::new(false, true);
-        let _guard = install_import_test_state(state.clone());
+        let ops = MockImportOps::new(false, true);
 
-        let error = import(path.to_str().expect("UTF-8 path"), false)
+        let error = import_with(path.to_str().expect("UTF-8 path"), false, &ops)
             .await
             .expect_err("unattended import must fail");
 
         assert!(error.to_string().contains("interactive terminal"));
-        assert!(state.events().is_empty());
+        assert!(ops.events().is_empty());
     }
 
     #[tokio::test(flavor = "current_thread")]
     async fn accepted_import_consents_once_before_mutation() {
         let (_dir, path) = import_fixture();
-        let state = ImportTestState::new(true, true);
-        let _guard = install_import_test_state(state.clone());
+        let ops = MockImportOps::new(true, true);
 
-        import(path.to_str().expect("UTF-8 path"), false)
+        import_with(path.to_str().expect("UTF-8 path"), false, &ops)
             .await
             .expect("accepted import");
 
         assert_eq!(
-            state.events(),
+            ops.events(),
             vec![
                 ImportEvent::Consent,
                 ImportEvent::Runtime {
@@ -694,8 +637,7 @@ mod tests {
         let (_dir, path) = import_fixture();
         let clean: serde_json::Value =
             serde_json::from_slice(&fs::read(&path).expect("manifest bytes")).expect("manifest");
-        let state = ImportTestState::new(true, true);
-        let _guard = install_import_test_state(state.clone());
+        let ops = MockImportOps::new(true, true);
 
         for (field, value, diagnostic) in [
             (
@@ -714,11 +656,11 @@ mod tests {
             fs::write(&path, manifest.to_string()).expect("write manifest");
 
             for dry_run in [true, false] {
-                let error = import(path.to_str().expect("UTF-8 path"), dry_run)
+                let error = import_with(path.to_str().expect("UTF-8 path"), dry_run, &ops)
                     .await
                     .expect_err("invalid manifest entry must fail");
                 assert!(error.to_string().contains(diagnostic), "{error:#}");
-                assert!(state.events().is_empty());
+                assert!(ops.events().is_empty());
             }
         }
     }

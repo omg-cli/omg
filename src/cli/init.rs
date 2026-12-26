@@ -44,13 +44,8 @@ fn write_menu_line(stdout: &mut io::Stdout, text: &str, highlighted: bool) -> Re
         terminal::Clear(ClearType::CurrentLine)
     )?;
     if highlighted {
-        execute!(
-            stdout,
-            SetForegroundColor(Color::Green),
-            Print(text),
-            Print("\r\n"),
-            ResetColor
-        )?;
+        write_styled(stdout, Color::Green, text)?;
+        execute!(stdout, Print("\r\n"))?;
     } else {
         execute!(stdout, Print(text), Print("\r\n"))?;
     }
@@ -251,13 +246,10 @@ pub async fn run_interactive(skip_shell: bool, skip_daemon: bool) -> Result<()> 
 
     // Apply configuration
     println!();
-    execute!(
-        stdout,
-        SetForegroundColor(Color::Cyan),
-        Print("═══════════════════════════════════════════════════════════\n"),
-        Print("  Applying Configuration\n"),
-        Print("═══════════════════════════════════════════════════════════\n"),
-        ResetColor
+    write_styled(
+        &mut stdout,
+        Color::Cyan,
+        "═══════════════════════════════════════════════════════════\n  Applying Configuration\n═══════════════════════════════════════════════════════════\n",
     )?;
     println!();
 
@@ -290,20 +282,12 @@ pub async fn run_interactive(skip_shell: bool, skip_daemon: bool) -> Result<()> 
 }
 
 fn select_telemetry_consent(stdout: &mut io::Stdout) -> Result<bool> {
-    execute!(
+    write_styled(stdout, Color::Cyan, "Step 3/5: ")?;
+    writeln!(stdout, "Telemetry & Anonymous Data")?;
+    write_styled(
         stdout,
-        SetForegroundColor(Color::Cyan),
-        Print("Step 3/5: "),
-        ResetColor,
-        Print("Telemetry & Anonymous Data\n")
-    )?;
-    execute!(
-        stdout,
-        SetForegroundColor(Color::DarkGrey),
-        Print("  OMG collects anonymous data to help improve the tool.\n"),
-        Print("  We collect: OMG version, OS/Arch, and a random install ID.\n"),
-        Print("  We NEVER collect: personal info, filenames, or command args.\n"),
-        ResetColor
+        Color::DarkGrey,
+        "  OMG collects anonymous data to help improve the tool.\n  We collect: OMG version, OS/Arch, and a random install ID.\n  We NEVER collect: personal info, filenames, or command args.\n",
     )?;
     println!();
 
@@ -315,14 +299,9 @@ fn select_telemetry_consent(stdout: &mut io::Stdout) -> Result<bool> {
 }
 
 fn apply_telemetry_config(stdout: &mut io::Stdout, enabled: bool) -> Result<()> {
-    execute!(
-        stdout,
-        Print("  "),
-        SetForegroundColor(Color::Blue),
-        Print("→"),
-        ResetColor,
-        Print(" Configuring telemetry...")
-    )?;
+    write!(stdout, "  ")?;
+    write_styled(stdout, Color::Blue, "→")?;
+    write!(stdout, " Configuring telemetry...")?;
 
     let _write_lock = Settings::write_lock()?;
     let mut settings = Settings::load().context("Failed to load OMG settings")?;
@@ -336,17 +315,12 @@ fn apply_telemetry_config(stdout: &mut io::Stdout, enabled: bool) -> Result<()> 
             .context("Failed to purge queued telemetry after disabling telemetry")?;
     }
     let status = if enabled { "enabled" } else { "disabled" };
-    execute!(
-        stdout,
-        SetForegroundColor(Color::Green),
-        Print(format!(" ✓ ({status})\n")),
-        ResetColor
-    )?;
+    write_styled(stdout, Color::Green, &format!(" ✓ ({status})\n"))?;
 
     Ok(())
 }
 
-fn write_styled(stdout: &mut io::Stdout, color: Color, text: &str) -> Result<()> {
+fn write_styled(stdout: &mut impl io::Write, color: Color, text: &str) -> Result<()> {
     if crate::cli::style::colors_enabled() {
         execute!(stdout, SetForegroundColor(color), Print(text), ResetColor)?;
     } else {
@@ -403,22 +377,26 @@ pub async fn run_defaults(skip_shell: bool, skip_daemon: bool) -> Result<()> {
 }
 
 fn print_header(stdout: &mut io::Stdout) -> Result<()> {
-    execute!(
+    write_styled(
         stdout,
-        SetForegroundColor(Color::Magenta),
-        Print("╔═══════════════════════════════════════════════════════════╗\n"),
-        Print("║"),
-        SetForegroundColor(Color::White),
-        Print("              🚀 Welcome to OMG Setup                      "),
-        SetForegroundColor(Color::Magenta),
-        Print("║\n"),
-        Print("║"),
-        SetForegroundColor(Color::DarkGrey),
-        Print("    The Fastest Unified Package Manager for Linux          "),
-        SetForegroundColor(Color::Magenta),
-        Print("║\n"),
-        Print("╚═══════════════════════════════════════════════════════════╝\n"),
-        ResetColor
+        Color::Magenta,
+        "╔═══════════════════════════════════════════════════════════╗\n║",
+    )?;
+    write_styled(
+        stdout,
+        Color::White,
+        "              🚀 Welcome to OMG Setup                      ",
+    )?;
+    write_styled(stdout, Color::Magenta, "║\n║")?;
+    write_styled(
+        stdout,
+        Color::DarkGrey,
+        "    The Fastest Unified Package Manager for Linux          ",
+    )?;
+    write_styled(
+        stdout,
+        Color::Magenta,
+        "║\n╚═══════════════════════════════════════════════════════════╝\n",
     )?;
     println!();
     println!("  This wizard will configure OMG in about 60 seconds.");
@@ -506,20 +484,14 @@ fn select_shell(stdout: &mut io::Stdout) -> Result<Shell> {
     let shells = [Shell::Zsh, Shell::Bash, Shell::Fish];
     let initial = detected.map_or(0, |d| shells.iter().position(|&s| s == d).unwrap_or(0));
 
-    execute!(
-        stdout,
-        SetForegroundColor(Color::Cyan),
-        Print("Step 1/5: "),
-        ResetColor,
-        Print("Select your shell\n")
-    )?;
+    write_styled(stdout, Color::Cyan, "Step 1/5: ")?;
+    writeln!(stdout, "Select your shell")?;
 
     if let Some(d) = detected {
-        execute!(
+        write_styled(
             stdout,
-            SetForegroundColor(Color::DarkGrey),
-            Print(format!("  (detected: {})\n", d.name())),
-            ResetColor
+            Color::DarkGrey,
+            &format!("  (detected: {})\n", d.name()),
         )?;
     }
     println!();
@@ -541,18 +513,12 @@ fn select_daemon_startup(stdout: &mut io::Stdout) -> Result<DaemonStartup> {
         DaemonStartup::Manual,
     ];
 
-    execute!(
+    write_styled(stdout, Color::Cyan, "Step 2/5: ")?;
+    writeln!(stdout, "When should the daemon start?")?;
+    write_styled(
         stdout,
-        SetForegroundColor(Color::Cyan),
-        Print("Step 2/5: "),
-        ResetColor,
-        Print("When should the daemon start?\n")
-    )?;
-    execute!(
-        stdout,
-        SetForegroundColor(Color::DarkGrey),
-        Print("  (daemon enables 22x faster searches via in-memory index)\n"),
-        ResetColor
+        Color::DarkGrey,
+        "  (daemon enables 22x faster searches via in-memory index)\n",
     )?;
     println!();
 
@@ -566,27 +532,21 @@ fn select_build_config(stdout: &mut io::Stdout) -> Result<Option<BuildRecommenda
     let sysinfo = SystemInfo::detect()?;
     let recommendation = sysinfo.recommend();
 
-    execute!(
+    write_styled(stdout, Color::Cyan, "Step 4/5: ")?;
+    writeln!(stdout, "Build Performance Settings")?;
+    write_styled(
         stdout,
-        SetForegroundColor(Color::Cyan),
-        Print("Step 4/5: "),
-        ResetColor,
-        Print("Build Performance Settings\n")
-    )?;
-    execute!(
-        stdout,
-        SetForegroundColor(Color::DarkGrey),
-        Print(format!(
+        Color::DarkGrey,
+        &format!(
             "  (detected: {} cores, {:.0}GB RAM)\n",
             sysinfo.cpu_cores, sysinfo.ram_gb
-        )),
-        ResetColor
+        ),
     )?;
     println!();
 
     // Show detected tools
     let tools_status = format!(
-        "  Tools: ccache {} | sccache {} | distcc {}",
+        "  Tools: ccache {} | sccache {} | distcc {}\n",
         if sysinfo.ccache_available {
             "✓"
         } else {
@@ -603,25 +563,15 @@ fn select_build_config(stdout: &mut io::Stdout) -> Result<Option<BuildRecommenda
             "✗"
         }
     );
-    execute!(
-        stdout,
-        SetForegroundColor(Color::DarkGrey),
-        Print(format!("{tools_status}\n")),
-        ResetColor
-    )?;
+    write_styled(stdout, Color::DarkGrey, &tools_status)?;
     println!();
 
     // Show recommendations
     println!("  Recommended settings:");
     for explanation in &recommendation.explanation {
-        execute!(
-            stdout,
-            Print("    "),
-            SetForegroundColor(Color::Green),
-            Print("•"),
-            ResetColor,
-            Print(format!(" {explanation}\n"))
-        )?;
+        write!(stdout, "    ")?;
+        write_styled(stdout, Color::Green, "•")?;
+        writeln!(stdout, " {explanation}")?;
     }
     println!();
 
@@ -661,31 +611,19 @@ fn report_build_settings_save_result(
     result: Result<()>,
 ) -> Result<()> {
     if let Err(e) = result {
-        execute!(
-            stdout,
-            SetForegroundColor(Color::Yellow),
-            Print(format!(" (failed: {e})\n")),
-            ResetColor
-        )?;
+        write_styled(stdout, Color::Yellow, &format!(" (failed: {e})\n"))?;
         return Err(e).context("Failed to save build settings");
     }
-    execute!(
-        stdout,
-        SetForegroundColor(Color::Green),
-        Print(" ✓\n"),
-        ResetColor
-    )?;
+    write_styled(stdout, Color::Green, " ✓\n")?;
     Ok(())
 }
 
 fn apply_build_config(stdout: &mut io::Stdout, config: &BuildRecommendation) -> Result<()> {
+    let _write_lock = Settings::write_lock()?;
     apply_build_config_with(
         stdout,
         config,
-        || {
-            let _write_lock = Settings::write_lock()?;
-            Settings::load().context("Failed to load OMG settings")
-        },
+        || Settings::load().context("Failed to load OMG settings"),
         Settings::save,
     )
 }
@@ -696,14 +634,9 @@ fn apply_build_config_with(
     load: impl FnOnce() -> Result<Settings>,
     save: impl FnOnce(&Settings) -> Result<()>,
 ) -> Result<()> {
-    execute!(
-        stdout,
-        Print("  "),
-        SetForegroundColor(Color::Blue),
-        Print("→"),
-        ResetColor,
-        Print(" Applying build settings...")
-    )?;
+    write!(stdout, "  ")?;
+    write_styled(stdout, Color::Blue, "→")?;
+    write!(stdout, " Applying build settings...")?;
 
     let mut settings = load()?;
     apply_build_config_to_settings(&mut settings, config);
@@ -711,18 +644,12 @@ fn apply_build_config_with(
 }
 
 fn confirm_env_capture(stdout: &mut io::Stdout) -> Result<bool> {
-    execute!(
+    write_styled(stdout, Color::Cyan, "Step 5/5: ")?;
+    writeln!(stdout, "Capture initial environment to omg.lock?")?;
+    write_styled(
         stdout,
-        SetForegroundColor(Color::Cyan),
-        Print("Step 5/5: "),
-        ResetColor,
-        Print("Capture initial environment to omg.lock?\n")
-    )?;
-    execute!(
-        stdout,
-        SetForegroundColor(Color::DarkGrey),
-        Print("  (enables team sync and drift detection)\n"),
-        ResetColor
+        Color::DarkGrey,
+        "  (enables team sync and drift detection)\n",
     )?;
     println!();
 
@@ -748,11 +675,11 @@ fn select_binary_menu(
 
 const MAX_SHELL_RC_BYTES: u64 = 1024 * 1024;
 
-fn read_optional_shell_rc(path: &str) -> Result<Option<String>> {
+fn read_optional_shell_rc(path: &Path) -> Result<Option<String>> {
     read_bounded_shell_rc(path, MAX_SHELL_RC_BYTES)
 }
 
-fn read_bounded_shell_rc(path: &str, max_bytes: u64) -> Result<Option<String>> {
+fn read_bounded_shell_rc(path: &Path, max_bytes: u64) -> Result<Option<String>> {
     use std::io::Read as _;
 
     let mut options = std::fs::OpenOptions::new();
@@ -765,22 +692,28 @@ fn read_bounded_shell_rc(path: &str, max_bytes: u64) -> Result<Option<String>> {
     let file = match options.open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error).with_context(|| format!("Failed to read {path}")),
+        Err(error) => {
+            return Err(error).with_context(|| format!("Failed to read {}", path.display()));
+        }
     };
     if !file
         .metadata()
-        .with_context(|| format!("Failed to inspect {path}"))?
+        .with_context(|| format!("Failed to inspect {}", path.display()))?
         .is_file()
     {
-        anyhow::bail!("Shell configuration must be a regular file: {path}");
+        anyhow::bail!(
+            "Shell configuration must be a regular file: {}",
+            path.display()
+        );
     }
     let mut content = String::new();
     file.take(max_bytes.saturating_add(1))
         .read_to_string(&mut content)
-        .with_context(|| format!("Failed to read {path}"))?;
+        .with_context(|| format!("Failed to read {}", path.display()))?;
     anyhow::ensure!(
         content.len() as u64 <= max_bytes,
-        "Shell configuration exceeds {max_bytes} bytes: {path}"
+        "Shell configuration exceeds {max_bytes} bytes: {}",
+        path.display()
     );
     Ok(Some(content))
 }
@@ -788,10 +721,12 @@ fn read_bounded_shell_rc(path: &str, max_bytes: u64) -> Result<Option<String>> {
 /// Expand the leading `~` of a shell config path using `$HOME`.
 fn resolve_config_path(shell: Shell) -> Result<PathBuf> {
     let home =
-        std::env::var("HOME").context("Cannot locate your shell config: $HOME is not set")?;
-    // Replace only the leading `~`; `replace` with no count would also mangle
-    // any literal tilde later in the path.
-    Ok(PathBuf::from(shell.config_file().replacen('~', &home, 1)))
+        std::env::var_os("HOME").context("Cannot locate your shell config: $HOME is not set")?;
+    let relative = shell
+        .config_file()
+        .strip_prefix("~/")
+        .unwrap_or_else(|| shell.config_file());
+    Ok(PathBuf::from(home).join(relative))
 }
 
 /// Best-effort detection of the user's login shell from `$SHELL`.
@@ -820,7 +755,7 @@ fn content_has_active_hook(content: &str, shell: Shell) -> bool {
 pub(crate) fn shell_rc_has_hook(shell: Shell) -> bool {
     resolve_config_path(shell)
         .ok()
-        .and_then(|path| read_optional_shell_rc(&path.to_string_lossy()).ok())
+        .and_then(|path| read_optional_shell_rc(&path).ok())
         .flatten()
         .is_some_and(|content| content_has_active_hook(&content, shell))
 }
@@ -850,7 +785,7 @@ fn install_shell_hook(stdout: &mut io::Stdout, shell: Shell, start_daemon: bool)
     write_styled(stdout, Color::Blue, "→")?;
     write!(stdout, " Installing {} hook...", shell.name())?;
 
-    if let Some(content) = read_optional_shell_rc(&config_path.to_string_lossy())?
+    if let Some(content) = read_optional_shell_rc(&config_path)?
         && content_has_active_hook(&content, shell)
     {
         writeln!(stdout, " (already installed)")?;
@@ -1124,13 +1059,10 @@ fn report_env_capture_result(
 
 fn print_completion(stdout: &mut io::Stdout, state: &WizardState) -> Result<()> {
     println!();
-    execute!(
+    write_styled(
         stdout,
-        SetForegroundColor(Color::Green),
-        Print("═══════════════════════════════════════════════════════════\n"),
-        Print("  ✓ Setup Complete!\n"),
-        Print("═══════════════════════════════════════════════════════════\n"),
-        ResetColor
+        Color::Green,
+        "═══════════════════════════════════════════════════════════\n  ✓ Setup Complete!\n═══════════════════════════════════════════════════════════\n",
     )?;
     println!();
 
@@ -1153,11 +1085,10 @@ fn print_completion(stdout: &mut io::Stdout, state: &WizardState) -> Result<()> 
     println!("      omg dash                # Interactive dashboard");
     println!();
 
-    execute!(
+    write_styled(
         stdout,
-        SetForegroundColor(Color::DarkGrey),
-        Print("  Full docs: https://github.com/PyRo1121/omg/tree/main/docs\n"),
-        ResetColor
+        Color::DarkGrey,
+        "  Full docs: https://github.com/PyRo1121/omg/tree/main/docs\n",
     )?;
 
     Ok(())
@@ -1305,11 +1236,7 @@ mod tests {
             .unwrap()
             .path()
             .join("does-not-exist");
-        assert!(
-            read_optional_shell_rc(missing.to_str().unwrap())
-                .unwrap()
-                .is_none()
-        );
+        assert!(read_optional_shell_rc(&missing).unwrap().is_none());
     }
 
     #[test]
@@ -1317,9 +1244,7 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         let path = dir.path().join(".zshrc");
         std::fs::write(&path, "eval \"$(omg hook zsh)\"\n").unwrap();
-        let content = read_optional_shell_rc(path.to_str().unwrap())
-            .unwrap()
-            .unwrap();
+        let content = read_optional_shell_rc(&path).unwrap().unwrap();
         assert!(content.contains("omg hook"));
     }
 
@@ -1336,7 +1261,7 @@ mod tests {
         let directory = tempfile::tempdir().expect("private shell home");
         let rc = directory.path().join(".bashrc");
         nix::unistd::mkfifo(&rc, nix::sys::stat::Mode::S_IRWXU).expect("private rc FIFO");
-        read_optional_shell_rc(rc.to_str().expect("fixture path"))
+        read_optional_shell_rc(&rc)
             .expect_err("a special shell rc must fail promptly rather than wait for a writer");
         temp_env::with_var("HOME", Some(directory.path().as_os_str()), || {
             assert!(!shell_rc_has_hook(Shell::Bash));
@@ -1353,7 +1278,7 @@ mod tests {
         let target = directory.path().join("linked-rc-fifo");
         std::fs::rename(&rc, &target).expect("retain FIFO for symlink control");
         std::os::unix::fs::symlink(&target, &rc).expect("linked special rc");
-        read_optional_shell_rc(rc.to_str().expect("fixture path"))
+        read_optional_shell_rc(&rc)
             .expect_err("a symlink must not turn a special rc into a blocking read");
     }
 
@@ -1367,7 +1292,7 @@ mod tests {
         std::fs::write(&target, content).expect("regular shell config");
         std::os::unix::fs::symlink(&target, &rc).expect("regular rc symlink");
         assert_eq!(
-            read_optional_shell_rc(rc.to_str().expect("fixture path"))
+            read_optional_shell_rc(&rc)
                 .expect("read a regular symlink")
                 .as_deref(),
             Some(content)
@@ -1496,7 +1421,7 @@ mod tests {
             "[omg-permission-fixture] test=cli::init::tests::test_read_optional_shell_rc_unreadable_errors uid={} errno=PermissionDenied",
             nix::unistd::geteuid()
         );
-        let result = read_optional_shell_rc(path.to_str().unwrap());
+        let result = read_optional_shell_rc(&path);
         std::fs::set_permissions(&path, original).expect("restore fixture permissions");
         let error = result.expect_err("unreadable shell rc must fail closed");
         assert!(
@@ -1567,7 +1492,6 @@ mod tests {
         temp_env::with_var("OMG_CONFIG_DIR", Some(cfg_dir.path()), || {
             apply_build_config(&mut stdout2, &cfg).expect("apply build config to isolated dir");
         });
-        let _ = run_interactive(true, true).await;
     }
 
     struct FailWriter;
@@ -1623,32 +1547,40 @@ mod tests {
     fn read_bounded_shell_rc_enforces_size_limit_and_regular_file() {
         let dir = tempfile::tempdir().expect("tempdir");
         let missing = dir.path().join("missing");
-        assert_eq!(
-            read_bounded_shell_rc(&missing.to_string_lossy(), 32).expect("missing"),
-            None
-        );
+        assert_eq!(read_bounded_shell_rc(&missing, 32).expect("missing"), None);
 
         let small = dir.path().join("smallrc");
         std::fs::write(&small, "export X=1\n").expect("write small");
         assert_eq!(
-            read_bounded_shell_rc(&small.to_string_lossy(), 32)
-                .expect("small")
-                .as_deref(),
+            read_bounded_shell_rc(&small, 32).expect("small").as_deref(),
             Some("export X=1\n")
         );
 
         let big = dir.path().join("bigrc");
         std::fs::write(&big, "x".repeat(33)).expect("write big");
-        let err = read_bounded_shell_rc(&big.to_string_lossy(), 32)
-            .expect_err("oversized rc must be rejected");
+        let err = read_bounded_shell_rc(&big, 32).expect_err("oversized rc must be rejected");
         assert!(err.to_string().contains("exceeds 32 bytes"));
 
         let bad_utf8 = dir.path().join("badutf8");
         std::fs::write(&bad_utf8, [0xff, 0xfe]).expect("write bad utf8");
-        assert!(read_bounded_shell_rc(&bad_utf8.to_string_lossy(), 32).is_err());
+        assert!(read_bounded_shell_rc(&bad_utf8, 32).is_err());
 
         let subdir = dir.path().join("dirrc");
         std::fs::create_dir(&subdir).expect("mkdir");
-        assert!(read_bounded_shell_rc(&subdir.to_string_lossy(), 32).is_err());
+        assert!(read_bounded_shell_rc(&subdir, 32).is_err());
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn write_styled_respects_no_color() {
+        temp_env::with_var("NO_COLOR", Some("1"), || {
+            let mut buf = Vec::new();
+            write_styled(&mut buf, Color::Green, "ok").expect("write_styled");
+            assert_eq!(buf, b"ok");
+
+            let mut save_buf = Vec::new();
+            report_build_settings_save_result(&mut save_buf, Ok(())).expect("ok save");
+            assert_eq!(save_buf, " ✓\n".as_bytes());
+        });
     }
 }

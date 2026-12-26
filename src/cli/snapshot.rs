@@ -108,70 +108,80 @@ pub async fn create(message: Option<String>) -> Result<()> {
     println!("{} Creating snapshot...\n", style::runtime("OMG"));
 
     let state = EnvironmentState::capture().await?;
-    let (_index_lock, mut index) = load_index_for_update()?;
+    let runtime_count = state.runtimes.len();
+    let package_count = state.packages.len();
 
-    // UUID-backed IDs make collisions practically impossible; still refuse to
-    // overwrite an existing snapshot instead of silently replacing it.
-    let id = generate_snapshot_id();
-    let snapshot_path = snapshots_dir().join(format!("{id}.json"));
-    anyhow::ensure!(
-        !snapshot_path.exists(),
-        "Snapshot '{id}' already exists; refusing to overwrite it"
-    );
+    // Perform index locking, snapshot writing, and index persistence off the
+    // async executor so flock/FS operations never block Tokio worker threads.
+    let message_task = message.clone();
+    let id = tokio::task::spawn_blocking(move || -> Result<String> {
+        let (_index_lock, mut index) = load_index_for_update()?;
 
-    let snapshot = Snapshot {
-        id: id.clone(),
-        message: message.clone(),
-        created_at: jiff::Timestamp::now().as_second(),
-        state,
-    };
+        // UUID-backed IDs make collisions practically impossible; still refuse to
+        // overwrite an existing snapshot instead of silently replacing it.
+        let id = generate_snapshot_id();
+        let dir = snapshots_dir();
+        let snapshot_path = dir.join(format!("{id}.json"));
+        match fs::symlink_metadata(&snapshot_path) {
+            Ok(_) => anyhow::bail!("Snapshot '{id}' already exists; refusing to overwrite it"),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!(
+                        "Failed to inspect snapshot path: {}",
+                        snapshot_path.display()
+                    )
+                });
+            }
+        }
 
-    let snapshot_content = serde_json::to_string_pretty(&snapshot)?;
-    files::ensure_size(
-        snapshot_content.len() as u64,
-        "snapshot file",
-        &snapshot_path,
-    )?;
-    index.snapshots.push(SnapshotMeta {
-        id: id.clone(),
-        message: message.clone(),
-        created_at: snapshot.created_at,
-        hash: snapshot.state.hash.clone(),
-    });
-    let index_path = index_path();
-    let index_content = encode_index(&index, &index_path)?;
+        let snapshot = Snapshot {
+            id: id.clone(),
+            message: message_task.clone(),
+            created_at: jiff::Timestamp::now().as_second(),
+            state,
+        };
 
-    // Save snapshot file off the async executor (Tokio blocking guidelines).
-    // Claim the path with a hard link instead of `persist` rename: link fails
-    // with AlreadyExists when another `create` wins the race, so the
-    // non-overwrite guarantee holds atomically. The temp file is fully synced
-    // before linking, so no torn file lands.
-    let dir = snapshots_dir();
-    let snapshot_path_task = snapshot_path.clone();
-    let id_task = id.clone();
-    tokio::task::spawn_blocking(move || {
-        write_snapshot_file_exclusive(&dir, &snapshot_path_task, &id_task, &snapshot_content)
-    })
-    .await
-    .context("Snapshot writer task failed")??;
+        let snapshot_content = serde_json::to_string_pretty(&snapshot)?;
+        files::ensure_size(
+            snapshot_content.len() as u64,
+            "snapshot file",
+            &snapshot_path,
+        )?;
+        index.snapshots.push(SnapshotMeta {
+            id: id.clone(),
+            message: message_task,
+            created_at: snapshot.created_at,
+            hash: snapshot.state.hash,
+        });
+        let index_path = index_path();
+        let index_content = encode_index(&index, &index_path)?;
 
-    tokio::task::spawn_blocking(move || save_index(&index_path, index_content))
-        .await
-        .context("Snapshot index writer task failed")?
-        .with_context(|| {
+        // Claim the path with a hard link instead of `persist` rename: link fails
+        // with AlreadyExists when another `create` wins the race, so the
+        // non-overwrite guarantee holds atomically. The temp file is fully synced
+        // before linking, so no torn file lands.
+        write_snapshot_file_exclusive(&dir, &snapshot_path, &id, &snapshot_content)?;
+
+        save_index(&index_path, index_content).with_context(|| {
             format!(
                 "Could not confirm the index update for snapshot '{id}'. \
                  Recover the saved snapshot with `omg snapshot restore {id}`"
             )
         })?;
 
+        Ok(id)
+    })
+    .await
+    .context("Snapshot creation task failed")??;
+
     println!("  {} Snapshot created!", style::positive("✓"));
     println!("  ID: {}", style::accent(&id));
     if let Some(msg) = &message {
         println!("  Message: {}", style::sanitize_terminal_text(msg));
     }
-    println!("  Runtimes: {}", snapshot.state.runtimes.len());
-    println!("  Packages: {}", snapshot.state.packages.len());
+    println!("  Runtimes: {runtime_count}");
+    println!("  Packages: {package_count}");
     println!();
     println!(
         "  Restore with: {}",
@@ -196,7 +206,10 @@ fn write_snapshot_file_exclusive(
     let sync_ctx = format!("Failed to sync snapshot: {}", snapshot_path.display());
     temp.as_file().sync_all().context(sync_ctx)?;
     match std::fs::hard_link(temp.path(), snapshot_path) {
-        Ok(()) => Ok(()),
+        Ok(()) => {
+            crate::core::safe_ops::sync_parent_directory_sync(snapshot_path)?;
+            Ok(())
+        }
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
             anyhow::bail!("Snapshot '{id}' already exists; refusing to overwrite it")
         }
@@ -305,6 +318,26 @@ fn parse_snapshot(id: &str, content: &str, path: &Path) -> Result<Snapshot> {
     Ok(snapshot)
 }
 
+fn load_snapshot_file(id: &str, snapshot_path: &Path) -> Result<Snapshot> {
+    match fs::symlink_metadata(snapshot_path) {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            anyhow::bail!("Snapshot '{id}' not found");
+        }
+        Err(error) => {
+            return Err(error).with_context(|| {
+                format!(
+                    "Failed to inspect snapshot file: {}",
+                    snapshot_path.display()
+                )
+            });
+        }
+    }
+
+    let content = files::read_utf8(snapshot_path, "snapshot file", Symlinks::Refuse)?;
+    parse_snapshot(id, &content, snapshot_path)
+}
+
 /// Restore a snapshot
 pub async fn restore(id: &str, dry_run: bool, yes: bool) -> Result<()> {
     validate_snapshot_id(id)?;
@@ -320,14 +353,14 @@ pub async fn restore(id: &str, dry_run: bool, yes: bool) -> Result<()> {
         style::caution(id)
     );
 
-    // Load snapshot
+    // Load snapshot off the async executor, using symlink_metadata so broken
+    // symlinks are refused instead of misreported as "not found".
     let snapshot_path = snapshots_dir().join(format!("{id}.json"));
-    if !snapshot_path.exists() {
-        anyhow::bail!("Snapshot '{id}' not found");
-    }
-
-    let content = files::read_utf8(&snapshot_path, "snapshot file", Symlinks::Refuse)?;
-    let snapshot = parse_snapshot(id, &content, &snapshot_path)?;
+    let id_owned = id.to_string();
+    let snapshot =
+        tokio::task::spawn_blocking(move || load_snapshot_file(&id_owned, &snapshot_path))
+            .await
+            .context("Snapshot reader task failed")??;
     anyhow::ensure!(
         snapshot.state.schema_version <= EnvironmentState::SCHEMA_VERSION,
         "Snapshot '{id}' uses schema {}, which requires a newer omg",
@@ -448,10 +481,14 @@ pub async fn restore(id: &str, dry_run: bool, yes: bool) -> Result<()> {
         );
 
         if console::user_attended() {
-            let confirm = dialoguer::Confirm::new()
-                .with_prompt("Do you want to apply all snapshot changes?")
-                .default(false)
-                .interact()?;
+            let confirm = tokio::task::spawn_blocking(|| {
+                dialoguer::Confirm::new()
+                    .with_prompt("Do you want to apply all snapshot changes?")
+                    .default(false)
+                    .interact()
+            })
+            .await
+            .context("Confirmation prompt task failed")??;
 
             if !confirm {
                 println!("  {} Snapshot restore cancelled", style::info("ℹ"));
@@ -633,5 +670,35 @@ mod tests {
         print_extra_runtimes(&extras, &current);
         print_already_satisfied(&extras);
         print_already_satisfied(&[]);
+    }
+
+    #[test]
+    fn load_snapshot_file_handles_missing_valid_and_broken_symlink() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let missing = dir.path().join("snap-missing.json");
+        let err = load_snapshot_file("snap-missing", &missing).expect_err("missing must fail");
+        assert!(err.to_string().contains("not found"));
+
+        let valid = dir.path().join("snap-ok.json");
+        fs::write(
+            &valid,
+            r#"{"id":"snap-ok","created_at":0,"state":{"runtimes":{},"packages":[],"timestamp":0,"hash":""}}"#,
+        )
+        .expect("write snapshot");
+        let loaded = load_snapshot_file("snap-ok", &valid).expect("valid snapshot");
+        assert_eq!(loaded.id, "snap-ok");
+
+        #[cfg(unix)]
+        {
+            let broken_link = dir.path().join("snap-link.json");
+            std::os::unix::fs::symlink(dir.path().join("nonexistent-target.json"), &broken_link)
+                .expect("create broken symlink");
+            let link_err = load_snapshot_file("snap-link", &broken_link)
+                .expect_err("broken symlink must be refused, not reported as not found");
+            assert!(
+                link_err.to_string().contains("not a regular file"),
+                "expected symlink refusal, got: {link_err}"
+            );
+        }
     }
 }

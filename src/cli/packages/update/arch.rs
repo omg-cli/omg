@@ -108,17 +108,13 @@ fn check_aur_build_policy(
     Ok(())
 }
 
-const fn includes_official_updates(aur_only: bool) -> bool {
-    !aur_only
-}
-
 const fn should_sync_official_databases(
     no_sync: bool,
     check_only: bool,
     dry_run: bool,
     aur_only: bool,
 ) -> bool {
-    includes_official_updates(aur_only) && should_sync(no_sync, check_only, dry_run)
+    !aur_only && should_sync(no_sync, check_only, dry_run)
 }
 
 const fn update_phase_context(
@@ -401,10 +397,6 @@ fn print_update_completion(
     }
 }
 
-fn noop_deferred_upgrade() -> std::future::Ready<Result<()>> {
-    std::future::ready(Ok(()))
-}
-
 async fn apply_official_updates<FDef, FDir>(
     official_count: usize,
     needs_deferred_sync: bool,
@@ -437,51 +429,48 @@ where
     }
 }
 
-fn finish_update_history_op(
-    history: &crate::core::history::HistoryManager,
-    changes: Vec<PackageChange>,
-    result: Result<()>,
-) -> Result<()> {
-    history.finish_operation(
-        crate::core::history::TransactionType::Update,
-        changes,
-        result,
-    )
+struct AurBuildOutcome<'a> {
+    installed: Vec<PackageChange>,
+    installed_count: usize,
+    failures: &'a [(&'a str, &'a anyhow::Error)],
+    skipped_outputs: &'a [String],
 }
 
 fn finalize_aur_build_outputs(
     aur_updates: &mut Vec<PackageChange>,
-    installed: Vec<PackageChange>,
-    installed_count: usize,
-    failures: &[(&str, &anyhow::Error)],
-    skipped_outputs: &[String],
-    history: &crate::core::history::HistoryManager,
-    record: fn(&crate::core::history::HistoryManager, Vec<PackageChange>, Result<()>) -> Result<()>,
+    outcome: AurBuildOutcome<'_>,
+    record_installed: impl FnOnce(Vec<PackageChange>) -> Result<()>,
 ) -> Result<()> {
-    let failed_count = failures.len() + skipped_outputs.len();
-    for (package_base, error) in failures {
+    let failed_count = outcome.failures.len() + outcome.skipped_outputs.len();
+    for (package_base, error) in outcome.failures {
         let error = style::sanitize_terminal_text(&format!("{error:#}"));
         println!(
             "  {} {}: {error}",
             style::negative("✗"),
-            style::package(package_base)
+            style::package(&style::sanitize_terminal_text(package_base))
         );
     }
-    if !skipped_outputs.is_empty() {
+    if !outcome.skipped_outputs.is_empty() {
+        let sanitized: Vec<_> = outcome
+            .skipped_outputs
+            .iter()
+            .map(|output| style::sanitize_terminal_text(output))
+            .collect();
         modern_ui::print_warning(&format!(
             "Skipped {} AUR output(s) after prerequisite failures: {}",
-            skipped_outputs.len(),
-            skipped_outputs.join(", ")
+            outcome.skipped_outputs.len(),
+            sanitized.join(", ")
         ));
     }
     if failed_count > 0 {
         modern_ui::print_warning(&format!(
-            "Upgraded {installed_count} packages, {failed_count} failed"
+            "Upgraded {} packages, {failed_count} failed",
+            outcome.installed_count
         ));
         // Keep installed split-package outputs available for rollback
         // even when a different base fails in the same build wave.
-        if !installed.is_empty() {
-            record(history, installed, Ok(())).with_context(|| {
+        if !outcome.installed.is_empty() {
+            record_installed(outcome.installed).with_context(|| {
                 format!(
                     "{failed_count} update failures and an error recording installed AUR packages"
                 )
@@ -489,7 +478,7 @@ fn finalize_aur_build_outputs(
         }
         anyhow::bail!("{failed_count} package(s) failed to update");
     }
-    *aur_updates = installed;
+    *aur_updates = outcome.installed;
     Ok(())
 }
 
@@ -553,12 +542,19 @@ async fn execute_aur_update_wave(
         let failures: Vec<(&str, &anyhow::Error)> = build_summary.failures().collect();
         finalize_aur_build_outputs(
             &mut aur_updates,
-            installed,
-            *installed_count,
-            &failures,
-            build_summary.skipped_outputs(),
-            history,
-            finish_update_history_op,
+            AurBuildOutcome {
+                installed,
+                installed_count: *installed_count,
+                failures: &failures,
+                skipped_outputs: build_summary.skipped_outputs(),
+            },
+            |changes| {
+                history.finish_operation(
+                    crate::core::history::TransactionType::Update,
+                    changes,
+                    Ok(()),
+                )
+            },
         )
     }
     .await;
@@ -634,7 +630,7 @@ where
         pm.sync().await?;
     }
 
-    let skip_aur = crate::core::paths::test_mode() || crate::core::env::distro::is_debian_like();
+    let skip_aur = crate::core::paths::test_mode();
     let check_detail = if aur_only {
         "AUR"
     } else if skip_aur {
@@ -649,7 +645,7 @@ where
     // vs the AUR index or RPC): overlap them instead of paying the sum.
     // Rendering below stays ordered, so output matches the serial run.
     let official_fut = async {
-        if !includes_official_updates(aur_only) {
+        if aur_only {
             return Ok(Vec::new());
         }
         match try_daemon_list_updates().await {
@@ -787,12 +783,9 @@ where
         let result = apply_official_updates(
             official_count,
             needs_deferred_sync,
-            crate::package_managers::arch::run_privileged_operation(
-                "update",
-                &[],
-                &[],
-                noop_deferred_upgrade,
-            ),
+            crate::package_managers::arch::run_privileged_operation("update", &[], &[], || {
+                std::future::ready(Ok(()))
+            }),
             pm.update(),
         )
         .await;
@@ -918,23 +911,10 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn refresh_aur_history_versions_reads_installed_and_handles_missing_db() {
-        struct RestoreAlpm;
-        impl Drop for RestoreAlpm {
-            fn drop(&mut self) {
-                crate::core::paths::reset_test_overrides();
-                crate::package_managers::alpm_direct::clear_alpm_cache();
-            }
-        }
-
-        let dir = tempfile::tempdir().expect("alpm fixture");
-        let root = dir.path().join("root");
-        let db = dir.path().join("db");
+        let (dir, root, db) = super::super::super::test_support::create_alpm_fixture();
         let local = db.join("local");
         let sync = db.join("sync");
-        std::fs::create_dir_all(&root).expect("root");
         std::fs::create_dir_all(local.join("demo-2.0-1")).expect("local pkg");
-        std::fs::create_dir_all(&sync).expect("sync");
-        std::fs::write(local.join("ALPM_DB_VERSION"), "9\n").expect("db ver");
         std::fs::write(
             local.join("demo-2.0-1/desc"),
             "%NAME%\ndemo\n\n%VERSION%\n2.0-1\n\n%ARCH%\nx86_64\n\n%SIZE%\n1024\n\n",
@@ -948,7 +928,7 @@ mod tests {
             tar.finish().expect("finish empty sync db");
         }
 
-        let _restore = RestoreAlpm;
+        let _restore = super::super::super::test_support::RestoreAlpm;
         crate::package_managers::alpm_direct::clear_alpm_cache();
         crate::core::paths::set_test_overrides(Some(root.clone()), Some(db));
 
@@ -996,23 +976,10 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn mock_arch_update_dry_run_and_check_only_cover_summary_paths() {
-        struct RestoreAlpm;
-        impl Drop for RestoreAlpm {
-            fn drop(&mut self) {
-                crate::core::paths::reset_test_overrides();
-                crate::package_managers::alpm_direct::clear_alpm_cache();
-            }
-        }
-
-        let dir = tempfile::tempdir().expect("mock update fixture");
-        let root = dir.path().join("root");
-        let db = dir.path().join("db");
+        let (dir, root, db) = super::super::super::test_support::create_alpm_fixture();
         let pacman_conf = dir.path().join("pacman.conf");
-        std::fs::create_dir_all(&root).expect("root");
-        std::fs::create_dir_all(db.join("local")).expect("local db");
-        std::fs::create_dir_all(db.join("sync")).expect("sync db");
         std::fs::write(&pacman_conf, "[options]\nSigLevel = Never\n").expect("pacman.conf");
-        let _restore = RestoreAlpm;
+        let _restore = super::super::super::test_support::RestoreAlpm;
         crate::core::paths::set_test_overrides(Some(root), Some(db));
 
         let manager = crate::package_managers::mock::MockPackageManager::new_in("arch", dir.path());
@@ -1163,21 +1130,12 @@ mod tests {
             ],
             || {
                 rt.block_on(async {
-                    fn record_err(
-                        _: &crate::core::history::HistoryManager,
-                        _: Vec<PackageChange>,
-                        _: Result<()>,
-                    ) -> Result<()> {
-                        anyhow::bail!("history write failed")
-                    }
-
                     print_no_updates_notice(0, false, false);
                     print_no_updates_notice(1, true, true);
                     print_update_completion(2, 0, false);
                     print_update_completion(0, 0, false);
                     print_update_completion(0, 1, false);
 
-                    noop_deferred_upgrade().await.expect("noop upgrade");
                     apply_official_updates(
                         2,
                         true,
@@ -1210,17 +1168,25 @@ mod tests {
                         hist_dir.path().join("history.json"),
                     )
                     .expect("history manager");
+                    let record_ok = |changes: Vec<PackageChange>| {
+                        history.finish_operation(
+                            crate::core::history::TransactionType::Update,
+                            changes,
+                            Ok(()),
+                        )
+                    };
 
                     let mut aur_ok = history_changes(vec![update_info("paru", "AUR")]);
                     let installed_ok = aur_ok.clone();
                     finalize_aur_build_outputs(
                         &mut aur_ok,
-                        installed_ok,
-                        1,
-                        &[],
-                        &[],
-                        &history,
-                        finish_update_history_op,
+                        AurBuildOutcome {
+                            installed: installed_ok,
+                            installed_count: 1,
+                            failures: &[],
+                            skipped_outputs: &[],
+                        },
+                        record_ok,
                     )
                     .expect("clean aur build wave");
 
@@ -1249,36 +1215,39 @@ mod tests {
                     assert!(
                         finalize_aur_build_outputs(
                             &mut aur_partial,
-                            Vec::new(),
-                            0,
-                            &[("broken-aur", &build_err)],
-                            &skipped,
-                            &history,
-                            finish_update_history_op,
+                            AurBuildOutcome {
+                                installed: Vec::new(),
+                                installed_count: 0,
+                                failures: &[("broken-aur", &build_err)],
+                                skipped_outputs: &skipped,
+                            },
+                            record_ok,
                         )
                         .is_err()
                     );
                     assert!(
                         finalize_aur_build_outputs(
                             &mut aur_partial,
-                            installed_partial.clone(),
-                            1,
-                            &[("broken-aur", &build_err)],
-                            &skipped,
-                            &history,
-                            finish_update_history_op,
+                            AurBuildOutcome {
+                                installed: installed_partial.clone(),
+                                installed_count: 1,
+                                failures: &[("broken-aur", &build_err)],
+                                skipped_outputs: &skipped,
+                            },
+                            record_ok,
                         )
                         .is_err()
                     );
                     assert!(
                         finalize_aur_build_outputs(
                             &mut aur_partial,
-                            installed_partial,
-                            1,
-                            &[("broken-aur", &build_err)],
-                            &skipped,
-                            &history,
-                            record_err,
+                            AurBuildOutcome {
+                                installed: installed_partial,
+                                installed_count: 1,
+                                failures: &[("broken-aur", &build_err)],
+                                skipped_outputs: &skipped,
+                            },
+                            |_| anyhow::bail!("history write failed"),
                         )
                         .is_err()
                     );
@@ -1322,11 +1291,9 @@ mod tests {
 
     #[test]
     fn aur_only_excludes_every_official_update_entry_point() {
-        assert!(!includes_official_updates(true));
         assert!(!should_sync_official_databases(false, false, false, true));
         assert!(!should_sync_official_databases(true, false, false, true));
 
-        assert!(includes_official_updates(false));
         assert!(should_sync_official_databases(false, false, false, false));
         assert!(!should_sync_official_databases(true, false, false, false));
         assert!(!should_sync_official_databases(false, true, false, false));

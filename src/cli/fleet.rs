@@ -16,10 +16,35 @@ impl LocalCommandRunner for FleetCommands {
 }
 
 /// Show fleet status
-pub async fn status(_ctx: &CliContext) -> Result<()> {
+pub async fn status(ctx: &CliContext) -> Result<()> {
     use crate::cli::packages::execute_cmd;
 
-    execute_cmd(fleet_status_view(&license::fetch_team_members().await?))
+    let members = license::fetch_team_members().await?;
+    if ctx.json {
+        let now = jiff::Timestamp::now().as_second();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&fleet_status_json(&members, now))?
+        );
+        return Ok(());
+    }
+    execute_cmd(fleet_status_view(&members))
+}
+
+fn fleet_status_json(members: &[license::TeamMember], now: i64) -> serde_json::Value {
+    let total_machines = members.len();
+    let active_machines = members.iter().filter(|m| m.is_active).count();
+    let online_machines = members
+        .iter()
+        .filter(|m| online_in_last_day(&m.last_seen_at, now))
+        .count();
+    serde_json::json!({
+        "total_machines": total_machines,
+        "online_machines": online_machines,
+        "active_machines": active_machines,
+        "inactive_machines": total_machines.saturating_sub(active_machines),
+        "members": members,
+    })
 }
 
 fn fleet_status_view(members: &[license::TeamMember]) -> Cmd<()> {
@@ -144,5 +169,11 @@ mod tests {
         assert!(rows[9].starts_with("💻 host-19 "));
         assert_eq!(rows[10], "... and 2 more");
         assert!(rows.iter().all(|row| !row.chars().any(char::is_control)));
+
+        let json = fleet_status_json(&members, 86_400);
+        assert_eq!(json["total_machines"], 24);
+        assert_eq!(json["active_machines"], 12);
+        assert_eq!(json["inactive_machines"], 12);
+        assert_eq!(json["online_machines"], 0);
     }
 }

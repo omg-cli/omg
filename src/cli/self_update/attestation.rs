@@ -13,6 +13,7 @@ use crate::cli::style;
 /// Repository used to verify Sigstore build-provenance attestations.
 const ATTESTATION_REPO: &str = "omg-cli/omg";
 pub(super) const ATTESTATION_TIMEOUT: Duration = Duration::from_mins(1);
+const MAX_ATTESTATION_STDERR_BYTES: usize = 4096;
 
 /// Explicit opt-in that downgrades the provenance gate from fail-closed to
 /// warning-only.
@@ -188,11 +189,28 @@ fn build_attestation_command(
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .kill_on_drop(true);
     #[cfg(unix)]
     command.process_group(0);
     command
+}
+
+async fn read_bounded_stderr(mut stderr: tokio::process::ChildStderr) -> Vec<u8> {
+    use tokio::io::AsyncReadExt as _;
+
+    let mut captured = Vec::new();
+    let mut buf = [0u8; 1024];
+    while let Ok(read) = stderr.read(&mut buf).await {
+        if read == 0 {
+            break;
+        }
+        let remaining = MAX_ATTESTATION_STDERR_BYTES.saturating_sub(captured.len());
+        if remaining > 0 {
+            captured.extend_from_slice(&buf[..read.min(remaining)]);
+        }
+    }
+    captured
 }
 
 pub(super) async fn verify_attestation_with_candidates(
@@ -223,8 +241,16 @@ pub(super) async fn verify_attestation_with_candidates(
         .context("Failed to execute GitHub CLI attestation check")?;
     #[cfg(unix)]
     let child_group = child.id();
+    let stderr = child
+        .stderr
+        .take()
+        .context("Missing GitHub CLI attestation stderr")?;
 
-    let Ok(status) = tokio::time::timeout(deadline, child.wait()).await else {
+    let Ok((status, stderr_bytes)) = tokio::time::timeout(deadline, async {
+        tokio::join!(child.wait(), read_bounded_stderr(stderr))
+    })
+    .await
+    else {
         let timeout = || format!("GitHub CLI attestation check timed out after {deadline:?}");
         #[cfg(unix)]
         if let Some(group) = child_group {
@@ -248,9 +274,18 @@ pub(super) async fn verify_attestation_with_candidates(
         }
         Ok(true)
     } else {
+        let details = style::sanitize_terminal_text(&String::from_utf8_lossy(&stderr_bytes));
+        let details = details.trim();
+        let detail_suffix = if details.is_empty() {
+            String::new()
+        } else {
+            format!("\n  gh stderr: {details}")
+        };
         Err(anyhow::anyhow!(
-            "Sigstore attestation verification FAILED for {}. Possible \
-             supply-chain tampering. Run manually to inspect:\n  gh attestation verify {} -R {repository}",
+            "Sigstore attestation verification FAILED for {} ({status}). \
+             This may indicate supply-chain tampering, a network/GitHub API error, or an \
+             outdated/unauthenticated `gh` CLI.{detail_suffix}\n\
+             Run manually to inspect:\n  gh attestation verify {} -R {repository}",
             archive_path.display(),
             archive_path.display(),
         ))
@@ -430,5 +465,39 @@ mod tests {
             .await
             .expect("normal attestation verify")
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn verify_attestation_surfaces_bounded_sanitized_stderr_and_exit_status() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let archive = dir.path().join("archive.tar.gz");
+        std::fs::write(&archive, b"archive").expect("write archive");
+        let fake_gh = dir.path().join("gh");
+        std::fs::write(
+            &fake_gh,
+            b"#!/bin/sh\nprintf 'API rate limit exceeded\\033[31m\\n' >&2\nprintf '%5000s' x >&2\nexit 2\n",
+        )
+        .expect("write fake gh");
+        std::fs::set_permissions(&fake_gh, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fake gh");
+        let gh_path = fake_gh.to_str().expect("utf8 path");
+
+        let err = verify_attestation_with_candidates(
+            &archive,
+            "v0.2.0",
+            &[gh_path],
+            Duration::from_secs(5),
+        )
+        .await
+        .expect_err("non-zero gh exit must fail");
+        let message = err.to_string();
+        assert!(message.contains("Sigstore attestation verification FAILED"));
+        assert!(message.contains("exit status: 2"));
+        assert!(message.contains("gh stderr: API rate limit exceeded"));
+        assert!(!message.contains('\x1b'));
+        assert!(message.len() < MAX_ATTESTATION_STDERR_BYTES + 1024);
     }
 }

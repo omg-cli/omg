@@ -10,14 +10,29 @@ use super::dispatch_backend;
 mod arch;
 mod generic;
 
+fn reject_control_or_whitespace_targets(packages: &[String]) -> Result<()> {
+    if let Some(pkg) = packages.iter().find(|pkg| {
+        pkg.is_empty()
+            || pkg
+                .bytes()
+                .any(|byte| byte.is_ascii_control() || byte.is_ascii_whitespace())
+    }) {
+        anyhow::bail!(
+            "Invalid package name '{}'",
+            crate::cli::style::sanitize_terminal_text(pkg)
+        );
+    }
+    Ok(())
+}
+
 fn validate_removal_targets(
     packages: &[String],
-    backend: Option<crate::package_managers::Backend>,
+    backend: crate::package_managers::Backend,
 ) -> Result<()> {
     #[cfg(not(feature = "debian"))]
     let _ = backend;
     #[cfg(feature = "debian")]
-    if backend == Some(crate::package_managers::Backend::Debian) {
+    if backend == crate::package_managers::Backend::Debian {
         return crate::package_managers::apt::validate_removal_selectors(packages)
             .context("Invalid package name");
     }
@@ -42,10 +57,11 @@ pub async fn remove(packages: &[String], recursive: bool, yes: bool, dry_run: bo
     }
     let targets = super::deduplicate_packages(packages);
     let packages = targets.as_slice();
-    let backend = crate::package_managers::resolve_backend().ok();
+    reject_control_or_whitespace_targets(packages)?;
+    let backend = crate::package_managers::resolve_backend()?;
 
     #[cfg(feature = "fedora")]
-    if backend == Some(crate::package_managers::Backend::Fedora) {
+    if backend == crate::package_managers::Backend::Fedora {
         crate::package_managers::DnfPackageManager::validate_package_selectors(packages)
             .context("Invalid package name")?;
         validate_removal_mode(recursive)?;
@@ -56,7 +72,7 @@ pub async fn remove(packages: &[String], recursive: bool, yes: bool, dry_run: bo
     validate_removal_mode(recursive)?;
 
     #[cfg(feature = "debian")]
-    if backend == Some(crate::package_managers::Backend::Debian) && !dry_run {
+    if backend == crate::package_managers::Backend::Debian && !dry_run {
         return remove_debian(packages, yes).await;
     }
 
@@ -178,7 +194,7 @@ pub(crate) async fn review_fedora_removal(
 
 async fn removal_confirmation_count(packages: &[String]) -> Result<usize> {
     dispatch_backend! {
-        debian: { generic::confirmation_count(packages).await },
+        debian: { unreachable!("Debian removals return early via remove_debian or remove_dry_run") },
         arch: { Ok(packages.len()) },
         generic: { generic::confirmation_count(packages).await },
     }
@@ -206,7 +222,7 @@ async fn remove_packages(packages: &[String], recursive: bool) -> Result<()> {
     dispatch_backend! {
         debian: {
             let _ = recursive;
-            super::common::remove_via_service(packages).await
+            unreachable!("Debian removals return early via remove_debian or remove_dry_run")
         },
         arch: {
             let manager = std::sync::Arc::new(
@@ -259,14 +275,14 @@ mod tests {
         use crate::package_managers::Backend;
 
         let targets = ["libfoo:amd64".to_owned()];
-        assert!(super::validate_removal_targets(&targets, Some(Backend::Debian)).is_ok());
+        assert!(super::validate_removal_targets(&targets, Backend::Debian).is_ok());
         for backend in [
             Backend::Arch,
             Backend::Fedora,
             Backend::MacOS,
             Backend::Mock,
         ] {
-            assert!(super::validate_removal_targets(&targets, Some(backend)).is_err());
+            assert!(super::validate_removal_targets(&targets, backend).is_err());
         }
         for invalid in [
             "libfoo:amd64=1",
@@ -274,7 +290,7 @@ mod tests {
             "libfoo:",
             "libfoo:amd64:arm64",
         ] {
-            let result = super::validate_removal_targets(&[invalid.into()], Some(Backend::Debian));
+            let result = super::validate_removal_targets(&[invalid.into()], Backend::Debian);
             assert!(result.is_err(), "{invalid}");
         }
     }

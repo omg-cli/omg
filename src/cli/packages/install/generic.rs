@@ -30,28 +30,6 @@ fn build_generic_inventory_item(
     }
 }
 
-async fn review_generic_inventory(
-    policy: &crate::core::security::SecurityPolicy,
-    vulnerability_scanner: &crate::core::security::vulnerability::VulnerabilityScanner,
-    packages: &[String],
-    inventory: &[crate::package_managers::types::SecurityPackage],
-) -> Result<()> {
-    if policy.advisory_requirement
-        == crate::core::security::policy::AdvisoryRequirement::FreshSnapshot
-    {
-        return Err(crate::core::security::PolicyError::PreparedAdmissionRequired.into());
-    }
-    let context = serde_json::to_string(&("generic-install", packages))?;
-    let _review = crate::core::security::package_review::review_async(
-        inventory,
-        &context,
-        &[],
-        vulnerability_scanner,
-    )
-    .await?;
-    Ok(())
-}
-
 async fn review_generic_install_items(
     test_mode: bool,
     policy: &crate::core::security::SecurityPolicy,
@@ -79,7 +57,15 @@ async fn review_generic_install_items(
         .map(|info| build_generic_inventory_item(info, origin.clone()))
         .collect();
     if !inventory.is_empty() {
-        review_generic_inventory(policy, vulnerability_scanner, packages, &inventory).await?;
+        super::review_install_inventory(
+            "generic-install",
+            policy,
+            vulnerability_scanner,
+            packages,
+            &inventory,
+            &[],
+        )
+        .await?;
     }
     Ok(())
 }
@@ -117,19 +103,8 @@ pub async fn install(packages: &[String]) -> Result<()> {
 }
 
 async fn apply_install(pm: &dyn PackageManager, packages: &[String], summary: &str) -> Result<()> {
-    modern_ui::print_phase_header(
-        "📦",
-        "Install",
-        &format!(
-            "{} {}",
-            packages.len(),
-            if packages.len() == 1 {
-                "package"
-            } else {
-                "packages"
-            }
-        ),
-    );
+    let pkg_count = crate::cli::packages::common::pluralize_packages(packages.len());
+    modern_ui::print_phase_header("📦", "Install", &pkg_count);
 
     let history = crate::core::history::HistoryManager::new()?;
     if let Some(operation) = pm.transact_with_history(
@@ -142,18 +117,7 @@ async fn apply_install(pm: &dyn PackageManager, packages: &[String], summary: &s
         pm.install(packages).await?;
     }
 
-    modern_ui::print_success_with_packages(
-        &format!(
-            "{summary} {} {}",
-            packages.len(),
-            if packages.len() == 1 {
-                "package"
-            } else {
-                "packages"
-            }
-        ),
-        packages,
-    );
+    modern_ui::print_success_with_packages(&format!("{summary} {pkg_count}"), packages);
     crate::core::usage::track_install_result(packages, true);
     Ok(())
 }
@@ -176,36 +140,24 @@ async fn preview_packages(
 }
 
 pub async fn install_dry_run(packages: &[String]) -> Result<()> {
-    use comfy_table::{Table, modifiers::UTF8_ROUND_CORNERS, presets::UTF8_FULL};
-
     let pm = get_package_manager()?;
     let preview = preview_packages(pm.as_ref(), packages).await?;
 
     modern_ui::print_phase_header("📋", "Install Preview", "dry run");
 
-    let mut table = Table::new();
-    table
-        .load_preset(UTF8_FULL)
-        .apply_modifier(UTF8_ROUND_CORNERS)
-        .set_header(vec!["Package", "Version", "Size", "Status"]);
+    let mut table = super::install_preview_table();
 
     for package in preview {
         table.add_row(vec![
-            style::emphasis(&package.name),
-            style::accent(&package.version.to_string()),
+            style::emphasis(&style::sanitize_terminal_text(&package.name)),
+            style::accent(&style::sanitize_terminal_text(&package.version.to_string())),
             String::new(),
             format!("{} {}", style::positive("✓"), package.source),
         ]);
     }
 
     println!("{table}");
-    println!();
-    println!(
-        "  {} {} No changes will be made (dry run)",
-        style::info("ℹ"),
-        style::dim("•")
-    );
-    println!();
+    crate::cli::ui::print_dry_run_footer();
 
     Ok(())
 }
@@ -352,10 +304,16 @@ mod tests {
             ..Default::default()
         };
         let scanner = crate::core::security::vulnerability::VulnerabilityScanner::new();
-        let err =
-            super::review_generic_inventory(&strict_policy, &scanner, &["git".to_string()], &[])
-                .await
-                .expect_err("FreshSnapshot must require prepared admission");
+        let err = super::super::review_install_inventory(
+            "generic-install",
+            &strict_policy,
+            &scanner,
+            &["git".to_string()],
+            &[],
+            &[],
+        )
+        .await
+        .expect_err("FreshSnapshot must require prepared admission");
         assert!(
             err.downcast_ref::<crate::core::security::PolicyError>()
                 .is_some(),
@@ -367,10 +325,16 @@ mod tests {
             advisory_requirement: crate::core::security::policy::AdvisoryRequirement::Optional,
             ..Default::default()
         };
-        let empty_err =
-            super::review_generic_inventory(&open_policy, &scanner, &["git".to_string()], &[])
-                .await
-                .expect_err("package_review must reject an empty proposed inventory");
+        let empty_err = super::super::review_install_inventory(
+            "generic-install",
+            &open_policy,
+            &scanner,
+            &["git".to_string()],
+            &[],
+            &[],
+        )
+        .await
+        .expect_err("package_review must reject an empty proposed inventory");
         assert!(
             empty_err
                 .to_string()

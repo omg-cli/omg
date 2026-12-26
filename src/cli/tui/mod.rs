@@ -11,6 +11,10 @@ use futures::FutureExt;
 use ratatui::{Terminal, backend::CrosstermBackend};
 use std::future::Future;
 use std::io;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::{Duration, Instant};
 
 pub mod app;
@@ -18,6 +22,7 @@ mod ui;
 
 // Constants for TUI behavior
 const POLL_TIMEOUT_MS: u64 = 100;
+const METRICS_REFRESH_INTERVAL_SECS: u64 = 1;
 const REFRESH_INTERVAL_SECS: u64 = 5;
 const TEAM_REFRESH_INTERVAL_SECS: u64 = 5 * 60;
 /// Minimum idle time after the last keystroke before a search is dispatched,
@@ -26,6 +31,13 @@ const SEARCH_DEBOUNCE_MS: u64 = 250;
 
 /// Outcome of a background action: `(label, Ok(summary-or-empty))`.
 type ActionResult = (&'static str, anyhow::Result<String>);
+
+type HistoryResult = std::result::Result<Vec<crate::core::history::Transaction>, String>;
+
+struct LocalRefreshCompletion {
+    is_metrics: bool,
+    update: Option<app::LocalRefresh>,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct SearchRequestId(u64);
@@ -110,7 +122,11 @@ async fn run_tui_with_app(mut app: app::App) -> Result<()> {
     enable_raw_mode()?;
     let mut stdout = io::stdout();
     if let Err(err) = execute!(stdout, EnterAlternateScreen) {
-        disable_raw_mode()?;
+        if let Err(cleanup_err) = first_cleanup_error([disable_raw_mode()]) {
+            tracing::warn!(
+                "Failed to restore terminal after alternate screen error: {cleanup_err}"
+            );
+        }
         return Err(err.into());
     }
 
@@ -119,8 +135,14 @@ async fn run_tui_with_app(mut app: app::App) -> Result<()> {
     {
         Ok(terminal) => terminal,
         Err(err) => {
-            disable_raw_mode()?;
-            execute!(io::stdout(), LeaveAlternateScreen)?;
+            if let Err(cleanup_err) = first_cleanup_error([
+                disable_raw_mode(),
+                execute!(io::stdout(), LeaveAlternateScreen),
+            ]) {
+                tracing::warn!(
+                    "Failed to restore terminal after initialization error: {cleanup_err}"
+                );
+            }
             return Err(err.into());
         }
     };
@@ -144,7 +166,7 @@ async fn run_tui_with_app(mut app: app::App) -> Result<()> {
     }
 }
 
-fn first_cleanup_error(steps: [io::Result<()>; 3]) -> Result<()> {
+fn first_cleanup_error(steps: impl IntoIterator<Item = io::Result<()>>) -> Result<()> {
     let mut first_err: Option<anyhow::Error> = None;
     for step in steps {
         if let Err(err) = step {
@@ -186,27 +208,234 @@ fn redraw_alternate_screen(
     Ok(())
 }
 
+struct TerminalInputWorker {
+    pause: Arc<AtomicBool>,
+    paused_rx: tokio::sync::mpsc::Receiver<()>,
+    resume_tx: std::sync::mpsc::SyncSender<()>,
+    event_rx: tokio::sync::mpsc::Receiver<io::Result<Event>>,
+}
+
+impl TerminalInputWorker {
+    fn spawn() -> io::Result<Self> {
+        let pause = Arc::new(AtomicBool::new(false));
+        let pause_flag = Arc::clone(&pause);
+        let (paused_tx, paused_rx) = tokio::sync::mpsc::channel(1);
+        let (resume_tx, resume_rx) = std::sync::mpsc::sync_channel(1);
+        let (event_tx, event_rx) = tokio::sync::mpsc::channel(16);
+
+        std::thread::Builder::new()
+            .name("omg-terminal-input".to_owned())
+            .spawn(move || {
+                loop {
+                    if pause_flag.load(Ordering::Acquire) {
+                        if paused_tx.blocking_send(()).is_err() || resume_rx.recv().is_err() {
+                            break;
+                        }
+                        continue;
+                    }
+                    if event_tx.is_closed() {
+                        break;
+                    }
+                    match event::poll(Duration::from_millis(POLL_TIMEOUT_MS)) {
+                        Ok(true) => {
+                            if event_tx.blocking_send(event::read()).is_err() {
+                                break;
+                            }
+                        }
+                        Ok(false) => {}
+                        Err(err) => {
+                            let _ = event_tx.blocking_send(Err(err));
+                            break;
+                        }
+                    }
+                }
+            })?;
+
+        Ok(Self {
+            pause,
+            paused_rx,
+            resume_tx,
+            event_rx,
+        })
+    }
+
+    async fn pause(&mut self) {
+        self.pause.store(true, Ordering::Release);
+        loop {
+            tokio::select! {
+                _ = self.paused_rx.recv() => break,
+                ev = self.event_rx.recv() => {
+                    if ev.is_none() {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    fn resume(&self) {
+        self.pause.store(false, Ordering::Release);
+        let _ = self.resume_tx.send(());
+    }
+}
+
+fn spawn_history_refresh(
+    history_tx: &tokio::sync::mpsc::Sender<HistoryResult>,
+) -> std::result::Result<(), String> {
+    let sender = history_tx.clone();
+    // Dropping this thread's handle lets the terminal exit even if a
+    // package transaction still holds the history lock.
+    std::thread::Builder::new()
+        .name("omg-history".to_owned())
+        .spawn(move || {
+            let result = match std::panic::catch_unwind(app::App::read_recent_history) {
+                Ok(Ok(history)) => Ok(history),
+                Ok(Err(err)) => {
+                    tracing::warn!("Failed to load package history: {err:#}");
+                    Err(format!("Package history error: {err}"))
+                }
+                Err(_) => {
+                    tracing::warn!("Package history worker panicked");
+                    Err("Package history worker panicked".to_string())
+                }
+            };
+            let _ = sender.blocking_send(result);
+        })
+        .map(|_| ())
+        .map_err(|err| {
+            tracing::warn!("Failed to spawn history refresh worker: {err}");
+            format!("Failed to load package history: {err}")
+        })
+}
+
+fn apply_history_result(app: &mut app::App, result: HistoryResult) {
+    match result {
+        Ok(history) => app.apply_history(history),
+        Err(error) => app.apply_history_error(error),
+    }
+}
+
+fn dispatch_local_refresh(
+    tab: app::Tab,
+    prev_cpu_sample: Option<(u64, u64)>,
+    local_tx: &tokio::sync::mpsc::Sender<LocalRefreshCompletion>,
+) -> bool {
+    if !matches!(
+        tab,
+        app::Tab::Dashboard | app::Tab::Security | app::Tab::Team
+    ) {
+        return false;
+    }
+    let is_metrics = tab == app::Tab::Dashboard;
+    let sender = local_tx.clone();
+    tokio::spawn(async move {
+        let update = match tokio::task::spawn_blocking(move || {
+            app::App::collect_local_refresh(tab, prev_cpu_sample)
+        })
+        .await
+        {
+            Ok(update) => update,
+            Err(err) => {
+                tracing::warn!("Local TUI refresh worker failed: {err}");
+                None
+            }
+        };
+        let _ = sender
+            .send(LocalRefreshCompletion { is_metrics, update })
+            .await;
+    });
+    true
+}
+
+fn expire_refresh_timers(
+    app: &mut app::App,
+    #[cfg(unix)] last_daemon_refresh: &mut Instant,
+    last_team_refresh: &mut Instant,
+    history_refresh_requested: &mut bool,
+) {
+    let now = Instant::now();
+    app.last_tick = now
+        .checked_sub(Duration::from_secs(REFRESH_INTERVAL_SECS))
+        .unwrap_or(now);
+    app.last_update = now
+        .checked_sub(Duration::from_secs(METRICS_REFRESH_INTERVAL_SECS))
+        .unwrap_or(now);
+    #[cfg(unix)]
+    {
+        *last_daemon_refresh = now
+            .checked_sub(Duration::from_secs(REFRESH_INTERVAL_SECS))
+            .unwrap_or(now);
+    }
+    *last_team_refresh = now
+        .checked_sub(Duration::from_secs(TEAM_REFRESH_INTERVAL_SECS))
+        .unwrap_or(now);
+    if app.external_refresh_enabled && shows_package_history(app.current_tab) {
+        *history_refresh_requested = true;
+    }
+}
+
+fn next_wakeup_deadline(
+    app: &app::App,
+    last_search: &str,
+    active_search_id: Option<SearchRequestId>,
+    metrics_in_flight: bool,
+    local_in_flight: bool,
+    history_in_flight: bool,
+    #[cfg(unix)] daemon_in_flight: bool,
+    #[cfg(unix)] last_daemon_refresh: Instant,
+    team_in_flight: bool,
+    last_team_refresh: Instant,
+) -> Option<Instant> {
+    let mut earliest: Option<Instant> = None;
+    let mut consider = |candidate: Instant| {
+        earliest = Some(match earliest {
+            Some(current) => current.min(candidate),
+            None => candidate,
+        });
+    };
+
+    if app.search_mode && search_needs_dispatch(&app.search_query, last_search, active_search_id) {
+        consider(app.last_query_change + Duration::from_millis(SEARCH_DEBOUNCE_MS));
+    }
+    if app.external_refresh_enabled {
+        if app.current_tab == app::Tab::Dashboard && !metrics_in_flight {
+            consider(app.last_update + Duration::from_secs(METRICS_REFRESH_INTERVAL_SECS));
+        }
+        if matches!(app.current_tab, app::Tab::Security | app::Tab::Team) && !local_in_flight {
+            consider(app.last_tick + Duration::from_secs(REFRESH_INTERVAL_SECS));
+        }
+        if shows_package_history(app.current_tab) && !history_in_flight {
+            consider(app.last_tick + Duration::from_secs(REFRESH_INTERVAL_SECS));
+        }
+    }
+    #[cfg(unix)]
+    if !daemon_in_flight {
+        consider(last_daemon_refresh + Duration::from_secs(REFRESH_INTERVAL_SECS));
+    }
+    if app.current_tab == app::Tab::Team && !team_in_flight {
+        consider(last_team_refresh + Duration::from_secs(TEAM_REFRESH_INTERVAL_SECS));
+    }
+
+    earliest
+}
+
+#[cfg(unix)]
+async fn recv_daemon_status(
+    rx: &mut tokio::sync::mpsc::Receiver<(bool, Option<crate::daemon::protocol::StatusResult>)>,
+) -> Option<(bool, Option<crate::daemon::protocol::StatusResult>)> {
+    rx.recv().await
+}
+
+#[cfg(not(unix))]
+async fn recv_daemon_status(_rx: &mut ()) -> Option<()> {
+    std::future::pending().await
+}
+
 async fn run_app(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     app: &mut app::App,
 ) -> Result<()> {
-    let (poll_input, input_requests) = std::sync::mpsc::sync_channel::<()>(1);
-    let (event_tx, mut event_rx) = tokio::sync::mpsc::channel(1);
-    // Poll and read on one thread. Between requests, package actions own the terminal.
-    std::thread::Builder::new()
-        .name("omg-terminal-input".to_owned())
-        .spawn(move || {
-            while input_requests.recv().is_ok() {
-                let event = event::poll(Duration::from_millis(POLL_TIMEOUT_MS)).and_then(|ready| {
-                    if ready {
-                        event::read().map(Some)
-                    } else {
-                        Ok(None)
-                    }
-                });
-                let _ = event_tx.blocking_send(event);
-            }
-        })?;
+    let mut input = TerminalInputWorker::spawn()?;
     let mut last_search = String::new();
     let mut next_search_id = 0;
     let mut search_request = None;
@@ -214,11 +443,17 @@ async fn run_app(
     let (search_tx, mut search_rx) = tokio::sync::mpsc::channel::<SearchCompletion>(8);
     let (team_tx, mut team_rx) =
         tokio::sync::mpsc::channel::<Option<crate::core::env::team::TeamStatus>>(1);
-    let mut history_refresh = None;
+    let (history_tx, mut history_rx) = tokio::sync::mpsc::channel::<HistoryResult>(1);
+    let (local_tx, mut local_rx) = tokio::sync::mpsc::channel::<LocalRefreshCompletion>(4);
+    let mut history_refresh_in_flight = false;
     let mut history_refresh_requested = app.external_refresh_enabled;
+    let mut metrics_refresh_in_flight = false;
+    let mut local_refresh_in_flight = false;
     #[cfg(unix)]
     let (daemon_tx, mut daemon_rx) =
         tokio::sync::mpsc::channel::<(bool, Option<crate::daemon::protocol::StatusResult>)>(1);
+    #[cfg(not(unix))]
+    let mut daemon_rx = ();
     #[cfg(unix)]
     let mut daemon_refresh_in_flight = false;
     #[cfg(unix)]
@@ -229,137 +464,20 @@ async fn run_app(
     let mut last_team_refresh = Instant::now()
         .checked_sub(Duration::from_secs(TEAM_REFRESH_INTERVAL_SECS))
         .unwrap_or_else(Instant::now);
+    let mut needs_redraw = true;
 
     loop {
-        // Apply completed background actions before drawing. Messages arrive
-        // FIFO from a single in-flight action, so state updates stay ordered
-        // and never race with the render pass.
-        while let Ok((label, result)) = action_rx.try_recv() {
-            app.action_in_flight = false;
-            report_action_result(app, result, label);
-        }
-        while let Ok(completion) = search_rx.try_recv() {
-            let completed_request_id = completion.request_id;
-            if apply_search_completion(
+        if app.take_refresh_requested() {
+            expire_refresh_timers(
                 app,
-                search_request.as_ref().map(SearchRequest::request_id),
-                completion,
-            ) {
-                search_request = Some(SearchRequest::Completed {
-                    request_id: completed_request_id,
-                });
-            }
-        }
-        #[cfg(unix)]
-        while let Ok((connected, status)) = daemon_rx.try_recv() {
-            daemon_refresh_in_flight = false;
-            app.apply_daemon_status(connected, status);
-        }
-        while let Ok(remote_status) = team_rx.try_recv() {
-            team_refresh_in_flight = false;
-            if let Some(status) = remote_status
-                && (app.team_status.is_none() || app.team_status_is_remote)
-            {
-                app.team_status = Some(status);
-                app.team_status_is_remote = true;
-            }
+                #[cfg(unix)]
+                &mut last_daemon_refresh,
+                &mut last_team_refresh,
+                &mut history_refresh_requested,
+            );
         }
 
-        if history_refresh
-            .as_ref()
-            .is_some_and(std::thread::JoinHandle::is_finished)
-            && let Some(task) = history_refresh.take()
-            && let Ok(Ok(history)) = task.join()
-        {
-            app.apply_history(history);
-        }
-        if history_refresh_requested
-            && history_refresh.is_none()
-            && shows_package_history(app.current_tab)
-        {
-            history_refresh_requested = false;
-            // Dropping this thread's handle lets the terminal exit even if a
-            // package transaction still holds the history lock.
-            history_refresh = std::thread::Builder::new()
-                .name("omg-history".to_owned())
-                .spawn(app::App::read_recent_history)
-                .ok();
-        }
-
-        // Draw UI
-        terminal.draw(|f| ui::draw(f, app))?;
-
-        // Handle events with timeout for animations
-        let was_search_mode = app.search_mode;
-        let previous_tab = app.current_tab;
-        poll_input.send(())?;
-        let event = event_rx
-            .recv()
-            .await
-            .context("Terminal input worker stopped")??;
-        if let Some(Event::Key(key)) = event {
-            // Only process key press events, ignore release
-            if key.kind == KeyEventKind::Press {
-                if should_quit(key, app.search_mode) {
-                    return Ok(());
-                }
-                // Control-modified characters must never fall through to a
-                // destructive single-key action or become search text.
-                if !should_dispatch_key(key) {
-                    continue;
-                }
-
-                // While typing a query, global shortcuts must not fire AND
-                // every key must reach App::handle_key's search-input block.
-                // handle_special_key_actions is where normal keys are routed
-                // to handle_key via its catch-all, so skipping it during a
-                // query would freeze all input (audit sec2 F-09).
-                let terminal_action = if app.search_mode {
-                    app.handle_key(key.code);
-                    None
-                } else {
-                    handle_special_key_actions(app, key.code, &action_tx)
-                };
-
-                if search_session_started(was_search_mode, app.search_mode) {
-                    last_search.clear();
-                    cancel_search(&mut search_request);
-                } else if was_search_mode && !app.search_mode && app.search_query.is_empty() {
-                    cancel_search(&mut search_request);
-                }
-                if app.search_mode && app.search_query != last_search {
-                    cancel_search(&mut search_request);
-                }
-
-                // A query committed with Enter before the debounce elapsed
-                // must be fetched immediately so the shown results match the
-                // final query. (Esc clears the query, so a cancelled search
-                // can never satisfy this condition.)
-                let committed = was_search_mode
-                    && !app.search_mode
-                    && search_needs_dispatch(
-                        &app.search_query,
-                        &last_search,
-                        search_request.as_ref().map(SearchRequest::request_id),
-                    );
-                if committed {
-                    last_search.clone_from(&app.search_query);
-                    search_request = Some(dispatch_search(
-                        app,
-                        &last_search,
-                        &search_tx,
-                        &mut next_search_id,
-                    ));
-                }
-                if let Some(action) = terminal_action {
-                    run_terminal_action(terminal, app, action).await?;
-                }
-            }
-        }
-
-        // Debounce: once typing has paused, fetch even without another key
-        // event. This must run on every loop iteration — inside the key-event
-        // branch it would never fire after the final keystroke.
+        // Dispatch debounced search once typing has paused.
         if app.search_mode
             && search_needs_dispatch(
                 &app.search_query,
@@ -375,14 +493,47 @@ async fn run_app(
                 &search_tx,
                 &mut next_search_id,
             ));
+            needs_redraw = true;
         }
 
-        // Update app state
-        let last_refresh = app.last_tick;
-        app.tick()?;
-        history_refresh_requested |= app.external_refresh_enabled
+        // Offload periodic local I/O (policy/team/metrics) to blocking workers.
+        if app.external_refresh_enabled {
+            if app.last_tick.elapsed() >= Duration::from_secs(REFRESH_INTERVAL_SECS) {
+                app.last_tick = Instant::now();
+                if shows_package_history(app.current_tab) {
+                    history_refresh_requested = true;
+                }
+                if matches!(app.current_tab, app::Tab::Security | app::Tab::Team)
+                    && !local_refresh_in_flight
+                {
+                    local_refresh_in_flight =
+                        dispatch_local_refresh(app.current_tab, None, &local_tx);
+                }
+            }
+
+            if app.current_tab == app::Tab::Dashboard
+                && !metrics_refresh_in_flight
+                && app.last_update.elapsed() >= Duration::from_secs(METRICS_REFRESH_INTERVAL_SECS)
+            {
+                app.last_update = Instant::now();
+                metrics_refresh_in_flight =
+                    dispatch_local_refresh(app::Tab::Dashboard, app.prev_cpu_sample, &local_tx);
+            }
+        }
+
+        if history_refresh_requested
+            && !history_refresh_in_flight
             && shows_package_history(app.current_tab)
-            && (app.last_tick != last_refresh || !shows_package_history(previous_tab));
+        {
+            history_refresh_requested = false;
+            match spawn_history_refresh(&history_tx) {
+                Ok(()) => history_refresh_in_flight = true,
+                Err(error) => {
+                    app.apply_history_error(error);
+                    needs_redraw = true;
+                }
+            }
+        }
 
         #[cfg(unix)]
         if should_refresh_daemon(daemon_refresh_in_flight, last_daemon_refresh.elapsed()) {
@@ -403,7 +554,172 @@ async fn run_app(
             app::App::fetch_remote_team_status,
         );
 
-        tokio::task::yield_now().await;
+        if needs_redraw {
+            terminal.draw(|f| ui::draw(f, app))?;
+            needs_redraw = false;
+        }
+
+        let wakeup = next_wakeup_deadline(
+            app,
+            &last_search,
+            search_request.as_ref().map(SearchRequest::request_id),
+            metrics_refresh_in_flight,
+            local_refresh_in_flight,
+            history_refresh_in_flight,
+            #[cfg(unix)]
+            daemon_refresh_in_flight,
+            #[cfg(unix)]
+            last_daemon_refresh,
+            team_refresh_in_flight,
+            last_team_refresh,
+        );
+        let sleep = async {
+            match wakeup {
+                Some(deadline) => {
+                    tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
+                }
+                None => std::future::pending::<()>().await,
+            }
+        };
+
+        tokio::select! {
+            maybe_event = input.event_rx.recv() => {
+                let event = maybe_event.context("Terminal input worker stopped")??;
+                match event {
+                    Event::Key(key) if key.kind == KeyEventKind::Press => {
+                        if should_quit(key, app.search_mode) {
+                            return Ok(());
+                        }
+                        // Control-modified characters must never fall through to a
+                        // destructive single-key action or become search text.
+                        if !should_dispatch_key(key) {
+                            continue;
+                        }
+
+                        let was_search_mode = app.search_mode;
+                        let previous_tab = app.current_tab;
+
+                        // While typing a query, global shortcuts must not fire AND
+                        // every key must reach App::handle_key's search-input block.
+                        // handle_special_key_actions is where normal keys are routed
+                        // to handle_key via its catch-all, so skipping it during a
+                        // query would freeze all input (audit sec2 F-09).
+                        let terminal_action = if app.search_mode {
+                            app.handle_key(key.code);
+                            None
+                        } else {
+                            handle_special_key_actions(app, key.code, &action_tx)
+                        };
+
+                        if search_session_started(was_search_mode, app.search_mode) {
+                            last_search.clear();
+                            cancel_search(&mut search_request);
+                        } else if was_search_mode && !app.search_mode && app.search_query.is_empty() {
+                            cancel_search(&mut search_request);
+                        }
+                        if app.search_mode && app.search_query != last_search {
+                            cancel_search(&mut search_request);
+                        }
+
+                        // A query committed with Enter before the debounce elapsed
+                        // must be fetched immediately so the shown results match the
+                        // final query. (Esc clears the query, so a cancelled search
+                        // can never satisfy this condition.)
+                        let committed = was_search_mode
+                            && !app.search_mode
+                            && search_needs_dispatch(
+                                &app.search_query,
+                                &last_search,
+                                search_request.as_ref().map(SearchRequest::request_id),
+                            );
+                        if committed {
+                            last_search.clone_from(&app.search_query);
+                            search_request = Some(dispatch_search(
+                                app,
+                                &last_search,
+                                &search_tx,
+                                &mut next_search_id,
+                            ));
+                        }
+
+                        if app.external_refresh_enabled
+                            && shows_package_history(app.current_tab)
+                            && !shows_package_history(previous_tab)
+                        {
+                            history_refresh_requested = true;
+                        }
+
+                        if let Some(action) = terminal_action {
+                            input.pause().await;
+                            let action_result = run_terminal_action(terminal, app, action).await;
+                            input.resume();
+                            action_result?;
+                        }
+                        needs_redraw = true;
+                    }
+                    Event::Resize(_, _) => {
+                        needs_redraw = true;
+                    }
+                    _ => {}
+                }
+            }
+            Some((label, result)) = action_rx.recv() => {
+                app.action_in_flight = false;
+                report_action_result(app, result, label);
+                needs_redraw = true;
+            }
+            Some(completion) = search_rx.recv() => {
+                let completed_request_id = completion.request_id;
+                if apply_search_completion(
+                    app,
+                    search_request.as_ref().map(SearchRequest::request_id),
+                    completion,
+                ) {
+                    search_request = Some(SearchRequest::Completed {
+                        request_id: completed_request_id,
+                    });
+                    needs_redraw = true;
+                }
+            }
+            Some(daemon_update) = recv_daemon_status(&mut daemon_rx) => {
+                #[cfg(unix)]
+                {
+                    let (connected, status) = daemon_update;
+                    daemon_refresh_in_flight = false;
+                    app.apply_daemon_status(connected, status);
+                    needs_redraw = true;
+                }
+                #[cfg(not(unix))]
+                let () = daemon_update;
+            }
+            Some(remote_status) = team_rx.recv() => {
+                team_refresh_in_flight = false;
+                if let Some(status) = remote_status
+                    && (app.team_status.is_none() || app.team_status_is_remote)
+                {
+                    app.team_status = Some(status);
+                    app.team_status_is_remote = true;
+                    needs_redraw = true;
+                }
+            }
+            Some(history_result) = history_rx.recv() => {
+                history_refresh_in_flight = false;
+                apply_history_result(app, history_result);
+                needs_redraw = true;
+            }
+            Some(local_completion) = local_rx.recv() => {
+                if local_completion.is_metrics {
+                    metrics_refresh_in_flight = false;
+                } else {
+                    local_refresh_in_flight = false;
+                }
+                if let Some(update) = local_completion.update {
+                    app.apply_local_refresh(update);
+                    needs_redraw = true;
+                }
+            }
+            () = sleep => {}
+        }
     }
 }
 
@@ -626,11 +942,9 @@ fn report_action_result(app: &mut app::App, result: anyhow::Result<String>, acti
     }
 }
 
-/// Force a refresh by setting `last_tick` to a past time
+/// Force a full refresh across local, daemon, history, and team state.
 fn force_refresh(app: &mut app::App) {
-    app.last_tick = std::time::Instant::now()
-        .checked_sub(Duration::from_secs(REFRESH_INTERVAL_SECS + 1))
-        .unwrap_or_else(std::time::Instant::now);
+    app.request_refresh();
 }
 
 #[cfg(test)]
@@ -892,5 +1206,131 @@ mod tests {
             sec_outcome.expect("security audit ok"),
             "2 reported vulnerabilities"
         );
+    }
+
+    #[test]
+    fn first_cleanup_error_runs_two_step_init_cleanup_unconditionally() {
+        let second_ran;
+        let err = first_cleanup_error([Err(io::Error::other("raw mode failed")), {
+            second_ran = true;
+            Ok(())
+        }])
+        .expect_err("first error must be returned");
+        assert!(second_ran);
+        assert!(err.to_string().contains("raw mode failed"));
+    }
+
+    #[test]
+    fn expire_refresh_timers_resets_daemon_team_and_history_triggers() {
+        let mut app = app::App::new_detached().with_tab(app::Tab::Team);
+        app.external_refresh_enabled = true;
+        force_refresh(&mut app);
+        assert!(app.take_refresh_requested());
+
+        let now = Instant::now();
+        #[cfg(unix)]
+        let mut last_daemon_refresh = now;
+        let mut last_team_refresh = now;
+        let mut history_requested = false;
+
+        expire_refresh_timers(
+            &mut app,
+            #[cfg(unix)]
+            &mut last_daemon_refresh,
+            &mut last_team_refresh,
+            &mut history_requested,
+        );
+
+        #[cfg(unix)]
+        assert!(should_refresh_daemon(false, last_daemon_refresh.elapsed()));
+        assert!(should_refresh_team(
+            app::Tab::Team,
+            false,
+            last_team_refresh.elapsed()
+        ));
+        assert!(!history_requested);
+
+        app.current_tab = app::Tab::Dashboard;
+        expire_refresh_timers(
+            &mut app,
+            #[cfg(unix)]
+            &mut last_daemon_refresh,
+            &mut last_team_refresh,
+            &mut history_requested,
+        );
+        assert!(history_requested);
+    }
+
+    #[test]
+    fn apply_history_result_records_errors_and_clears_them_on_success() {
+        let mut app = app::App::new_detached();
+        apply_history_result(&mut app, Err("corrupt history".to_string()));
+        assert!(!app.history_loaded);
+        assert_eq!(app.history_error.as_deref(), Some("corrupt history"));
+
+        apply_history_result(&mut app, Ok(Vec::new()));
+        assert!(app.history_loaded);
+        assert!(app.history_error.is_none());
+    }
+
+    #[test]
+    fn next_wakeup_deadline_selects_earliest_active_timer() {
+        let now = Instant::now();
+        let mut app = app::App::new_detached().with_tab(app::Tab::Packages);
+        app.search_mode = true;
+        app.search_query = "rg".to_string();
+        app.last_query_change = now;
+
+        let debounce = next_wakeup_deadline(
+            &app,
+            "",
+            None,
+            true,
+            true,
+            true,
+            #[cfg(unix)]
+            true,
+            #[cfg(unix)]
+            now,
+            true,
+            now,
+        );
+        assert_eq!(
+            debounce,
+            Some(now + Duration::from_millis(SEARCH_DEBOUNCE_MS))
+        );
+
+        app.search_mode = false;
+        let idle = next_wakeup_deadline(
+            &app,
+            "",
+            None,
+            true,
+            true,
+            true,
+            #[cfg(unix)]
+            true,
+            #[cfg(unix)]
+            now,
+            true,
+            now,
+        );
+        assert_eq!(idle, None);
+    }
+
+    #[tokio::test]
+    async fn dispatch_local_refresh_only_runs_for_local_data_tabs() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+        assert!(!dispatch_local_refresh(app::Tab::Packages, None, &tx));
+        assert!(!dispatch_local_refresh(app::Tab::Runtimes, None, &tx));
+        assert!(!dispatch_local_refresh(app::Tab::Activity, None, &tx));
+
+        assert!(dispatch_local_refresh(app::Tab::Dashboard, None, &tx));
+        let completion = rx.recv().await.expect("dashboard metrics completion");
+        assert!(completion.is_metrics);
+        assert!(matches!(
+            completion.update,
+            Some(app::LocalRefresh::SystemMetrics { .. })
+        ));
     }
 }

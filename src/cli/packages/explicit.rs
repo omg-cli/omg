@@ -60,17 +60,6 @@ fn handle_daemon_explicit_reply(
     }
 }
 
-#[cfg(feature = "arch")]
-fn resolve_arch_explicit_count(
-    cached: Option<usize>,
-    fallback: impl FnOnce() -> Result<usize>,
-) -> Result<usize> {
-    match cached {
-        Some(count) => Ok(count),
-        None => fallback(),
-    }
-}
-
 pub fn explicit_sync_with_json(count: bool, json: bool) -> Result<()> {
     let backend = crate::package_managers::resolve_backend()?;
     if backend == crate::package_managers::Backend::Mock {
@@ -124,10 +113,8 @@ pub fn explicit_sync_with_json(count: bool, json: bool) -> Result<()> {
         }
         #[cfg(feature = "arch")]
         if backend == crate::package_managers::Backend::Arch {
-            let explicit = resolve_arch_explicit_count(
-                crate::core::fast_status::FastStatus::read_explicit_count(),
-                crate::package_managers::pacman_db::get_explicit_count,
-            )?;
+            let explicit = crate::core::fast_status::FastStatus::read_explicit_count()
+                .map_or_else(crate::package_managers::pacman_db::get_explicit_count, Ok)?;
             return print_count(explicit, json);
         }
     }
@@ -201,28 +188,16 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn explicit_arch_falls_back_on_daemon_eof_and_reads_local_db() {
-        struct RestoreAlpm;
-        impl Drop for RestoreAlpm {
-            fn drop(&mut self) {
-                crate::core::paths::reset_test_overrides();
-                crate::package_managers::alpm_direct::clear_alpm_cache();
-            }
-        }
-
-        let dir = tempfile::tempdir().expect("alpm fixture");
-        let root = dir.path().join("root");
-        let db = dir.path().join("db");
+        let (dir, root, db) = super::super::test_support::create_alpm_fixture();
         let local = db.join("local");
-        std::fs::create_dir_all(&root).expect("root");
         std::fs::create_dir_all(local.join("demo-1.0-1")).expect("create local db");
-        std::fs::write(local.join("ALPM_DB_VERSION"), "9\n").expect("db version");
         std::fs::write(
             local.join("demo-1.0-1/desc"),
             "%NAME%\ndemo\n\n%VERSION%\n1.0-1\n\n%REASON%\n0\n\n",
         )
         .expect("write local desc");
 
-        let _restore = RestoreAlpm;
+        let _restore = super::super::test_support::RestoreAlpm;
         crate::package_managers::alpm_direct::clear_alpm_cache();
         crate::core::paths::set_test_overrides(Some(root.clone()), Some(db));
 
@@ -254,14 +229,6 @@ mod tests {
             },
         );
 
-        assert_eq!(
-            resolve_arch_explicit_count(Some(7), || Ok(0)).expect("cached count"),
-            7
-        );
-        assert_eq!(
-            resolve_arch_explicit_count(None, || Ok(4)).expect("fallback count"),
-            4
-        );
         assert!(
             handle_daemon_explicit_reply(Ok(ResponseResult::ExplicitCount(3)), true, true)
                 .expect("count reply")
@@ -309,24 +276,13 @@ mod tests {
         temp_env::with_vars(
             [("OMG_TEST_MODE", None::<&str>), ("OMG_TEST_DISTRO", None)],
             || {
-                let expected = match crate::core::env::distro::detect_distro() {
-                    Distro::Arch => {
-                        "This omg binary lacks the arch package backend required by Arch. Install the matching distro build, or rebuild with --no-default-features --features arch,pgp,license"
-                    }
-                    Distro::Debian => {
-                        "This omg binary lacks the debian package backend required by Debian. Install the matching distro build, or rebuild with --no-default-features --features debian,pgp,license"
-                    }
-                    Distro::Ubuntu => {
-                        "This omg binary lacks the debian package backend required by Ubuntu. Install the matching distro build, or rebuild with --no-default-features --features debian,pgp,license"
-                    }
-                    Distro::Fedora => {
-                        "This omg binary lacks the fedora package backend required by Fedora. Install the matching distro build, or rebuild with --no-default-features --features fedora,pgp,license"
-                    }
-                    Distro::Unknown => {
-                        "Unsupported Linux distribution: no live package backend can be selected"
-                    }
-                    Distro::MacOS => panic!("Linux fixture must not select Homebrew"),
-                };
+                let distro = crate::core::env::distro::detect_distro();
+                assert_ne!(
+                    distro,
+                    Distro::MacOS,
+                    "Linux fixture must not select Homebrew"
+                );
+                let expected = super::super::test_support::expected_missing_backend_error(distro);
                 for count in [false, true] {
                     for json in [false, true] {
                         let error = explicit_sync_with_json(count, json)

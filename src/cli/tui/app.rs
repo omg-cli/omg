@@ -99,7 +99,9 @@ pub struct App {
     pub(crate) team_status_is_remote: bool,
     pub history: Vec<Transaction>,
     pub(super) history_loaded: bool,
+    pub(super) history_error: Option<String>,
     pub last_tick: Instant,
+    pub(super) refresh_requested: bool,
     pub current_tab: Tab,
     pub selected_index: usize,
     pub pending_confirmation: Option<ConfirmationAction>,
@@ -155,6 +157,22 @@ pub struct SystemMetrics {
     pub network_tx: u64,
 }
 
+pub(super) enum LocalRefresh {
+    SystemMetrics {
+        metrics: SystemMetrics,
+        cpu_sample: Option<(u64, u64)>,
+    },
+    SecurityPolicy(
+        Box<
+            std::result::Result<
+                crate::core::security::SecurityPolicy,
+                crate::core::security::PolicyError,
+            >,
+        >,
+    ),
+    LocalTeamStatus(Option<Box<TeamStatus>>),
+}
+
 impl App {
     fn initial(external_refresh_enabled: bool) -> Self {
         Self {
@@ -163,7 +181,9 @@ impl App {
             team_status_is_remote: false,
             history: Vec::new(),
             history_loaded: !external_refresh_enabled,
+            history_error: None,
             last_tick: Instant::now(),
+            refresh_requested: false,
             current_tab: Tab::Dashboard,
             selected_index: 0,
             pending_confirmation: None,
@@ -209,6 +229,18 @@ impl App {
     #[must_use]
     pub fn with_tab(mut self, tab: Tab) -> Self {
         self.current_tab = tab;
+        if self.external_refresh_enabled {
+            match tab {
+                Tab::Security if self.security_policy.is_none() => {
+                    self.security_policy =
+                        Some(crate::core::security::SecurityPolicy::load_default());
+                }
+                Tab::Team if self.team_status.is_none() => {
+                    self.load_local_team_status();
+                }
+                _ => {}
+            }
+        }
         self
     }
 
@@ -217,17 +249,29 @@ impl App {
             return Ok(());
         }
 
-        self.security_policy = Some(crate::core::security::SecurityPolicy::load_default());
-
-        if self.current_tab == Tab::Dashboard {
-            self.update_system_metrics();
+        match self.current_tab {
+            Tab::Dashboard => self.update_system_metrics(),
+            Tab::Security => {
+                self.security_policy = Some(crate::core::security::SecurityPolicy::load_default());
+            }
+            // Refresh local team state. Remote member data is fetched by the
+            // event loop on a background task only while the Team tab is visible.
+            Tab::Team => self.load_local_team_status(),
+            Tab::Packages | Tab::Runtimes | Tab::Activity => {}
         }
 
-        // Refresh local team state. Remote member data is fetched by the
-        // event loop on a background task only while the Team tab is visible.
-        self.load_local_team_status();
-
         Ok(())
+    }
+
+    pub(super) fn request_refresh(&mut self) {
+        self.refresh_requested = true;
+        self.last_tick = Instant::now()
+            .checked_sub(std::time::Duration::from_secs(10))
+            .unwrap_or_else(Instant::now);
+    }
+
+    pub(super) fn take_refresh_requested(&mut self) -> bool {
+        std::mem::take(&mut self.refresh_requested)
     }
 
     pub(super) fn read_recent_history() -> Result<Vec<Transaction>> {
@@ -241,11 +285,17 @@ impl App {
     pub(super) fn apply_history(&mut self, history: Vec<Transaction>) {
         self.history = history;
         self.history_loaded = true;
+        self.history_error = None;
         if self.current_tab == Tab::Activity {
             self.selected_index = self
                 .selected_index
                 .min(self.activity_entries().len().saturating_sub(1));
         }
+    }
+
+    pub(super) fn apply_history_error(&mut self, error: String) {
+        self.history_loaded = false;
+        self.history_error = Some(error);
     }
 
     #[cfg(unix)]
@@ -274,15 +324,24 @@ impl App {
         self.status = status;
     }
 
-    fn load_local_team_status(&mut self) {
-        if let Ok(cwd) = std::env::current_dir()
-            && let Ok(workspace) = crate::core::env::team::TeamWorkspace::new(&cwd)
-            && workspace.is_team_workspace()
-            && let Ok(status) = workspace.load_status()
-        {
+    fn read_local_team_status() -> Option<TeamStatus> {
+        let cwd = std::env::current_dir().ok()?;
+        let workspace = crate::core::env::team::TeamWorkspace::new(&cwd).ok()?;
+        if !workspace.is_team_workspace() {
+            return None;
+        }
+        workspace.load_status().ok()
+    }
+
+    fn apply_local_team_status(&mut self, status: Option<TeamStatus>) {
+        if let Some(status) = status {
             self.team_status = Some(status);
             self.team_status_is_remote = false;
         }
+    }
+
+    fn load_local_team_status(&mut self) {
+        self.apply_local_team_status(Self::read_local_team_status());
     }
 
     pub(crate) async fn fetch_remote_team_status() -> Option<TeamStatus> {
@@ -340,14 +399,16 @@ impl App {
         }
     }
 
-    fn update_system_metrics(&mut self) {
+    pub(super) fn collect_system_metrics(
+        mut prev_cpu_sample: Option<(u64, u64)>,
+    ) -> (SystemMetrics, Option<(u64, u64)>) {
         // A single /proc/stat read yields a since-boot average, so CPU usage
         // must be derived from consecutive cumulative samples.
-        let cpu_usage = Self::cpu_usage_delta(&mut self.prev_cpu_sample, Self::sample_cpu_totals());
+        let cpu_usage = Self::cpu_usage_delta(&mut prev_cpu_sample, Self::sample_cpu_totals());
         let (disk_usage, disk_free) = Self::get_disk_usage_sync();
         let (network_rx, network_tx) = Self::get_network_stats();
 
-        self.system_metrics = SystemMetrics {
+        let metrics = SystemMetrics {
             cpu_usage,
             memory_usage: Self::get_memory_usage(),
             disk_usage,
@@ -355,7 +416,59 @@ impl App {
             network_rx,
             network_tx,
         };
+        (metrics, prev_cpu_sample)
+    }
+
+    pub(super) fn apply_system_metrics(
+        &mut self,
+        metrics: SystemMetrics,
+        cpu_sample: Option<(u64, u64)>,
+    ) {
+        self.prev_cpu_sample = cpu_sample;
+        self.system_metrics = metrics;
         self.last_update = Instant::now();
+    }
+
+    pub(super) fn collect_local_refresh(
+        tab: Tab,
+        prev_cpu_sample: Option<(u64, u64)>,
+    ) -> Option<LocalRefresh> {
+        match tab {
+            Tab::Dashboard => {
+                let (metrics, cpu_sample) = Self::collect_system_metrics(prev_cpu_sample);
+                Some(LocalRefresh::SystemMetrics {
+                    metrics,
+                    cpu_sample,
+                })
+            }
+            Tab::Security => Some(LocalRefresh::SecurityPolicy(Box::new(
+                crate::core::security::SecurityPolicy::load_default(),
+            ))),
+            Tab::Team => Some(LocalRefresh::LocalTeamStatus(
+                Self::read_local_team_status().map(Box::new),
+            )),
+            Tab::Packages | Tab::Runtimes | Tab::Activity => None,
+        }
+    }
+
+    pub(super) fn apply_local_refresh(&mut self, update: LocalRefresh) {
+        match update {
+            LocalRefresh::SystemMetrics {
+                metrics,
+                cpu_sample,
+            } => self.apply_system_metrics(metrics, cpu_sample),
+            LocalRefresh::SecurityPolicy(policy) => {
+                self.security_policy = Some(*policy);
+            }
+            LocalRefresh::LocalTeamStatus(status) => {
+                self.apply_local_team_status(status.map(|status| *status));
+            }
+        }
+    }
+
+    fn update_system_metrics(&mut self) {
+        let (metrics, cpu_sample) = Self::collect_system_metrics(self.prev_cpu_sample);
+        self.apply_system_metrics(metrics, cpu_sample);
     }
 
     /// Read the cumulative `cpu` line of `/proc/stat` as `(total, idle)`.
@@ -426,17 +539,27 @@ impl App {
         0.0
     }
 
+    #[cfg(any(unix, test))]
+    fn disk_usage_kib(f_frsize: u64, f_bsize: u64, f_blocks: u64, f_bfree: u64) -> (u64, u64) {
+        let block_size = u128::from(if f_frsize > 0 { f_frsize } else { f_bsize });
+        let used_blocks = u128::from(f_blocks.saturating_sub(f_bfree));
+        let free_blocks = u128::from(f_bfree);
+        let used = u64::try_from(used_blocks.saturating_mul(block_size) / 1024).unwrap_or(u64::MAX);
+        let free = u64::try_from(free_blocks.saturating_mul(block_size) / 1024).unwrap_or(u64::MAX);
+        (used, free)
+    }
+
     fn get_disk_usage_sync() -> (u64, u64) {
         #[cfg(unix)]
         {
             // Use rustix for safe statvfs
             if let Ok(stat) = rustix::fs::statvfs("/") {
-                let block_size = stat.f_frsize;
-                let total_blocks = stat.f_blocks;
-                let free_blocks = stat.f_bfree;
-                let used = total_blocks.saturating_sub(free_blocks) * block_size / 1024; // KB
-                let free = free_blocks * block_size / 1024; // KB
-                return (used, free);
+                return Self::disk_usage_kib(
+                    stat.f_frsize,
+                    stat.f_bsize,
+                    stat.f_blocks,
+                    stat.f_bfree,
+                );
             }
         }
         (0, 0)
@@ -601,13 +724,21 @@ impl App {
     /// Switch tabs, resetting transient list/search state so a stale
     /// selection or armed search mode cannot leak across tabs.
     pub fn switch_tab(&mut self, tab: Tab) {
-        let entering_dashboard = self.current_tab != Tab::Dashboard && tab == Tab::Dashboard;
+        let entering_tab = self.current_tab != tab;
         self.current_tab = tab;
         self.selected_index = 0;
         self.search_mode = false;
         self.pending_confirmation = None;
-        if entering_dashboard && self.external_refresh_enabled {
-            self.update_system_metrics();
+        if entering_tab && self.external_refresh_enabled {
+            match tab {
+                Tab::Dashboard => self.update_system_metrics(),
+                Tab::Security => {
+                    self.security_policy =
+                        Some(crate::core::security::SecurityPolicy::load_default());
+                }
+                Tab::Team => self.load_local_team_status(),
+                Tab::Packages | Tab::Runtimes | Tab::Activity => {}
+            }
         }
     }
 
@@ -669,10 +800,7 @@ impl App {
             // Navigation. Quit is handled by the main loop (which restores the
             // terminal); an abrupt `process::exit` here would skip cleanup.
             KeyCode::Char('r') => {
-                // Trigger refresh - force it by setting last_tick to a past time
-                self.last_tick = Instant::now()
-                    .checked_sub(std::time::Duration::from_secs(10))
-                    .unwrap_or_else(Instant::now);
+                self.request_refresh();
             }
 
             // Tab switching
@@ -1306,5 +1434,98 @@ short: 1 2 3
             Some("Active (env unverified)")
         );
         assert_eq!(status.members[1].drift_summary.as_deref(), Some("Inactive"));
+    }
+
+    #[test]
+    fn disk_usage_kib_falls_back_to_f_bsize_and_avoids_overflow() {
+        assert_eq!(App::disk_usage_kib(4096, 8192, 1000, 250), (3000, 1000));
+        assert_eq!(App::disk_usage_kib(0, 4096, 1000, 250), (3000, 1000));
+        assert_eq!(App::disk_usage_kib(4096, 4096, 100, 200), (0, 800));
+
+        // Large values whose u64 product would overflow must compute cleanly in u128.
+        let large_blocks = u64::MAX / 2048;
+        let (used, free) = App::disk_usage_kib(4096, 4096, large_blocks, large_blocks / 4);
+        assert!(used > 0);
+        assert!(free > 0);
+
+        // Extreme values exceeding u64::MAX KiB saturate instead of wrapping.
+        assert_eq!(
+            App::disk_usage_kib(u64::MAX, 0, u64::MAX, u64::MAX),
+            (0, u64::MAX)
+        );
+    }
+
+    #[test]
+    fn manual_refresh_flag_and_history_error_state_round_trip() {
+        let mut app = App::new_detached();
+        assert!(!app.take_refresh_requested());
+
+        app.handle_key(KeyCode::Char('r'));
+        assert!(app.take_refresh_requested());
+        assert!(!app.take_refresh_requested());
+
+        app.apply_history_error("corrupt history".to_string());
+        assert!(!app.history_loaded);
+        assert_eq!(app.history_error.as_deref(), Some("corrupt history"));
+
+        app.apply_history(Vec::new());
+        assert!(app.history_loaded);
+        assert!(app.history_error.is_none());
+    }
+
+    #[test]
+    fn local_refresh_skips_inactive_tabs_and_applies_updates() {
+        for tab in [Tab::Packages, Tab::Runtimes, Tab::Activity] {
+            assert!(App::collect_local_refresh(tab, None).is_none());
+        }
+
+        let mut app = App::new_detached();
+        app.apply_local_refresh(LocalRefresh::SystemMetrics {
+            metrics: SystemMetrics {
+                cpu_usage: 42.5,
+                memory_usage: 61.0,
+                disk_usage: 100,
+                disk_free: 200,
+                network_rx: 10,
+                network_tx: 20,
+            },
+            cpu_sample: Some((100, 50)),
+        });
+        assert!((app.system_metrics.cpu_usage - 42.5).abs() < f32::EPSILON);
+        assert_eq!(app.prev_cpu_sample, Some((100, 50)));
+
+        app.apply_local_refresh(LocalRefresh::SecurityPolicy(Box::new(Ok(
+            crate::core::security::SecurityPolicy::default(),
+        ))));
+        assert!(matches!(app.security_policy, Some(Ok(_))));
+
+        app.team_status = Some(TeamStatus {
+            format_version: TeamStatus::STATUS_FORMAT_VERSION,
+            config: crate::core::env::team::TeamConfig::default(),
+            lock_hash: "remote".to_string(),
+            members: Vec::new(),
+            updated_at: 0,
+        });
+        app.team_status_is_remote = true;
+        // Missing local workspace must not clobber remote status.
+        app.apply_local_refresh(LocalRefresh::LocalTeamStatus(None));
+        assert!(app.team_status_is_remote);
+        assert_eq!(
+            app.team_status.as_ref().map(|s| s.lock_hash.as_str()),
+            Some("remote")
+        );
+
+        app.apply_local_refresh(LocalRefresh::LocalTeamStatus(Some(Box::new(TeamStatus {
+            format_version: TeamStatus::STATUS_FORMAT_VERSION,
+            config: crate::core::env::team::TeamConfig::default(),
+            lock_hash: "local".to_string(),
+            members: Vec::new(),
+            updated_at: 0,
+        }))));
+        assert!(!app.team_status_is_remote);
+        assert_eq!(
+            app.team_status.as_ref().map(|s| s.lock_hash.as_str()),
+            Some("local")
+        );
     }
 }

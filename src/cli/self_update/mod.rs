@@ -5,6 +5,7 @@ mod download;
 mod install;
 
 use std::env;
+#[cfg(test)]
 use std::fs;
 use std::time::Duration;
 
@@ -12,7 +13,6 @@ use anyhow::{Context, Result};
 use owo_colors::OwoColorize;
 
 use crate::cli::style;
-#[cfg(feature = "arch")]
 use crate::core::env::distro::{Distro, detect_distro};
 
 #[cfg(test)]
@@ -31,13 +31,14 @@ use self::download::{
 };
 use self::download::{
     RELEASES_BASE_URL, fetch_latest_version_from, fetch_release_archive_from, parse_version,
-    release_artifact,
+    release_artifact_for,
 };
 #[cfg(test)]
 use self::install::{
-    extract_update_binaries, install_update_pair, install_update_pair_with, persist_update_binary,
+    extract_update_binaries, extract_update_pair, install_update_pair, install_update_pair_with,
+    persist_update_binary,
 };
-use self::install::{extract_update_pair, install_checked_update_pair};
+use self::install::{extract_update_pair_from_reader, install_checked_update_pair};
 
 pub(super) use self::download::fetch_latest_version;
 
@@ -86,6 +87,9 @@ fn attestation_staging_base(is_root: bool) -> std::path::PathBuf {
 struct SelfUpdateConfig<'a> {
     current_version: &'a semver::Version,
     current_exe: &'a std::path::Path,
+    distro: Distro,
+    arch: &'a str,
+    sys_root: &'a std::path::Path,
     releases_base_url: &'a str,
     gh_candidates: &'a [&'a str],
     attestation_timeout: Duration,
@@ -111,6 +115,9 @@ pub async fn run(force: bool, version: Option<String>) -> Result<()> {
     let config = SelfUpdateConfig {
         current_version: &current_version,
         current_exe: &current_exe,
+        distro: detect_distro(),
+        arch: std::env::consts::ARCH,
+        sys_root: std::path::Path::new("/"),
         releases_base_url: RELEASES_BASE_URL,
         gh_candidates: GH_CANDIDATES,
         attestation_timeout: attestation::ATTESTATION_TIMEOUT,
@@ -131,7 +138,7 @@ async fn run_with(
     );
 
     #[cfg(feature = "arch")]
-    maybe_warn_arch_system_install(force, detect_distro(), config.current_exe);
+    maybe_warn_arch_system_install(force, config.distro, config.current_exe);
 
     let target_version = if let Some(raw) = version {
         parse_version(&raw)
@@ -149,7 +156,8 @@ async fn run_with(
         return Ok(());
     }
 
-    let artifact = release_artifact(&target_version)?;
+    let artifact =
+        release_artifact_for(&target_version, config.distro, config.arch, config.sys_root)?;
 
     println!(
         "  {} Downloading {}...",
@@ -157,48 +165,17 @@ async fn run_with(
         artifact.object_name()
     );
 
-    let bytes = fetch_release_archive_from(config.releases_base_url, &artifact).await?;
+    // Stream directly into a private read-only staged file while computing
+    // SHA-256, verify Sigstore provenance against that staged path, and then
+    // extract directly from the already-open file handle without re-opening.
+    let staging_base = attestation_staging_base(crate::core::privilege::is_root());
+    let staged =
+        fetch_release_archive_from(config.releases_base_url, &artifact, &staging_base).await?;
     let archive_name = artifact.object_name();
     let attestation_tag = format!("v{target_version}");
 
-    // Provenance gate: `gh attestation verify` requires a file on disk, so
-    // stage the digest-verified bytes in a private temp dir via the open file
-    // handle (never re-opening by path), then await the async attestation verifier.
-    let (attestation_dir, attestation_path, bytes) =
-        tokio::task::spawn_blocking(move || -> Result<_> {
-            use std::io::Write as _;
-            let base = attestation_staging_base(crate::core::privilege::is_root());
-            let dir = tempfile::Builder::new()
-                .prefix("omg-self-update-attestation-")
-                .tempdir_in(&base)
-                .context("Failed to create private directory for attestation verification")?;
-            let mut file = tempfile::Builder::new()
-                .prefix("archive-")
-                .tempfile_in(dir.path())
-                .context("Failed to stage archive for attestation verification")?;
-            file.as_file_mut()
-                .write_all(&bytes)
-                .context("Failed to write archive for attestation verification")?;
-            file.as_file_mut()
-                .sync_all()
-                .context("Failed to sync archive for attestation verification")?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt as _;
-                file.as_file()
-                    .set_permissions(fs::Permissions::from_mode(0o400))
-                    .context("Failed to lock archive permissions for attestation verification")?;
-            }
-            let (_, path) = file
-                .keep()
-                .context("Failed to retain staged archive for attestation verification")?;
-            Ok((dir, path, bytes))
-        })
-        .await
-        .context("Failed to stage archive for attestation verification")??;
-
     if !verify_attestation_with_candidates(
-        &attestation_path,
+        &staged.path,
         &attestation_tag,
         config.gh_candidates,
         config.attestation_timeout,
@@ -207,11 +184,15 @@ async fn run_with(
     {
         refuse_unverified_provenance()?;
     }
-    drop(attestation_dir);
 
     let (temp_dir, new_binary, new_daemon) = tokio::task::spawn_blocking(move || -> Result<_> {
         let temp_dir = tempfile::tempdir().context("Failed to create temp directory for update")?;
-        let (new_binary, new_daemon) = extract_update_pair(&bytes, temp_dir.path(), &archive_name)?;
+        let (new_binary, new_daemon) = extract_update_pair_from_reader(
+            std::io::BufReader::new(staged.file),
+            temp_dir.path(),
+            &archive_name,
+        )?;
+        drop(staged.dir);
         Ok((temp_dir, new_binary, new_daemon))
     })
     .await
@@ -265,14 +246,13 @@ mod coverage_tests {
             .expect("same version exits cleanly without network");
     }
 
-    #[cfg(all(unix, target_os = "linux", target_arch = "x86_64", feature = "arch"))]
+    #[cfg(unix)]
     #[test]
     #[serial_test::serial]
     fn run_with_executes_full_upgrade_and_provenance_refusal() {
+        use super::tests::{http_response, serve_responses, update_test_archive};
         use sha2::{Digest as _, Sha256};
-        use std::io::Write as _;
         use std::os::unix::fs::PermissionsExt as _;
-        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
         temp_env::with_var(ALLOW_UNVERIFIED_PROVENANCE_ENV, None::<&str>, || {
             let rt = tokio::runtime::Builder::new_current_thread()
@@ -283,58 +263,19 @@ mod coverage_tests {
                 let target = semver::Version::new(99, 0, 0);
                 let cli_bytes = b"#!/bin/sh\nprintf 'omg 99.0.0\\n'\n";
                 let daemon_bytes = b"#!/bin/sh\nprintf 'omgd 99.0.0\\n'\n";
-                let mut builder = tar::Builder::new(Vec::new());
-                for (name, content) in
-                    [("omg", cli_bytes as &[u8]), ("omgd", daemon_bytes as &[u8])]
-                {
-                    let mut header = tar::Header::new_gnu();
-                    header.set_size(content.len() as u64);
-                    header.set_mode(0o755);
-                    header.set_cksum();
-                    builder
-                        .append_data(&mut header, name, content)
-                        .expect("append tar entry");
-                }
-                let mut encoder =
-                    flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
-                encoder
-                    .write_all(&builder.into_inner().expect("tar bytes"))
-                    .expect("gzip write");
-                let archive_bytes = encoder.finish().expect("gzip finish");
+                let archive_bytes =
+                    update_test_archive(&[("omg", cli_bytes), ("omgd", daemon_bytes)]);
                 let digest = hex::encode(Sha256::digest(&archive_bytes));
                 let sidecar = format!("{digest}  omg-v99.0.0-x86_64-linux-arch.tar.gz\n");
 
-                let make_resp = |body: &[u8]| {
-                    let mut raw = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        body.len()
-                    )
-                    .into_bytes();
-                    raw.extend_from_slice(body);
-                    raw
-                };
-
-                let responses = vec![
-                    make_resp(b"99.0.0\n"),
-                    make_resp(sidecar.as_bytes()),
-                    make_resp(&archive_bytes),
-                    make_resp(sidecar.as_bytes()),
-                    make_resp(&archive_bytes),
-                ];
-
-                let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-                    .await
-                    .expect("bind listener");
-                let base_url = format!("http://{}", listener.local_addr().expect("local addr"));
-                let server = tokio::spawn(async move {
-                    for response in responses {
-                        let (mut stream, _) = listener.accept().await.expect("accept");
-                        let mut buf = [0u8; 1024];
-                        let _ = stream.read(&mut buf).await.expect("read");
-                        stream.write_all(&response).await.expect("write");
-                        stream.shutdown().await.expect("shutdown");
-                    }
-                });
+                let (base_url, server) = serve_responses(vec![
+                    http_response("200 OK", b"99.0.0\n".len(), b"99.0.0\n"),
+                    http_response("200 OK", sidecar.len(), sidecar.as_bytes()),
+                    http_response("200 OK", archive_bytes.len(), &archive_bytes),
+                    http_response("200 OK", sidecar.len(), sidecar.as_bytes()),
+                    http_response("200 OK", archive_bytes.len(), &archive_bytes),
+                ])
+                .await;
 
                 let root = tempfile::tempdir().expect("tempdir");
                 let exe = root.path().join("omg");
@@ -351,6 +292,9 @@ mod coverage_tests {
                 let config = SelfUpdateConfig {
                     current_version: &old_version,
                     current_exe: &exe,
+                    distro: Distro::Arch,
+                    arch: "x86_64",
+                    sys_root: root.path(),
                     releases_base_url: &base_url,
                     gh_candidates: &[gh_path],
                     attestation_timeout: Duration::from_secs(5),

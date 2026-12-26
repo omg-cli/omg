@@ -32,12 +32,11 @@ pub(super) fn print_dnf_preview(preview: &crate::package_managers::dnf::DnfTrans
     }
 }
 
-/// Check if a search query passes validation (returns false on failure).
-///
-/// Convenience wrapper for sync code paths that return `bool` instead of `Result`.
-#[must_use]
-pub fn is_valid_search_query(query: &str) -> bool {
-    validate_search_query(query).is_ok()
+pub(crate) fn pluralize_packages(count: usize) -> String {
+    format!(
+        "{count} {}",
+        if count == 1 { "package" } else { "packages" }
+    )
 }
 
 /// Probe the daemon for pending official-repository updates.
@@ -335,19 +334,17 @@ async fn apply_fedora_upgrade(cached: bool, detail: &str) -> Result<()> {
 /// Confirm a system upgrade unless `--yes` was supplied, honoring the caller's
 /// effective terminal attendance (e.g. outer TTY state across an Omarchy PTY).
 pub(crate) async fn confirm_upgrade(yes: bool, attended: bool) -> Result<bool> {
-    if yes {
-        return Ok(true);
+    if !yes && attended {
+        println!();
     }
-    anyhow::ensure!(attended, "Use --yes for non-interactive updates");
-    println!();
-    let confirmed = tokio::task::spawn_blocking(|| {
-        dialoguer::Confirm::with_theme(&crate::cli::ui::prompt_theme())
-            .with_prompt("Proceed with upgrade?")
-            .default(true)
-            .interact()
-    })
-    .await
-    .map_err(|error| anyhow::anyhow!("Confirmation prompt task failed: {error}"))??;
+    let confirmed = confirm_prompt(
+        "Proceed with upgrade?".to_string(),
+        true,
+        yes,
+        attended,
+        "updates",
+    )
+    .await?;
     if !confirmed {
         println!();
         println!("  {} Upgrade cancelled", crate::cli::style::caution("✗"));
@@ -376,22 +373,28 @@ fn confirmation_policy(yes: bool, attended: bool, action: &str) -> Result<bool> 
     if yes {
         return Ok(false);
     }
-    anyhow::ensure!(attended, "Use --yes for non-interactive package {action}");
+    anyhow::ensure!(attended, "Use --yes for non-interactive {action}");
     Ok(true)
 }
 
-/// Shared attended-confirmation seam: fail-closed `--yes`/non-TTY policy plus
-/// the blocking TTY read off the async executor. Both mutation and cleanup
-/// prompts delegate here so the guard cannot drift between call sites.
-async fn confirm_attended(prompt: String, yes: bool, action: &'static str) -> Result<bool> {
-    if !confirmation_policy(yes, console::user_attended(), action)? {
+/// Shared interactive confirmation seam: fail-closed `--yes`/non-TTY policy
+/// plus the blocking TTY read off the async executor. Upgrade, mutation,
+/// cleanup, and AUR prompts delegate here so the guard cannot drift.
+pub(crate) async fn confirm_prompt(
+    prompt: String,
+    default: bool,
+    yes: bool,
+    attended: bool,
+    action: &str,
+) -> Result<bool> {
+    if !confirmation_policy(yes, attended, action)? {
         return Ok(true);
     }
 
     tokio::task::spawn_blocking(move || {
         dialoguer::Confirm::with_theme(&crate::cli::ui::prompt_theme())
             .with_prompt(prompt)
-            .default(false)
+            .default(default)
             .interact()
     })
     .await
@@ -404,7 +407,14 @@ async fn confirm_attended(prompt: String, yes: bool, action: &'static str) -> Re
 /// Fails closed on non-TTY so scripts must pass `--yes`.
 #[cfg(any(feature = "arch", feature = "debian", test))]
 pub(crate) async fn confirm_cleanup(yes: bool) -> Result<bool> {
-    confirm_attended("Proceed with cleanup?".to_string(), yes, "cleanup").await
+    confirm_prompt(
+        "Proceed with cleanup?".to_string(),
+        false,
+        yes,
+        console::user_attended(),
+        "package cleanup",
+    )
+    .await
 }
 
 /// Confirm a privileged package mutation unless the caller supplied `--yes`.
@@ -413,10 +423,12 @@ pub(crate) async fn confirm_package_mutation(
     package_count: usize,
     yes: bool,
 ) -> Result<bool> {
-    confirm_attended(
+    confirm_prompt(
         format!("Proceed with {action} of {package_count} package(s)?"),
+        false,
         yes,
-        action,
+        console::user_attended(),
+        &format!("package {action}"),
     )
     .await
 }
@@ -830,9 +842,25 @@ mod tests {
     }
 
     #[test]
-    fn test_is_valid_search_query() {
-        assert!(is_valid_search_query("firefox"));
-        assert!(!is_valid_search_query("../passwd"));
-        assert!(!is_valid_search_query("test;ls"));
+    fn pluralize_packages_formats_singular_and_plural() {
+        assert_eq!(pluralize_packages(0), "0 packages");
+        assert_eq!(pluralize_packages(1), "1 package");
+        assert_eq!(pluralize_packages(3), "3 packages");
+    }
+
+    #[tokio::test]
+    async fn confirm_prompt_respects_yes_and_non_interactive_guard() {
+        assert!(
+            confirm_prompt("Proceed?".into(), false, true, false, "AUR installation")
+                .await
+                .unwrap()
+        );
+        let err = confirm_prompt("Proceed?".into(), false, false, false, "AUR installation")
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Use --yes for non-interactive AUR installation"
+        );
     }
 }

@@ -171,36 +171,51 @@ pub(crate) fn accent_rail() -> String {
     }
 }
 
-fn phase_gradient() -> Option<LinearGradient> {
-    let palette = palette();
-    GradientBuilder::new()
-        .colors(&[
-            GradColor::from_rgba8(palette.accent.r, palette.accent.g, palette.accent.b, 255),
-            GradColor::from_rgba8(palette.cyan.r, palette.cyan.g, palette.cyan.b, 255),
-            GradColor::from_rgba8(palette.magenta.r, palette.magenta.g, palette.magenta.b, 255),
-        ])
-        .build::<LinearGradient>()
-        .ok()
+fn phase_gradient() -> Option<&'static LinearGradient> {
+    static GRADIENT: OnceLock<Option<LinearGradient>> = OnceLock::new();
+    GRADIENT
+        .get_or_init(|| {
+            let palette = palette();
+            GradientBuilder::new()
+                .colors(&[
+                    GradColor::from_rgba8(
+                        palette.accent.r,
+                        palette.accent.g,
+                        palette.accent.b,
+                        255,
+                    ),
+                    GradColor::from_rgba8(palette.cyan.r, palette.cyan.g, palette.cyan.b, 255),
+                    GradColor::from_rgba8(
+                        palette.magenta.r,
+                        palette.magenta.g,
+                        palette.magenta.b,
+                        255,
+                    ),
+                ])
+                .build::<LinearGradient>()
+                .ok()
+        })
+        .as_ref()
 }
 
 /// Gradient the phase word across the Omarchy accent/cyan/magenta stops.
 pub(crate) fn gradient_text(text: &str) -> String {
+    use std::fmt::Write as _;
+
     if !crate::cli::style::colors_enabled() {
         return text.to_string();
     }
     let Some(gradient) = phase_gradient() else {
         return paint_bold(text, palette().accent);
     };
-    let chars: Vec<char> = text.chars().collect();
-    let last = chars.len().saturating_sub(1).max(1);
-    chars
-        .into_iter()
-        .enumerate()
-        .map(|(index, character)| {
-            let [r, g, b, _] = gradient.at(index as f32 / last as f32).to_rgba8();
-            character.to_string().truecolor(r, g, b).bold().to_string()
-        })
-        .collect()
+    let count = text.chars().count();
+    let last = count.saturating_sub(1).max(1);
+    let mut out = String::with_capacity(text.len() + count * 24);
+    for (index, character) in text.chars().enumerate() {
+        let [r, g, b, _] = gradient.at(index as f32 / last as f32).to_rgba8();
+        let _ = write!(out, "{}", character.truecolor(r, g, b).bold());
+    }
+    out
 }
 
 #[cfg(any(feature = "arch", test))]
@@ -210,15 +225,20 @@ fn hyperlinks_enabled() -> bool {
 
 #[cfg(any(feature = "arch", test))]
 fn percent_encode_path(path: &str) -> String {
-    path.bytes()
-        .flat_map(|byte| match byte {
+    use std::fmt::Write as _;
+
+    let mut out = String::with_capacity(path.len());
+    for byte in path.bytes() {
+        match byte {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'/' | b'.' | b'-' | b'_' | b'~' => {
-                vec![byte]
+                out.push(char::from(byte));
             }
-            _ => format!("%{byte:02X}").into_bytes(),
-        })
-        .map(char::from)
-        .collect()
+            _ => {
+                let _ = write!(out, "%{byte:02X}");
+            }
+        }
+    }
+    out
 }
 
 #[cfg(any(feature = "arch", test))]
@@ -341,7 +361,8 @@ const PKGBUILD_KEYS: &[&str] = &[
 #[cfg(any(feature = "arch", test))]
 fn assignment_name(line: &str) -> Option<&str> {
     let trimmed = line.trim_start();
-    let name = trimmed.split(['=', '(']).next()?.trim();
+    let (lhs, _) = trimmed.split_once('=')?;
+    let name = lhs.strip_suffix('+').unwrap_or(lhs).trim_end();
     if name.is_empty() {
         return None;
     }
@@ -420,19 +441,17 @@ pub(crate) fn truncate_chars(line: &str, max: usize) -> String {
     if max == 0 {
         return String::new();
     }
-    let mut chars = line.chars();
-    let taken: String = chars.by_ref().take(max).collect();
-    if chars.next().is_none() {
-        taken
-    } else {
-        format!(
-            "{}…",
-            taken
-                .chars()
-                .take(max.saturating_sub(1))
-                .collect::<String>()
-        )
+    let mut indices = line.char_indices();
+    let Some((cut, _)) = indices.nth(max - 1) else {
+        return line.to_string();
+    };
+    if indices.next().is_none() {
+        return line.to_string();
     }
+    let mut out = String::with_capacity(cut + '…'.len_utf8());
+    out.push_str(&line[..cut]);
+    out.push('…');
+    out
 }
 
 #[cfg(test)]
@@ -559,8 +578,15 @@ mod tests {
             || {
                 let source = highlight_pkgbuild_line("source=(\"https://example.test/a.tar.gz\")");
                 assert!(source.contains("\u{1b}["), "{source}");
+                let append = highlight_pkgbuild_line("depends+=('zlib')");
+                assert!(append.contains("\u{1b}["), "{append}");
                 let comment = highlight_pkgbuild_line("# Maintainer: x");
                 assert!(comment.contains("\u{1b}["), "{comment}");
+                assert_eq!(highlight_pkgbuild_line("  source"), "  source");
+                assert_eq!(highlight_pkgbuild_line("  license"), "  license");
+                assert_eq!(highlight_pkgbuild_line("source() {"), "source() {");
+                let grad = gradient_text("installing");
+                assert!(grad.contains("\u{1b}["), "{grad}");
             },
         );
     }

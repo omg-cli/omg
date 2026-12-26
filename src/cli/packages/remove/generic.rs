@@ -13,19 +13,23 @@ pub(super) async fn confirmation_count(packages: &[String]) -> Result<usize> {
 }
 
 async fn preview(packages: &[String], dry_run: bool) -> Result<usize> {
-    super::validate_removal_targets(packages, Some(crate::package_managers::resolve_backend()?))?;
+    super::validate_removal_targets(packages, crate::package_managers::resolve_backend()?)?;
     let manager = crate::package_managers::get_package_manager()?;
-    let native = matches!(manager.name(), "apt" | "dnf");
+    let native = manager.name() == "apt";
     let selected = if native {
         manager.removal_plan(packages).await?
     } else if dry_run {
         let installed = manager.list_installed().await?;
+        let installed_by_name: std::collections::HashMap<&str, &crate::core::Package> = installed
+            .iter()
+            .map(|pkg| (pkg.name.as_str(), pkg))
+            .collect();
         packages
             .iter()
             .map(|name| {
-                let package = installed
-                    .iter()
-                    .find(|package| package.name == *name)
+                let package = installed_by_name
+                    .get(name.as_str())
+                    .copied()
                     .ok_or_else(|| anyhow::anyhow!("Package '{name}' is not installed"))?;
                 Ok(crate::package_managers::types::RemovalPackage {
                     name: package.name.clone(),

@@ -93,27 +93,28 @@ fn create_project_directory(root: &Path, relative: &Path) -> Result<()> {
     fs::create_dir(root.join(relative)).context("Failed to create project directory")
 }
 
+#[cfg(unix)]
+const NULL_HOOKS_PATH: &str = "core.hooksPath=/dev/null";
+#[cfg(not(unix))]
+const NULL_HOOKS_PATH: &str = "core.hooksPath=NUL";
+
 /// Create a new project
 pub fn run(stack: &str, name: &str) -> Result<()> {
-    // SECURITY: Validate project name (reuse package name rules as they are safe for directories)
+    // SECURITY: Validate project name (rejects absolute paths, `..`, leading `-`/`.`, and unsafe characters).
     crate::core::security::validate_package_name(name)?;
-    // Scaffold writes outside the current directory are never intended:
-    // reject absolute paths and parent escapes, while still allowing
-    // nested relative paths like `examples/demo`.
-    {
-        use std::path::Component;
-        let path = std::path::Path::new(name);
-        if path.is_absolute()
-            || path
-                .components()
-                .any(|component| component == Component::ParentDir)
-        {
-            anyhow::bail!("Invalid project name '{name}': absolute paths and '..' are not allowed");
-        }
-    }
+
+    let canonical_stack = canonical_stack(stack).ok_or_else(|| {
+        anyhow::anyhow!("Unknown stack: {stack}. Supported: rust, react, node, python, go")
+    })?;
 
     let root = std::env::current_dir()?;
     let target_dir = root.join(name);
+    let project_name = target_dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(name);
+    validate_manifest_name(canonical_stack, project_name, name)?;
+
     if target_dir.exists() {
         anyhow::bail!("Directory '{name}' already exists");
     }
@@ -125,14 +126,6 @@ pub fn run(stack: &str, name: &str) -> Result<()> {
         style::package(name)
     );
 
-    let canonical_stack = canonical_stack(stack).ok_or_else(|| {
-        anyhow::anyhow!("Unknown stack: {stack}. Supported: rust, react, node, python, go")
-    })?;
-    let project_name = target_dir
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or(name);
-    validate_manifest_name(canonical_stack, project_name, name)?;
     create_project_directory(&root, Path::new(name))?;
     match canonical_stack {
         ProjectStack::Rust => scaffold_rust(&target_dir, project_name)?,
@@ -158,13 +151,7 @@ pub fn run(stack: &str, name: &str) -> Result<()> {
         #[cfg(not(unix))]
         let git = std::path::PathBuf::from("git");
         let status = Command::new(git)
-            .args([
-                "-c",
-                "core.hooksPath=/dev/null",
-                "-c",
-                "core.fsmonitor=false",
-                "init",
-            ])
+            .args(["-c", NULL_HOOKS_PATH, "-c", "core.fsmonitor=false", "init"])
             .current_dir(&target_dir)
             .status()
             .context("Failed to launch git init")?;
@@ -481,6 +468,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
     #[test]
     fn failed_scaffold_commands_are_errors() {
         let status = Command::new("sh")
@@ -523,5 +511,18 @@ mod tests {
         let deep_err = create_project_directory(dir.path(), &deep_path)
             .expect_err("overly deep project path must be rejected");
         assert!(deep_err.to_string().contains("exceeds 64 levels"));
+    }
+
+    #[test]
+    fn run_rejects_unknown_stack_and_invalid_manifest_name() {
+        let unknown = run("cobol", "demo").expect_err("unknown stack must fail");
+        assert!(unknown.to_string().contains("Unknown stack: cobol"));
+
+        let invalid = run("rust", "123invalid").expect_err("invalid rust crate name must fail");
+        assert!(
+            invalid
+                .to_string()
+                .contains("Invalid rust project manifest name")
+        );
     }
 }

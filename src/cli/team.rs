@@ -71,14 +71,25 @@ impl LocalCommandRunner for TeamCommands {
     }
 }
 
+fn print_json(value: &impl serde::Serialize) -> Result<()> {
+    println!("{}", serde_json::to_string_pretty(value)?);
+    Ok(())
+}
+
 /// Initialize a new team workspace
 fn validate_team_id(team_id: &str) -> Result<()> {
     anyhow::ensure!(
         !team_id.is_empty()
+            && team_id.len() <= 128
+            && !team_id.starts_with('-')
+            && !team_id.starts_with('/')
+            && !team_id.ends_with('/')
+            && !team_id.contains("//")
             && team_id
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '-' | '_')),
-        "Invalid team ID: {team_id}"
+        "Invalid team ID: {}",
+        sanitize_terminal_text(team_id)
     );
     Ok(())
 }
@@ -187,10 +198,21 @@ pub async fn join(remote_url: &str, _ctx: &CliContext) -> Result<()> {
 }
 
 /// Show team status
-pub async fn status(_ctx: &CliContext) -> Result<()> {
+pub async fn status(ctx: &CliContext) -> Result<()> {
     let workspace = open_team_workspace()?;
 
     let team_status = workspace.update_status().await?;
+
+    if ctx.json {
+        return print_json(&serde_json::json!({
+            "team_id": team_status.config.team_id,
+            "name": team_status.config.name,
+            "remote_url": team_status.config.remote_url.as_deref().map(crate::core::http::redact_url),
+            "lock_hash": team_status.lock_hash,
+            "in_sync_count": team_status.in_sync_count(),
+            "member_count": team_status.members.len(),
+        }));
+    }
 
     let mut details = vec![format!(
         "Team: {} ({})",
@@ -317,14 +339,19 @@ fn format_member_rows(members: &[license::TeamMember], now: i64) -> (Vec<String>
 }
 
 /// List team members
-pub async fn members(_ctx: &CliContext) -> Result<()> {
-    members_with(license::fetch_team_members()).await
+pub async fn members(ctx: &CliContext) -> Result<()> {
+    members_with(license::fetch_team_members(), ctx.json).await
 }
 
 async fn members_with(
     fetch: impl std::future::Future<Output = Result<Vec<license::TeamMember>>>,
+    json: bool,
 ) -> Result<()> {
     let members = fetch.await?;
+
+    if json {
+        return print_json(&members);
+    }
 
     if members.is_empty() {
         execute_cmd(Cmd::batch([
@@ -380,17 +407,32 @@ pub async fn dashboard(_ctx: &CliContext) -> Result<()> {
 
 /// Manage team roles
 pub mod roles {
-    use super::{CliContext, Result};
+    use super::{CliContext, Result, print_json};
     use crate::cli::packages::execute_cmd;
     use crate::cli::tea::Cmd;
 
-    pub fn list(_ctx: &CliContext) -> Result<()> {
-        let role_list = vec![
-            "admin - Full access (push, policy, members)".to_string(),
-            "lead - Can push to team lock, manage policies".to_string(),
-            "developer - Can pull, cannot push without approval".to_string(),
-            "readonly - Can only view status".to_string(),
+    pub fn list(ctx: &CliContext) -> Result<()> {
+        let roles = [
+            ("admin", "Full access (push, policy, members)"),
+            ("lead", "Can push to team lock, manage policies"),
+            ("developer", "Can pull, cannot push without approval"),
+            ("readonly", "Can only view status"),
         ];
+
+        if ctx.json {
+            let payload: Vec<_> = roles
+                .iter()
+                .map(|(name, description)| {
+                    serde_json::json!({ "name": name, "description": description })
+                })
+                .collect();
+            return print_json(&payload);
+        }
+
+        let role_list = roles
+            .iter()
+            .map(|(name, description)| format!("{name} - {description}"))
+            .collect();
 
         execute_cmd(Cmd::batch([
             Cmd::header("Team Roles", "Available roles"),
@@ -404,17 +446,19 @@ pub mod roles {
 
 /// Manage golden path templates
 pub mod golden_path {
-    use super::{CliContext, Result};
+    use super::{CliContext, Result, print_json};
     use crate::cli::components::Components;
     use crate::cli::packages::execute_cmd;
     use crate::cli::tea::Cmd;
+    use crate::core::env::files::{self, Symlinks};
+    use anyhow::Context as _;
     use serde::{Deserialize, Serialize};
-    use std::collections::HashMap;
+    use std::collections::BTreeMap;
 
     #[derive(Debug, Serialize, Deserialize)]
     pub struct GoldenPathTemplate {
         pub name: String,
-        pub runtimes: HashMap<String, String>,
+        pub runtimes: BTreeMap<String, String>,
         pub packages: Vec<String>,
         pub created_at: i64,
     }
@@ -430,13 +474,23 @@ pub mod golden_path {
         }
 
         pub fn load() -> Result<Self> {
-            let path = Self::path();
-            if path.exists() {
-                let content = std::fs::read_to_string(&path)?;
-                Ok(toml::from_str(&content)?)
-            } else {
-                Ok(Self::default())
+            Self::load_from(&Self::path())
+        }
+
+        pub(super) fn load_from(path: &std::path::Path) -> Result<Self> {
+            match std::fs::symlink_metadata(path) {
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    return Ok(Self::default());
+                }
+                Err(error) => {
+                    return Err(error).with_context(|| {
+                        format!("Failed to inspect golden paths config: {}", path.display())
+                    });
+                }
             }
+            let content = files::read_utf8(path, "golden paths config", Symlinks::Refuse)?;
+            Ok(toml::from_str(&content)?)
         }
 
         pub fn save(&self) -> Result<()> {
@@ -485,7 +539,7 @@ pub mod golden_path {
 
         let mut config = GoldenPathConfig::load()?;
 
-        let mut runtimes = HashMap::new();
+        let mut runtimes = BTreeMap::new();
         if let Some(v) = node {
             runtimes.insert("node".to_string(), v.to_string());
         }
@@ -530,8 +584,12 @@ pub mod golden_path {
         Ok(())
     }
 
-    pub fn list(_ctx: &CliContext) -> Result<()> {
+    pub fn list(ctx: &CliContext) -> Result<()> {
         let config = GoldenPathConfig::load()?;
+
+        if ctx.json {
+            return print_json(&config.templates);
+        }
 
         if config.templates.is_empty() {
             execute_cmd(Cmd::batch([
@@ -599,7 +657,7 @@ pub mod golden_path {
 ///
 /// Honest surface: this CLI has no local compliance-evaluation engine, so the
 /// command reports exactly that instead of displaying fabricated scores.
-pub fn compliance(export: Option<&str>, enforce: bool, _ctx: &CliContext) -> Result<()> {
+pub fn compliance(export: Option<&str>, enforce: bool, ctx: &CliContext) -> Result<()> {
     if enforce {
         anyhow::bail!(
             "Compliance enforcement requested, but no local compliance evaluation engine \
@@ -612,6 +670,13 @@ pub fn compliance(export: Option<&str>, enforce: bool, _ctx: &CliContext) -> Res
             "No compliance data is available to export to '{path}'; \
              compliance evidence requires an evaluated report"
         );
+    }
+
+    if ctx.json {
+        return print_json(&serde_json::json!({
+            "status": "no_local_data",
+            "message": "Compliance scoring is not computed locally; view evaluated results on the dashboard",
+        }));
     }
 
     execute_cmd(Cmd::batch([
@@ -667,20 +732,24 @@ fn render_activity_cmd(logs: &[license::AuditLogEntry], days: u32, now: i64) -> 
 }
 
 /// Show team activity stream
-pub async fn activity(days: u32, _ctx: &CliContext) -> Result<()> {
-    activity_with(days, license::fetch_audit_logs()).await
+pub async fn activity(days: u32, ctx: &CliContext) -> Result<()> {
+    activity_with(days, license::fetch_audit_logs(), ctx.json).await
 }
 
 async fn activity_with(
     days: u32,
     fetch: impl std::future::Future<Output = Result<Vec<license::AuditLogEntry>>>,
+    json: bool,
 ) -> Result<()> {
     let logs = fetch.await?;
-    execute_cmd(render_activity_cmd(
-        &logs,
-        days,
-        jiff::Timestamp::now().as_second(),
-    ))
+    let now = jiff::Timestamp::now().as_second();
+    if json {
+        return print_json(&serde_json::json!({
+            "days": days,
+            "events": activity_rows(&logs, days, now),
+        }));
+    }
+    execute_cmd(render_activity_cmd(&logs, days, now))
 }
 
 #[cfg(test)]
@@ -726,6 +795,11 @@ mod tests {
         let ctx = CliContext { json: false };
         assert!(validate_team_id("acme/core_team-1").is_ok());
         assert!(validate_team_id("").is_err());
+        assert!(validate_team_id("-flag").is_err());
+        assert!(validate_team_id("/leading").is_err());
+        assert!(validate_team_id("trailing/").is_err());
+        assert!(validate_team_id("a//b").is_err());
+        assert!(validate_team_id(&"a".repeat(129)).is_err());
         assert!(validate_team_remote("https://gist.github.com/alice/0123abcdef").is_ok());
         assert!(validate_team_remote("http://gist.github.com/alice/0123abcdef").is_err());
         assert!(validate_team_remote("https://gist.github.com/").is_err());
@@ -784,7 +858,7 @@ mod tests {
 
     #[tokio::test]
     async fn members_and_activity_with_cover_empty_and_populated_paths() {
-        members_with(async { Ok(Vec::new()) })
+        members_with(async { Ok(Vec::new()) }, false)
             .await
             .expect("empty members");
         let member = license::TeamMember {
@@ -796,11 +870,55 @@ mod tests {
             last_seen_at: "2026-01-01T00:00:00Z".into(),
             is_active: true,
         };
-        members_with(async { Ok(vec![member]) })
+        members_with(async { Ok(vec![member.clone()]) }, false)
             .await
             .expect("populated members");
-        activity_with(7, async { Ok(Vec::new()) })
+        members_with(async { Ok(vec![member]) }, true)
+            .await
+            .expect("json members");
+        activity_with(7, async { Ok(Vec::new()) }, false)
             .await
             .expect("empty activity");
+        activity_with(7, async { Ok(Vec::new()) }, true)
+            .await
+            .expect("json activity");
+
+        let json_ctx = CliContext { json: true };
+        roles::list(&json_ctx).expect("json roles");
+        compliance(None, false, &json_ctx).expect("json compliance");
+    }
+
+    #[test]
+    fn golden_path_config_load_from_handles_missing_valid_and_symlink() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let missing = dir.path().join("golden-paths.toml");
+        assert!(
+            golden_path::GoldenPathConfig::load_from(&missing)
+                .expect("missing config defaults")
+                .templates
+                .is_empty()
+        );
+
+        let valid = dir.path().join("valid.toml");
+        std::fs::write(
+            &valid,
+            "[[templates]]\nname = \"api\"\npackages = [\"git\"]\ncreated_at = 1\n[templates.runtimes]\nnode = \"20\"\n",
+        )
+        .expect("write config");
+        let loaded = golden_path::GoldenPathConfig::load_from(&valid).expect("load valid");
+        assert_eq!(loaded.templates.len(), 1);
+        assert_eq!(
+            loaded.templates[0].runtimes.get("node").map(String::as_str),
+            Some("20")
+        );
+
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("linked.toml");
+            std::os::unix::fs::symlink(&valid, &link).expect("create symlink");
+            let err = golden_path::GoldenPathConfig::load_from(&link)
+                .expect_err("symlink config must be refused");
+            assert!(err.to_string().contains("not a regular file"));
+        }
     }
 }
