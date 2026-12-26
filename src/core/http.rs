@@ -30,6 +30,14 @@ static SHARED_CLIENT: LazyLock<Client> = LazyLock::new(|| {
 static DOWNLOAD_CLIENT: LazyLock<Client> =
     LazyLock::new(|| build_client(None, DOWNLOAD_CONNECT_TIMEOUT, DOWNLOAD_READ_TIMEOUT));
 
+/// Shared proxy-free, manual-redirect clients backed by [`PublicDnsResolver`]
+/// so [`fetch_public_download_with_options`] reuses TLS configuration and
+/// connection pools across redirect hops instead of rebuilding a client per hop.
+static PUBLIC_DOWNLOAD_CLIENT: LazyLock<Client> =
+    LazyLock::new(|| build_public_download_client(false));
+static PUBLIC_BINARY_DOWNLOAD_CLIENT: LazyLock<Client> =
+    LazyLock::new(|| build_public_download_client(true));
+
 fn validate_redirect(previous: &[Url], next: &Url) -> Result<(), &'static str> {
     if previous.len() > MAX_REDIRECTS {
         return Err("too many redirects");
@@ -56,7 +64,11 @@ fn normalize_host(host: &str) -> &str {
 }
 
 fn is_localhost_name(host: &str) -> bool {
-    host.eq_ignore_ascii_case("localhost") || host.to_ascii_lowercase().ends_with(".localhost")
+    const SUFFIX: &str = ".localhost";
+    host.eq_ignore_ascii_case("localhost")
+        || (host.len() >= SUFFIX.len()
+            && host.is_char_boundary(host.len() - SUFFIX.len())
+            && host[host.len() - SUFFIX.len()..].eq_ignore_ascii_case(SUFFIX))
 }
 
 /// Whether a URL host refers to a loopback, private, or link-local target.
@@ -109,30 +121,38 @@ pub(crate) fn is_public_address(address: std::net::IpAddr) -> bool {
     }
 }
 
+fn resolved_addresses_allowed(addresses: &[std::net::SocketAddr], loopback_only: bool) -> bool {
+    !addresses.is_empty()
+        && if loopback_only {
+            addresses.iter().all(|address| address.ip().is_loopback())
+        } else {
+            addresses
+                .iter()
+                .all(|address| is_public_address(address.ip()))
+        }
+}
+
+#[cfg(test)]
 fn validate_resolved_addresses(
     addresses: &[std::net::SocketAddr],
     loopback_fixture: bool,
 ) -> anyhow::Result<()> {
     if loopback_fixture {
         anyhow::ensure!(
-            !addresses.is_empty() && addresses.iter().all(|address| address.ip().is_loopback()),
+            resolved_addresses_allowed(addresses, true),
             "HTTP test fixture must resolve exclusively to loopback"
         );
         return Ok(());
     }
     anyhow::ensure!(
-        !addresses.is_empty()
-            && addresses
-                .iter()
-                .all(|address| is_public_address(address.ip())),
+        resolved_addresses_allowed(addresses, false),
         "Download resolves to a non-public address"
     );
     Ok(())
 }
 
-/// Connect to a metadata-selected URL only after resolving and pinning every
-/// address on every redirect. The caller's ordinary client cannot enforce
-/// this per-request DNS policy, so use a fresh, proxy-free client per hop.
+/// Connect to a metadata-selected URL only after validating every redirect hop
+/// through a proxy-free client backed by [`PublicDnsResolver`].
 pub(crate) async fn fetch_public_download(
     raw: &str,
     user_agent: &str,
@@ -169,15 +189,39 @@ fn is_retryable_download_error(error: &anyhow::Error) -> bool {
     })
 }
 
+fn deadline_from_timeout(
+    total_timeout: Option<Duration>,
+) -> anyhow::Result<Option<tokio::time::Instant>> {
+    total_timeout
+        .map(|timeout| {
+            tokio::time::Instant::now()
+                .checked_add(timeout)
+                .ok_or_else(|| anyhow::anyhow!("Download timeout is too large"))
+        })
+        .transpose()
+}
+
 /// Revalidate public metadata through the same pinned-DNS download boundary.
+/// Both the initial attempt and a single transient retry share one overall
+/// `total_timeout` deadline.
 pub(crate) async fn fetch_public_download_fresh(
     raw: &str,
     user_agent: &str,
     total_timeout: Option<Duration>,
 ) -> anyhow::Result<reqwest::Response> {
-    let request =
-        || fetch_public_download_with_options(raw, user_agent, total_timeout, None, false, true);
-    let result = request().await;
+    const RETRY_BACKOFF: Duration = Duration::from_millis(100);
+
+    let deadline = deadline_from_timeout(total_timeout)?;
+    let first_deadline = remaining_before_deadline(deadline)?.map(|remaining| {
+        let attempt_budget = remaining
+            .checked_sub(RETRY_BACKOFF)
+            .map_or(remaining / 2, |net| net / 2)
+            .max(Duration::from_millis(1));
+        tokio::time::Instant::now() + attempt_budget
+    });
+    let result =
+        fetch_public_download_with_deadline(raw, user_agent, first_deadline, None, false, true)
+            .await;
     let retry = match &result {
         Err(error) => is_retryable_download_error(error),
         Ok(response) => is_retryable_status(response.status()),
@@ -186,8 +230,15 @@ pub(crate) async fn fetch_public_download_fresh(
         return result;
     }
     drop(result);
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    request().await
+    if let Some(remaining) = remaining_before_deadline(deadline)? {
+        let sleep_duration = RETRY_BACKOFF.min(remaining / 2);
+        if !sleep_duration.is_zero() {
+            tokio::time::sleep(sleep_duration).await;
+        }
+    } else {
+        tokio::time::sleep(RETRY_BACKOFF).await;
+    }
+    fetch_public_download_with_deadline(raw, user_agent, deadline, None, false, true).await
 }
 
 /// Request the remaining bytes of a public archive using a strong entity tag.
@@ -230,44 +281,28 @@ async fn fetch_public_download_with_options(
     binary_transfer: bool,
     fresh: bool,
 ) -> anyhow::Result<reqwest::Response> {
-    let deadline = total_timeout
-        .map(|timeout| {
-            tokio::time::Instant::now()
-                .checked_add(timeout)
-                .ok_or_else(|| anyhow::anyhow!("Download timeout is too large"))
-        })
-        .transpose()?;
+    let deadline = deadline_from_timeout(total_timeout)?;
+    fetch_public_download_with_deadline(raw, user_agent, deadline, range, binary_transfer, fresh)
+        .await
+}
+
+async fn fetch_public_download_with_deadline(
+    raw: &str,
+    user_agent: &str,
+    deadline: Option<tokio::time::Instant>,
+    range: Option<(u64, reqwest::header::HeaderValue)>,
+    binary_transfer: bool,
+    fresh: bool,
+) -> anyhow::Result<reqwest::Response> {
     let mut url = Url::parse(raw).map_err(|_| anyhow::anyhow!("Invalid download URL"))?;
+    let client = if binary_transfer {
+        &*PUBLIC_BINARY_DOWNLOAD_CLIENT
+    } else {
+        &*PUBLIC_DOWNLOAD_CLIENT
+    };
     for hop in 0..=MAX_REDIRECTS {
-        let remaining = remaining_before_deadline(deadline)?;
-        let loopback_fixture = validate_download_target(&url)?;
-        let host = download_host(&url)?;
-        let port = url
-            .port_or_known_default()
-            .ok_or_else(|| anyhow::anyhow!("Download URL has no port"))?;
-        let lookup_timeout = remaining.map_or(DOWNLOAD_CONNECT_TIMEOUT, |budget| {
-            budget.min(DOWNLOAD_CONNECT_TIMEOUT)
-        });
-        let addresses: Vec<_> =
-            tokio::time::timeout(lookup_timeout, tokio::net::lookup_host((host, port)))
-                .await??
-                .collect();
-        validate_resolved_addresses(&addresses, loopback_fixture)?;
-        let remaining = remaining_before_deadline(deadline)?;
-        let connect_timeout = remaining.map_or(DOWNLOAD_CONNECT_TIMEOUT, |budget| {
-            budget.min(DOWNLOAD_CONNECT_TIMEOUT)
-        });
-        let read_timeout = remaining.map_or(DOWNLOAD_READ_TIMEOUT, |budget| {
-            budget.min(DOWNLOAD_READ_TIMEOUT)
-        });
-        let mut builder = base_client_builder(connect_timeout, read_timeout)
-            .no_proxy()
-            .redirect(redirect::Policy::none())
-            .resolve_to_addrs(host, &addresses);
-        if binary_transfer {
-            builder = builder.no_gzip().no_brotli().no_zstd();
-        }
-        let client = builder.build()?;
+        let _remaining = remaining_before_deadline(deadline)?;
+        validate_download_target(&url)?;
         let mut request = client
             .get(url.clone())
             .header(reqwest::header::USER_AGENT, user_agent);
@@ -282,8 +317,6 @@ async fn fetch_public_download_with_options(
                 .header(reqwest::header::RANGE, format!("bytes={offset}-"))
                 .header(reqwest::header::IF_RANGE, validator.clone());
         }
-        // Client setup also consumes the budget. Carry only the time left
-        // into reqwest so the response body shares the same deadline.
         let response = if let Some(timeout) = remaining_before_deadline(deadline)? {
             tokio::time::timeout(timeout, request.timeout(timeout).send())
                 .await
@@ -311,14 +344,6 @@ async fn fetch_public_download_with_options(
     unreachable!("bounded redirect loop returns or errors")
 }
 
-fn download_host(url: &Url) -> anyhow::Result<&str> {
-    let host = url
-        .host_str()
-        .ok_or_else(|| anyhow::anyhow!("Download URL has no host"))?;
-    // URL authorities bracket IPv6 literals, but lookup_host takes the port separately.
-    Ok(host.trim_start_matches('[').trim_end_matches(']'))
-}
-
 /// Pin a downloader entry-point URL: HTTPS only, on a routable host.
 ///
 /// Vendor metadata (release manifests, channel manifests, package indexes)
@@ -334,11 +359,10 @@ fn download_host(url: &Url) -> anyhow::Result<&str> {
 /// loopback test-mode carve-out), and private or local hosts.
 pub fn validate_download_url(raw: &str) -> anyhow::Result<()> {
     let url = Url::parse(raw).map_err(|_| anyhow::anyhow!("Invalid download URL"))?;
-    validate_download_target(&url).map(|_| ())
+    validate_download_target(&url)
 }
 
-/// Return whether all resolved addresses must be loopback test fixtures.
-fn validate_download_target(url: &Url) -> anyhow::Result<bool> {
+fn validate_download_target(url: &Url) -> anyhow::Result<()> {
     anyhow::ensure!(
         url.username().is_empty() && url.password().is_none(),
         "Download URL must not contain credentials"
@@ -351,7 +375,7 @@ fn validate_download_target(url: &Url) -> anyhow::Result<bool> {
             && is_loopback_host(url.host_str())
             && crate::core::paths::test_mode()
         {
-            return Ok(true);
+            return Ok(());
         }
         anyhow::bail!(
             "Download must use HTTPS, refusing {}",
@@ -364,7 +388,7 @@ fn validate_download_target(url: &Url) -> anyhow::Result<bool> {
             redact_url(url.as_str())
         );
     }
-    Ok(false)
+    Ok(())
 }
 
 /// Whether a URL host is a loopback target (loopback IP literal or a
@@ -423,12 +447,7 @@ fn filter_public_dns_addrs(
             format!("DNS lookup returned no addresses for {host}"),
         ));
     }
-    let all_allowed = if allow_loopback && is_localhost_name(host) {
-        addrs.iter().all(|addr| addr.ip().is_loopback())
-    } else {
-        addrs.iter().all(|addr| is_public_address(addr.ip()))
-    };
-    if !all_allowed {
+    if !resolved_addresses_allowed(&addrs, allow_loopback && is_localhost_name(host)) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
             format!("Refusing connection to non-public resolved address for {host}"),
@@ -480,6 +499,22 @@ fn build_client(
     builder
         .build()
         .expect("Failed to build HTTP client - check TLS configuration")
+}
+
+#[expect(clippy::expect_used)] // System misconfiguration or build issue; same contract as build_client
+fn build_public_download_client(binary_transfer: bool) -> Client {
+    let mut builder = base_client_builder(DOWNLOAD_CONNECT_TIMEOUT, DOWNLOAD_READ_TIMEOUT)
+        .no_proxy()
+        .dns_resolver(std::sync::Arc::new(PublicDnsResolver))
+        .redirect(redirect::Policy::none())
+        .pool_max_idle_per_host(16)
+        .pool_idle_timeout(Duration::from_secs(90));
+    if binary_transfer {
+        builder = builder.no_gzip().no_brotli().no_zstd();
+    }
+    builder
+        .build()
+        .expect("Failed to build public download HTTP client - check TLS configuration")
 }
 
 /// Calculate bounded exponential backoff for a zero-based retry number.
@@ -873,13 +908,6 @@ mod tests {
     }
 
     #[test]
-    fn download_lookup_accepts_ipv6_literals_without_dns() -> anyhow::Result<()> {
-        let url = Url::parse("https://[2606:4700::1111]:8443/archive")?;
-        assert_eq!(download_host(&url)?, "2606:4700::1111");
-        Ok(())
-    }
-
-    #[test]
     fn private_host_detection_matches_ip_literals_and_localhost_names() {
         for host in [
             "127.0.0.1",
@@ -981,10 +1009,32 @@ pub(crate) trait BoundedResponseExt {
 /// Each attempt includes the bounded body read; permanent errors retain their
 /// cause. Reuse the caller's client so trust and redirect policy stay intact.
 pub(crate) async fn fetch_metadata_text(client: &Client, url: &str) -> anyhow::Result<String> {
-    fetch_metadata_text_with_budget(client, url, Duration::from_secs(45)).await
+    fetch_metadata_text_with_limits(
+        client,
+        url,
+        Duration::from_secs(45),
+        DEFAULT_METADATA_BODY_LIMIT,
+    )
+    .await
 }
 
 const DEFAULT_METADATA_BODY_LIMIT: usize = 16 * 1024 * 1024;
+const DEFAULT_METADATA_BODY_TIMEOUT: Duration = Duration::from_secs(30);
+
+#[derive(Debug)]
+struct MetadataBodyTimeoutError(Duration);
+
+impl std::fmt::Display for MetadataBodyTimeoutError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Metadata response exceeded {} second deadline",
+            self.0.as_secs()
+        )
+    }
+}
+
+impl std::error::Error for MetadataBodyTimeoutError {}
 
 #[cfg(any(feature = "pgp", test))]
 pub(crate) async fn fetch_metadata_text_limited(
@@ -995,31 +1045,32 @@ pub(crate) async fn fetch_metadata_text_limited(
     fetch_metadata_text_with_limits(client, url, Duration::from_secs(30), limit).await
 }
 
-async fn fetch_metadata_text_with_budget(
-    client: &Client,
-    url: &str,
-    total: Duration,
-) -> anyhow::Result<String> {
-    fetch_metadata_text_with_limits(client, url, total, DEFAULT_METADATA_BODY_LIMIT).await
-}
-
 async fn fetch_metadata_text_with_limits(
     client: &Client,
     url: &str,
     total: Duration,
     limit: usize,
 ) -> anyhow::Result<String> {
-    tokio::time::timeout(total, async {
+    let deadline = tokio::time::Instant::now()
+        .checked_add(total)
+        .ok_or_else(|| anyhow::anyhow!("Metadata request timeout is too large"))?;
+    tokio::time::timeout_at(deadline, async {
         for attempt in 0..3 {
             let result = async {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
                 let response = client
                     .get(url)
-                    .timeout(total)
+                    .timeout(remaining)
                     .send()
-                    .await?
-                    .error_for_status()?;
+                    .await
+                    .map_err(reqwest::Error::without_url)?
+                    .error_for_status()
+                    .map_err(reqwest::Error::without_url)?;
+                let body_remaining =
+                    deadline.saturating_duration_since(tokio::time::Instant::now());
                 Ok::<_, anyhow::Error>(String::from_utf8(
-                    bounded_metadata_body_with_limit(response, limit).await?,
+                    bounded_metadata_body_with_limit_and_timeout(response, limit, body_remaining)
+                        .await?,
                 )?)
             }
             .await;
@@ -1027,12 +1078,13 @@ async fn fetch_metadata_text_with_limits(
                 Err(error)
                     if attempt < 2
                         && error.chain().any(|source| {
-                            source
-                                .downcast_ref::<reqwest::Error>()
-                                .is_some_and(|cause| {
-                                    is_retryable_error(cause)
-                                        || cause.status().is_some_and(is_retryable_status)
-                                })
+                            source.is::<MetadataBodyTimeoutError>()
+                                || source
+                                    .downcast_ref::<reqwest::Error>()
+                                    .is_some_and(|cause| {
+                                        is_retryable_error(cause)
+                                            || cause.status().is_some_and(is_retryable_status)
+                                    })
                         }) =>
                 {
                     tokio::time::sleep(retry_backoff(Duration::from_millis(100), attempt)).await;
@@ -1051,15 +1103,24 @@ pub(crate) async fn bounded_metadata_body(response: reqwest::Response) -> anyhow
 }
 
 pub(crate) async fn bounded_metadata_body_with_limit(
+    response: reqwest::Response,
+    limit: usize,
+) -> anyhow::Result<Vec<u8>> {
+    bounded_metadata_body_with_limit_and_timeout(response, limit, DEFAULT_METADATA_BODY_TIMEOUT)
+        .await
+}
+
+async fn bounded_metadata_body_with_limit_and_timeout(
     mut response: reqwest::Response,
     limit: usize,
+    timeout: Duration,
 ) -> anyhow::Result<Vec<u8>> {
     let limit_error = if limit == DEFAULT_METADATA_BODY_LIMIT {
         "Metadata exceeds 16 MiB limit".to_owned()
     } else {
         format!("Metadata exceeds {limit}-byte limit")
     };
-    tokio::time::timeout(Duration::from_secs(30), async move {
+    tokio::time::timeout(timeout, async move {
         anyhow::ensure!(
             response
                 .content_length()
@@ -1067,14 +1128,18 @@ pub(crate) async fn bounded_metadata_body_with_limit(
             "{limit_error}"
         );
         let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await? {
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(reqwest::Error::without_url)?
+        {
             anyhow::ensure!(chunk.len() <= limit - bytes.len(), "{limit_error}");
             bytes.extend_from_slice(&chunk);
         }
         Ok(bytes)
     })
     .await
-    .map_err(|_| anyhow::anyhow!("Metadata response exceeded 30 second deadline"))?
+    .map_err(|_| anyhow::Error::new(MetadataBodyTimeoutError(timeout)))?
 }
 
 impl BoundedResponseExt for reqwest::Response {
@@ -1324,10 +1389,11 @@ mod metadata_limit_tests {
         )
         .await?;
         let start = tokio::time::Instant::now();
-        let error = fetch_metadata_text_with_budget(
+        let error = fetch_metadata_text_with_limits(
             &metadata_client(),
             &fixture.url,
             Duration::from_millis(250),
+            DEFAULT_METADATA_BODY_LIMIT,
         )
         .await
         .unwrap_err();
@@ -1349,7 +1415,13 @@ mod metadata_limit_tests {
         .await?;
         let start = tokio::time::Instant::now();
         assert_eq!(
-            fetch_metadata_text_with_budget(&metadata_client(), &fixture.url, budget).await?,
+            fetch_metadata_text_with_limits(
+                &metadata_client(),
+                &fixture.url,
+                budget,
+                DEFAULT_METADATA_BODY_LIMIT,
+            )
+            .await?,
             "ok"
         );
         assert!(start.elapsed() > budget / 3);
@@ -1697,5 +1769,40 @@ mod metadata_limit_tests {
                 );
                 Ok(())
             })
+    }
+
+    #[tokio::test]
+    async fn metadata_errors_strip_raw_url_secrets_and_localhost_check_is_case_insensitive()
+    -> anyhow::Result<()> {
+        assert!(is_localhost_name("LOCALHOST"));
+        assert!(is_localhost_name("sub.LOCALHOST"));
+        assert!(is_localhost_name(".localhost"));
+        assert!(!is_localhost_name("notlocalhost"));
+        assert!(!is_localhost_name("a.b"));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0_u8; 1024];
+            let _ = stream.read(&mut buf).await;
+            let _ = stream
+                .write_all(
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await;
+        });
+
+        let secret_url = format!("http://{address}/manifest?token=super-secret-value");
+        let error = fetch_metadata_text(&metadata_client(), &secret_url)
+            .await
+            .expect_err("404 must fail");
+        let rendered = format!("{error:#}");
+        assert!(
+            !rendered.contains("super-secret-value"),
+            "error must not leak URL query secrets: {rendered}"
+        );
+        server.await?;
+        Ok(())
     }
 }

@@ -8,6 +8,7 @@ use anyhow::{Context, Result};
 use super::ContainerRuntime;
 
 pub(super) const GENERATED_RECIPE_MARKER: &str = "# OMG Development Environment";
+const MAX_REVIEW_FILE_BYTES: u64 = 1024 * 1024;
 
 pub(super) struct ReviewedGeneratedBuild {
     _directory: tempfile::TempDir,
@@ -27,37 +28,14 @@ pub(super) struct ReviewedGeneratedBuild {
 }
 
 pub(super) fn generated_recipe(path: &Path) -> Result<Option<String>> {
-    use std::io::Read as _;
-    const MAX_RECIPE_BYTES: u64 = 1024 * 1024;
-
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        // open(2) / CWE-59: refuse symlinks on the recipe leaf so a symlink
-        // swapped into place cannot redirect inspection to an unintended file.
-        options.custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK);
-    }
-    let file = match options.open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => {
-            return Err(error).with_context(|| format!("Cannot inspect recipe {}", path.display()));
-        }
-    };
-    let metadata = file.metadata()?;
-    if !metadata.is_file() {
+    let Some(raw) = crate::core::env::files::read_optional_regular_bytes(
+        path,
+        "recipe",
+        MAX_REVIEW_FILE_BYTES,
+    )?
+    else {
         return Ok(None);
-    }
-    let mut raw = Vec::new();
-    file.take(MAX_RECIPE_BYTES + 1).read_to_end(&mut raw)?;
-    // A truncated prefix cannot establish that a recipe is custom.
-    anyhow::ensure!(
-        raw.len() as u64 <= MAX_RECIPE_BYTES,
-        "Cannot inspect recipe {} exceeding {MAX_RECIPE_BYTES} bytes",
-        path.display()
-    );
+    };
     let content = raw.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&raw);
     if !content
         .split(|byte| *byte == b'\n')
@@ -117,7 +95,11 @@ impl ReviewedGeneratedBuild {
         let mut ignore_sources = Vec::new();
         let mut ignore = String::new();
         for path in priorities {
-            let value = crate::config::mise_env::read_bounded_regular_file(&path)?;
+            let value = crate::core::env::files::read_optional_utf8(
+                &path,
+                "ignore file",
+                MAX_REVIEW_FILE_BYTES,
+            )?;
             let found = value.is_some();
             if let Some(content) = &value {
                 ignore.clone_from(content);
@@ -146,7 +128,7 @@ impl ReviewedGeneratedBuild {
             }
         }
         let prefer_test_which = crate::core::paths::test_mode() || cfg!(test);
-        let program = resolve_container_runtime_program(runtime.command(), prefer_test_which)?;
+        let program = super::resolve_runtime_program(runtime.command(), prefer_test_which)?;
         let program_sha256 = crate::runtimes::security::file_digest(&program, 512 * 1024 * 1024)?.0;
         let mut environment = std::env::vars_os()
             .filter_map(|(key, value)| {
@@ -239,11 +221,19 @@ impl ReviewedGeneratedBuild {
             generated_recipe(&self.original)?.as_deref() == Some(self.recipe.as_str())
                 && self.context.canonicalize()? == self.context
                 && self.cwd.canonicalize()? == self.cwd
-                && crate::config::mise_env::read_bounded_regular_file(&self.recipe_path)?
-                    .as_deref()
+                && crate::core::env::files::read_optional_utf8(
+                    &self.recipe_path,
+                    "recipe snapshot",
+                    MAX_REVIEW_FILE_BYTES,
+                )?
+                .as_deref()
                     == Some(self.recipe.as_str())
-                && crate::config::mise_env::read_bounded_regular_file(&self.ignore_path)?
-                    .as_deref()
+                && crate::core::env::files::read_optional_utf8(
+                    &self.ignore_path,
+                    "ignore snapshot",
+                    MAX_REVIEW_FILE_BYTES,
+                )?
+                .as_deref()
                     == Some(self.ignore.as_str())
                 && crate::runtimes::security::file_digest(&self.program, 512 * 1024 * 1024)?.0
                     == self.program_sha256,
@@ -251,20 +241,16 @@ impl ReviewedGeneratedBuild {
         );
         for (path, expected) in &self.ignore_sources {
             anyhow::ensure!(
-                crate::config::mise_env::read_bounded_regular_file(path)? == *expected,
+                crate::core::env::files::read_optional_utf8(
+                    path,
+                    "ignore file",
+                    MAX_REVIEW_FILE_BYTES,
+                )? == *expected,
                 "Container ignore rules changed after review; review the build again"
             );
         }
         crate::core::security::policy::require_native_plan_support("OMG-generated container")?;
         Ok(())
-    }
-}
-
-fn resolve_container_runtime_program(command: &str, prefer_test_which: bool) -> Result<PathBuf> {
-    if prefer_test_which {
-        Ok(which::which(command)?.canonicalize()?)
-    } else {
-        crate::core::privilege::root_controlled_program_path(command)
     }
 }
 
@@ -293,7 +279,8 @@ mod review_hardening_tests {
 
     #[test]
     fn runtime_program_resolution_and_env_scrubbing_helpers_work() {
-        assert!(resolve_container_runtime_program("omg-missing-runtime-xyz", false).is_err());
+        assert!(super::super::resolve_runtime_program("omg-missing-runtime-xyz", false).is_err());
+        assert!(super::super::resolve_runtime_program("omg-missing-runtime-xyz", true).is_err());
         assert!(is_scrubbed_build_env_key("LD_PRELOAD"));
         assert!(is_scrubbed_build_env_key("NODE_OPTIONS"));
         assert!(!is_scrubbed_build_env_key("PATH"));

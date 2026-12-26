@@ -21,6 +21,8 @@ use crate::core::http::BoundedResponseExt;
 
 const LICENSE_TOKEN_ISSUER: &str = super::service_api::ORIGIN;
 const LICENSE_TOKEN_AUDIENCE: &str = "omg-cli";
+const MAX_LICENSE_FILE_BYTES: u64 = 64 * 1024;
+const MAX_WATERMARK_FILE_BYTES: u64 = 1024;
 
 /// Production Ed25519 public key used for offline license-token verification.
 ///
@@ -348,10 +350,23 @@ pub struct AuditLogEntry {
 
 impl StoredLicense {
     fn verified_payload(&self) -> Option<JwtPayload> {
-        self.verified_payload_with_key(LICENSE_JWT_VERIFICATION_KEY)
+        let key = production_decoding_key()?;
+        self.verified_payload_with_decoding_key(key)
     }
 
+    #[cfg(test)]
     fn verified_payload_with_key(&self, verification_key: &[u8]) -> Option<JwtPayload> {
+        let key = match ed25519_public_key_from_pem(verification_key) {
+            Ok(raw) => DecodingKey::from_ed_der(&raw),
+            Err(error) => {
+                tracing::debug!("License public key rejected: {error}");
+                return None;
+            }
+        };
+        self.verified_payload_with_decoding_key(&key)
+    }
+
+    fn verified_payload_with_decoding_key(&self, key: &DecodingKey) -> Option<JwtPayload> {
         let token = self.token.as_deref()?;
         // Observe wall-clock time before JWT `exp` can reject. A first run
         // after expiry must still raise the persisted floor; otherwise a
@@ -363,7 +378,7 @@ impl StoredLicense {
                 return None;
             }
         };
-        let payload = verify_jwt_with_key(token, verification_key)?;
+        let payload = verify_jwt_with_decoding_key(token, key)?;
         if payload.lic != self.key {
             return None;
         }
@@ -442,16 +457,19 @@ fn override_watermark_path(path: PathBuf) -> WatermarkPathGuard {
 /// use; unreadable or malformed state is rejected so clock rollback protection
 /// cannot silently reset.
 fn load_clock_watermark(path: &Path) -> Result<Option<i64>> {
-    match std::fs::read_to_string(path) {
-        Ok(content) => content
-            .trim()
-            .parse::<i64>()
-            .map(Some)
-            .with_context(|| format!("Malformed license clock watermark: {}", path.display())),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error)
-            .with_context(|| format!("Failed to read license clock watermark: {}", path.display())),
-    }
+    let Some(content) = crate::config::mise_env::read_bounded_regular_file_with_limit(
+        path,
+        MAX_WATERMARK_FILE_BYTES,
+    )
+    .with_context(|| format!("Failed to read license clock watermark: {}", path.display()))?
+    else {
+        return Ok(None);
+    };
+    content
+        .trim()
+        .parse::<i64>()
+        .map(Some)
+        .with_context(|| format!("Malformed license clock watermark: {}", path.display()))
 }
 
 /// Advance and return the observed-time floor: `max(stored, now)`.
@@ -468,39 +486,14 @@ fn license_clock_floor_with(path: &Path, now: i64) -> Result<i64> {
         )
     })?;
 
-    let lock_path = path.with_extension("lock");
-    let mut options = std::fs::OpenOptions::new();
-    options.create(true).read(true).write(true).truncate(false);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o600).custom_flags(nix::libc::O_NOFOLLOW);
+    let _lock = crate::core::telemetry::SiblingFileLock::acquire(path, "license clock")?;
+    let stored = load_clock_watermark(path)?;
+    let floor = stored.unwrap_or(now).max(now);
+    if stored != Some(floor) {
+        crate::core::safe_ops::atomic_write_file_sync_private(path, floor.to_string().as_bytes())
+            .context("Failed to persist license clock watermark")?;
     }
-    let lock = options
-        .open(&lock_path)
-        .with_context(|| format!("Failed to open license clock lock: {}", lock_path.display()))?;
-    lock.lock()
-        .with_context(|| format!("Failed to lock license clock: {}", lock_path.display()))?;
-
-    let result: Result<i64> = (|| {
-        let stored = load_clock_watermark(path)?;
-        let floor = stored.unwrap_or(now).max(now);
-        if stored != Some(floor) {
-            crate::core::safe_ops::atomic_write_file_sync(path, floor.to_string().as_bytes())
-                .context("Failed to persist license clock watermark")?;
-        }
-        Ok(floor)
-    })();
-
-    if let Err(error) = lock.unlock() {
-        return match result {
-            Ok(_) => Err(error).context("Failed to unlock license clock"),
-            Err(operation_error) => Err(operation_error.context(format!(
-                "License clock update also failed to unlock its lock: {error}"
-            ))),
-        };
-    }
-    result
+    Ok(floor)
 }
 
 pub(crate) fn license_clock_floor() -> Result<i64> {
@@ -547,7 +540,10 @@ fn persisted_machine_id_fallback() -> String {
                 tracing::warn!("Failed to create machine ID directory: {error}");
                 return generated;
             }
-            if let Err(error) = write_private_file(&fallback_path, generated.as_bytes()) {
+            if let Err(error) = crate::core::safe_ops::atomic_write_file_sync_private(
+                &fallback_path,
+                generated.as_bytes(),
+            ) {
                 tracing::warn!("Failed to persist generated machine ID: {error}");
             }
             generated
@@ -608,22 +604,30 @@ fn ed25519_public_key_from_pem(pem: &[u8]) -> Result<[u8; 32]> {
         .context("Ed25519 public key has an invalid length")
 }
 
-fn verify_jwt_with_key(token: &str, public_key_pem: &[u8]) -> Option<JwtPayload> {
+static PRODUCTION_DECODING_KEY: OnceLock<Option<DecodingKey>> = OnceLock::new();
+
+fn production_decoding_key() -> Option<&'static DecodingKey> {
+    PRODUCTION_DECODING_KEY
+        .get_or_init(
+            || match ed25519_public_key_from_pem(LICENSE_JWT_VERIFICATION_KEY) {
+                Ok(key) => Some(DecodingKey::from_ed_der(&key)),
+                Err(error) => {
+                    tracing::debug!("Production license public key rejected: {error}");
+                    None
+                }
+            },
+        )
+        .as_ref()
+}
+
+fn verify_jwt_with_decoding_key(token: &str, key: &DecodingKey) -> Option<JwtPayload> {
     let mut validation = Validation::new(jsonwebtoken::Algorithm::EdDSA);
     validation.validate_exp = true;
     validation.set_required_spec_claims(&["exp", "iss", "aud", "sub"]);
     validation.set_issuer(&[LICENSE_TOKEN_ISSUER]);
     validation.set_audience(&[LICENSE_TOKEN_AUDIENCE]);
 
-    let key = match ed25519_public_key_from_pem(public_key_pem) {
-        Ok(key) => DecodingKey::from_ed_der(&key),
-        Err(error) => {
-            tracing::debug!("License public key rejected: {error}");
-            return None;
-        }
-    };
-
-    match decode::<JwtPayload>(token, &key, &validation) {
+    match decode::<JwtPayload>(token, key, &validation) {
         Ok(data) => Some(data.claims),
         Err(error) => {
             // Distinguish rejection reasons (expired vs bad signature vs
@@ -632,6 +636,18 @@ fn verify_jwt_with_key(token: &str, public_key_pem: &[u8]) -> Option<JwtPayload>
             None
         }
     }
+}
+
+#[cfg(test)]
+fn verify_jwt_with_key(token: &str, public_key_pem: &[u8]) -> Option<JwtPayload> {
+    let key = match ed25519_public_key_from_pem(public_key_pem) {
+        Ok(key) => DecodingKey::from_ed_der(&key),
+        Err(error) => {
+            tracing::debug!("License public key rejected: {error}");
+            return None;
+        }
+    };
+    verify_jwt_with_decoding_key(token, &key)
 }
 
 /// Get the license file path
@@ -654,12 +670,19 @@ pub fn load_license() -> Option<StoredLicense> {
             return None;
         }
     };
-    let content = match std::fs::read_to_string(&path) {
-        Ok(content) => content,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+    load_license_from(&path)
+}
+
+fn load_license_from(path: &Path) -> Option<StoredLicense> {
+    let content = match crate::config::mise_env::read_bounded_regular_file_with_limit(
+        path,
+        MAX_LICENSE_FILE_BYTES,
+    ) {
+        Ok(Some(content)) => content,
+        Ok(None) => return None,
         Err(error) => {
             tracing::warn!(
-                "Failed to read license file {}: treating as no license ({error})",
+                "Failed to read license file {}: treating as no license ({error:#})",
                 path.display()
             );
             return None;
@@ -677,38 +700,11 @@ pub fn load_license() -> Option<StoredLicense> {
     }
 }
 
-fn write_private_file(path: &Path, contents: &[u8]) -> Result<()> {
-    use std::io::Write;
-
-    let parent = path
-        .parent()
-        .context("Private state path must have a parent directory")?;
-    crate::core::paths::create_private_data_directory(parent)?;
-    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
-    temporary.as_file_mut().write_all(contents)?;
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        temporary
-            .as_file_mut()
-            .set_permissions(std::fs::Permissions::from_mode(0o600))?;
-    }
-
-    temporary.as_file_mut().sync_all()?;
-    temporary
-        .persist(path)
-        .map_err(|error| error.error)
-        .with_context(|| format!("Failed to replace private state file {}", path.display()))?;
-    crate::core::safe_ops::sync_parent_directory_sync(path)?;
-    Ok(())
-}
-
 /// Save license to owner-only storage using atomic replacement.
 pub fn save_license(license: &StoredLicense) -> Result<()> {
     let path = license_path()?;
     let content = serde_json::to_vec_pretty(license)?;
-    write_private_file(&path, &content)
+    crate::core::safe_ops::atomic_write_file_sync_private(&path, &content)
 }
 
 /// Remove stored license
@@ -817,14 +813,17 @@ async fn validate_license_at(
         resp.valid,
     );
 
-    // Remote error text is echoed to the terminal by the caller via
-    // anyhow; strip terminal control sequences at the trust boundary
-    // (csf_861ca461).
-    resp.error = resp
-        .error
-        .take()
-        .map(|error| sanitize_terminal_text(&error));
-    resp.tier = resp.tier.take().map(|tier| sanitize_terminal_text(&tier));
+    // Remote text fields are persisted and echoed to the terminal; strip
+    // terminal control sequences at the trust boundary (csf_861ca461).
+    sanitize_option(&mut resp.error);
+    sanitize_option(&mut resp.tier);
+    sanitize_option(&mut resp.customer);
+    sanitize_option(&mut resp.expires_at);
+    if let Some(features) = resp.features.as_mut() {
+        for feature in features {
+            *feature = sanitize_terminal_text(feature);
+        }
+    }
 
     Ok(resp)
 }
@@ -1420,15 +1419,50 @@ mod tests {
         let path = directory.path().join("license.json");
         std::fs::write(&path, b"old").expect("write existing state");
 
-        write_private_file(&path, b"new").expect("replace private state");
+        crate::core::safe_ops::atomic_write_file_sync_private(&path, b"new")
+            .expect("replace private state");
 
         assert_eq!(std::fs::read(&path).expect("read state"), b"new");
-        let mode = std::fs::metadata(path)
+        let mode = std::fs::metadata(&path)
             .expect("state metadata")
             .permissions()
             .mode()
             & 0o777;
         assert_eq!(mode, 0o600);
+
+        let watermark = directory.path().join("license-clock.highwater");
+        license_clock_floor_with(&watermark, 1_700_000_000).expect("write watermark");
+        let watermark_mode = std::fs::metadata(&watermark)
+            .expect("watermark metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(watermark_mode, 0o600);
+    }
+
+    #[test]
+    fn load_license_from_rejects_oversized_files_and_caches_production_key() {
+        assert!(production_decoding_key().is_some());
+
+        let directory = tempfile::tempdir().expect("temp dir");
+        let oversized = directory.path().join("license.json");
+        std::fs::write(
+            &oversized,
+            vec![b' '; (MAX_LICENSE_FILE_BYTES + 1) as usize],
+        )
+        .expect("write oversized license");
+        assert!(load_license_from(&oversized).is_none());
+
+        #[cfg(unix)]
+        {
+            let fifo = directory.path().join("license-fifo.json");
+            nix::unistd::mkfifo(
+                &fifo,
+                nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR,
+            )
+            .expect("create fifo");
+            assert!(load_license_from(&fifo).is_none());
+        }
     }
 
     #[test]
@@ -1524,8 +1558,7 @@ mod tests {
             let (mut stream, _) = listener.accept().await.expect("accept");
             let mut buf = [0u8; 2048];
             let _ = stream.read(&mut buf).await.expect("read req");
-            let body =
-                r#"{"valid":false,"tier":"pro\u001b[31m","error":"bad\u001b]52;c;x\u0007key"}"#;
+            let body = r#"{"valid":false,"tier":"pro\u001b[31m","customer":"acme\u001b[31m","expires_at":"2026-01-01\u001b[31m","features":["sbom\u001b[31m"],"error":"bad\u001b]52;c;x\u0007key"}"#;
             let reply = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
                 body.len()
@@ -1547,6 +1580,15 @@ mod tests {
         server.await.expect("server done");
         assert!(!resp.valid);
         assert!(!resp.tier.expect("tier").contains('\u{1b}'));
+        assert!(!resp.customer.expect("customer").contains('\u{1b}'));
+        assert!(!resp.expires_at.expect("expires_at").contains('\u{1b}'));
+        assert!(
+            !resp
+                .features
+                .expect("features")
+                .iter()
+                .any(|f| f.contains('\u{1b}'))
+        );
         assert!(!resp.error.expect("error").contains('\u{1b}'));
     }
 

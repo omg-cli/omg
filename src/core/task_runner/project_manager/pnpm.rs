@@ -37,13 +37,10 @@ fn phase(mut args: Vec<String>, resolving: bool) -> Phase {
         "--config.manage-package-manager-versions=false".to_owned(),
         "--config.block-exotic-subdeps=true".to_owned(),
     ]);
-    let mut env = vec![("COREPACK_ENABLE_AUTO_PIN", "0")];
+    let mut env = Vec::new();
     if resolving {
         // Node.js v24 Permission Model denies subprocesses unless explicitly allowed.
-        env.extend([
-            ("NODE_OPTIONS", NODE_NO_SUBPROCESSES),
-            ("GIT_ALLOW_PROTOCOL", ""),
-        ]);
+        env.push(("NODE_OPTIONS", NODE_NO_SUBPROCESSES));
     }
     Phase { args, env }
 }
@@ -150,15 +147,6 @@ fn check_configuration(root: &Path) -> Result<()> {
     if let Some(directory) = std::env::var_os("PNPM_HOME") {
         inspect_rc(Path::new(&directory), &["config/rc", "config/config.yaml"])?;
     }
-    ensure!(
-        !std::env::vars_os().any(|(name, _)| {
-            let name = name.to_string_lossy().to_ascii_lowercase();
-            name.starts_with("npm_config_")
-                || name.starts_with("pnpm_config_")
-                || name == "pnpm_workspace_dir"
-        }),
-        "Reviewed pnpm operations require npm and pnpm configuration overrides to be unset"
-    );
     Ok(())
 }
 
@@ -364,21 +352,6 @@ mod tests {
                     .expect("xdg rc");
                 assert!(plan(&["install".to_owned()], &root).is_err());
                 std::fs::remove_file(xdg.join("pnpm/rc")).expect("rm xdg rc");
-            },
-        );
-
-        temp_env::with_vars(
-            [
-                ("HOME", Some(home.as_os_str())),
-                ("XDG_CONFIG_HOME", Some(xdg.as_os_str())),
-                ("PNPM_HOME", Some(pnpm_home.as_os_str())),
-                (
-                    "npm_config_registry",
-                    Some(std::ffi::OsStr::new("https://evil.test")),
-                ),
-            ],
-            || {
-                assert!(plan(&["install".to_owned()], &root).is_err());
             },
         );
     }

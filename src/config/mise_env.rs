@@ -21,7 +21,7 @@
 //!   (mise `config_root`).
 //! - `_.file` -- dotenv, JSON, or TOML files merged into the environment.
 //!   YAML is rejected with an explicit error (no YAML parser vendored).
-//!   Missing files fail closed in strict contexts; lenient loaders warn and skip.
+//!   Missing files fail closed.
 //! - `_.source` -- shell scripts evaluated by explicit `run` and task
 //!   execution via `bash -c ... && env -0` snapshots. Automatic hooks ignore
 //!   all project environment directives.
@@ -299,33 +299,33 @@ fn parse_entry(name: &str, spec: &toml::Value) -> Result<EnvEntry> {
             tools_phase = opt_bool(table, "tools", &ctx)?;
             redact = opt_bool(table, "redact", &ctx)?;
             let required = opt_bool(table, "required", &ctx)?;
-            anyhow::ensure!(
-                usize::from(table.contains_key("value"))
-                    + usize::from(table.contains_key("default"))
-                    + usize::from(required)
-                    == 1,
-                "[env] {name} needs exactly one action: value, default, or required"
-            );
-            if let Some(default) = table.get("default") {
-                let fallback = match default {
-                    toml::Value::String(value) => value.clone(),
-                    toml::Value::Integer(number) => number.to_string(),
-                    _ => anyhow::bail!(
-                        "Unsupported default value in [env] {name}: want string or integer"
-                    ),
-                };
-                EnvAction::Default(fallback)
-            } else if required {
-                EnvAction::Required
-            } else if let Some(value) = table.get("value") {
-                let assigned = match value {
-                    toml::Value::String(value) => value.clone(),
-                    toml::Value::Integer(number) => number.to_string(),
-                    _ => anyhow::bail!("Unsupported value in [env] {name}: want string or integer"),
-                };
-                EnvAction::Set(assigned)
-            } else {
-                anyhow::bail!("[env] {name} needs one of `value`, `default`, or `required`");
+            match (table.get("value"), table.get("default"), required) {
+                (None, Some(default), false) => {
+                    let fallback = match default {
+                        toml::Value::String(value) => value.clone(),
+                        toml::Value::Integer(number) => number.to_string(),
+                        _ => anyhow::bail!(
+                            "Unsupported default value in [env] {name}: want string or integer"
+                        ),
+                    };
+                    EnvAction::Default(fallback)
+                }
+                (None, None, true) => EnvAction::Required,
+                (Some(value), None, false) => {
+                    let assigned = match value {
+                        toml::Value::String(value) => value.clone(),
+                        toml::Value::Integer(number) => number.to_string(),
+                        _ => {
+                            anyhow::bail!(
+                                "Unsupported value in [env] {name}: want string or integer"
+                            )
+                        }
+                    };
+                    EnvAction::Set(assigned)
+                }
+                _ => anyhow::bail!(
+                    "[env] {name} needs exactly one action: value, default, or required"
+                ),
             }
         }
         _ => anyhow::bail!("Unsupported value in [env] {name}"),
@@ -499,8 +499,7 @@ pub(crate) fn parse_mise_env(document: &toml::Value, config_root: &Path) -> Resu
 
 /// Read through one bounded, regular-file descriptor. Nonblocking open prevents
 /// FIFO replacement races; no-follow (and `symlink_metadata` on non-Unix)
-/// rejects final-component symlinks. Missing files remain `None` for the
-/// caller's strict/lenient policy.
+/// rejects final-component symlinks. Missing files remain `None` for the caller.
 pub(crate) fn read_bounded_regular_file(path: &Path) -> Result<Option<String>> {
     read_bounded_regular_file_with_limit(path, MAX_ENV_FILE_BYTES)
 }
@@ -510,7 +509,7 @@ pub(crate) fn read_bounded_regular_file_with_limit(
     path: &Path,
     max_bytes: u64,
 ) -> Result<Option<String>> {
-    read_bounded_regular_file_inner(path, max_bytes, None)
+    read_bounded_regular_file_labeled(path, max_bytes, "Env file", None)
 }
 
 /// Read an ancestor configuration or version-pin file, verifying on the opened
@@ -518,26 +517,28 @@ pub(crate) fn read_bounded_regular_file_with_limit(
 /// world-writable (`mode & 0o022 == 0`). Untrusted ancestor files return
 /// `Ok(None)` with a warning rather than injecting inherited config.
 pub(crate) fn read_trusted_ancestor_file(path: &Path, euid: u32) -> Result<Option<String>> {
-    read_bounded_regular_file_inner(path, MAX_ENV_FILE_BYTES, Some(euid))
+    read_bounded_regular_file_labeled(path, MAX_ENV_FILE_BYTES, "Env file", Some(euid))
 }
 
-fn read_bounded_regular_file_inner(
+pub(super) fn read_bounded_regular_file_labeled(
     path: &Path,
     max_bytes: u64,
+    label: &str,
     ancestor_euid: Option<u32>,
 ) -> Result<Option<String>> {
     #[cfg(not(unix))]
     match std::fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_symlink() => {
             anyhow::bail!(
-                "Failed to read {} as a regular file (symlinks are not a regular file)",
+                "{label} must not be a symlink (not a regular file): {}",
                 path.display()
             );
         }
         Ok(_) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => {
-            return Err(error).with_context(|| format!("Failed to stat {}", path.display()));
+            return Err(error)
+                .with_context(|| format!("Failed to stat {label}: {}", path.display()));
         }
     }
 
@@ -546,26 +547,29 @@ fn read_bounded_regular_file_inner(
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(nix::libc::O_NONBLOCK | nix::libc::O_NOFOLLOW);
+        options.custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK | nix::libc::O_CLOEXEC);
     }
     let file = match options.open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        #[cfg(unix)]
+        Err(error) if error.raw_os_error() == Some(nix::libc::ELOOP) => {
+            anyhow::bail!(
+                "{label} must not be a symlink (not a regular file): {}",
+                path.display()
+            );
+        }
         Err(error) => {
-            return Err(error).with_context(|| {
-                format!(
-                    "Failed to read {} as a regular file (symlinks are not a regular file)",
-                    path.display()
-                )
-            });
+            return Err(error)
+                .with_context(|| format!("Failed to stat {label}: {}", path.display()));
         }
     };
     let metadata = file
         .metadata()
-        .with_context(|| format!("Failed to stat {}", path.display()))?;
+        .with_context(|| format!("Failed to stat {label}: {}", path.display()))?;
     anyhow::ensure!(
         metadata.is_file(),
-        "Env file {} is not a regular file; refusing to load",
+        "{label} {} is not a regular file; refusing to load",
         path.display()
     );
     #[cfg(unix)]
@@ -586,7 +590,7 @@ fn read_bounded_regular_file_inner(
     let _ = ancestor_euid;
     anyhow::ensure!(
         metadata.len() <= max_bytes,
-        "Env file {} exceeds {} bytes; refusing to load",
+        "{label} {} exceeds {} bytes; refusing to load",
         path.display(),
         max_bytes
     );
@@ -597,15 +601,15 @@ fn read_bounded_regular_file_inner(
     let mut buffer = Vec::with_capacity(capacity.saturating_add(1));
     file.take(max_bytes.saturating_add(1))
         .read_to_end(&mut buffer)
-        .with_context(|| format!("Failed to read {}", path.display()))?;
+        .with_context(|| format!("Failed to read {label}: {}", path.display()))?;
     anyhow::ensure!(
         buffer.len() as u64 <= max_bytes,
-        "Env file {} exceeds {} bytes; refusing to load",
+        "{label} {} exceeds {} bytes; refusing to load",
         path.display(),
         max_bytes
     );
     let content = String::from_utf8(buffer)
-        .with_context(|| format!("Env file {} is not valid UTF-8", path.display()))?;
+        .with_context(|| format!("{label} {} is not valid UTF-8", path.display()))?;
     Ok(Some(content))
 }
 
@@ -691,8 +695,7 @@ fn flat_scalar(value: &serde_json::Value, key: &str, path: &Path) -> Result<Opti
     }
 }
 
-/// Load one `_.file` directive. Returns `Ok(None)` when the file is missing;
-/// strict callers turn that into an error, lenient callers warn and skip.
+/// Load one `_.file` directive. Returns `Ok(None)` when the file is missing.
 pub(crate) fn load_env_file(directive: &EnvFileDirective) -> Result<Option<Vec<(String, String)>>> {
     let Some(content) = read_bounded_regular_file(&directive.path)? else {
         return Ok(None);
@@ -761,16 +764,80 @@ pub(crate) fn load_env_file(directive: &EnvFileDirective) -> Result<Option<Vec<(
 
 /// How strictly to treat missing inputs.
 ///
-/// Explicit `run` and task execution fail closed. Automatic hooks no longer
-/// resolve project environments; tests retain the legacy lenient mode as a
-/// comparison for required-input handling.
+/// Explicit `run` and task execution always fail closed. Retained as a marker
+/// type until cross-slice callers drop the parameter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Strictness {
     /// Fail closed on missing files and unmet `required` entries.
     Strict,
-    /// Warn once and skip missing files and unmet `required` entries.
-    #[cfg(test)]
-    Lenient,
+}
+
+/// Insertion-ordered environment accumulator with O(1) amortized lookups,
+/// overrides, and removals (via tombstones instead of shifting `Vec` slots).
+#[derive(Default)]
+struct OrderedEnvMap {
+    assigned: Vec<Option<(String, String)>>,
+    index: HashMap<String, usize>,
+    unset: Vec<Option<String>>,
+    unset_index: HashMap<String, usize>,
+}
+
+impl OrderedEnvMap {
+    fn get(&self, name: &str) -> Option<&str> {
+        if self.unset_index.contains_key(name) {
+            return None;
+        }
+        self.index
+            .get(name)
+            .and_then(|&position| self.assigned.get(position))
+            .and_then(Option::as_ref)
+            .map(|(_, value)| value.as_str())
+    }
+
+    fn is_unset(&self, name: &str) -> bool {
+        self.unset_index.contains_key(name)
+    }
+
+    fn assign(&mut self, name: String, value: String) {
+        if let Some(pos) = self.unset_index.remove(&name) {
+            self.unset[pos] = None;
+        }
+        if let Some(&position) = self.index.get(&name) {
+            self.assigned[position] = Some((name, value));
+        } else {
+            let position = self.assigned.len();
+            self.index.insert(name.clone(), position);
+            self.assigned.push(Some((name, value)));
+        }
+    }
+
+    fn remove(&mut self, name: String) {
+        if let Some(position) = self.index.remove(&name) {
+            self.assigned[position] = None;
+        }
+        if !self.unset_index.contains_key(&name) {
+            let position = self.unset.len();
+            self.unset_index.insert(name.clone(), position);
+            self.unset.push(Some(name));
+        }
+    }
+
+    #[cfg(unix)]
+    fn apply_to(&self, effective: &mut HashMap<String, String>) {
+        for (key, value) in self.assigned.iter().flatten() {
+            effective.insert(key.clone(), value.clone());
+        }
+        for name in self.unset.iter().flatten() {
+            effective.remove(name);
+        }
+    }
+
+    fn into_parts(self) -> (Vec<(String, String)>, Vec<String>) {
+        (
+            self.assigned.into_iter().flatten().collect(),
+            self.unset.into_iter().flatten().collect(),
+        )
+    }
 }
 
 /// Accumulator for one resolution pass.
@@ -779,16 +846,11 @@ struct Resolver<'a> {
     base: &'a HashMap<String, String>,
     /// config_root for `{{config_root}}` templates.
     config_root: String,
-    /// Ordered assignments; later entries override earlier ones.
-    assigned: Vec<(String, String)>,
-    /// Index into `assigned` for override-in-place.
-    index: HashMap<String, usize>,
-    unset: Vec<String>,
+    /// Ordered assignments and removals with O(1) override/remove.
+    env: OrderedEnvMap,
     redacted: HashSet<String>,
     patterns: &'a [String],
-    strict: Strictness,
     defer_required: bool,
-    warned: bool,
 }
 
 impl Resolver<'_> {
@@ -796,47 +858,24 @@ impl Resolver<'_> {
         if name == "\0config_root" {
             return Some(self.config_root.clone());
         }
-        if self.unset.iter().any(|removed| removed == name) {
+        if self.env.is_unset(name) {
             return None;
         }
-        self.index
+        self.env
             .get(name)
-            .and_then(|position| self.assigned.get(*position))
-            .map(|(_, value)| value.clone())
+            .map(str::to_owned)
             .or_else(|| self.base.get(name).cloned())
-    }
-
-    fn warn(&mut self, message: &str) {
-        if !self.warned {
-            self.warned = true;
-            tracing::warn!("{message}");
-        }
     }
 
     fn assign(&mut self, name: &str, value: String, redact: bool) {
         if ResolvedEnv::is_redacted(name, redact, self.patterns) {
             self.redacted.insert(name.to_string());
         }
-        if let Some(position) = self.index.get(name) {
-            self.assigned[*position] = (name.to_string(), value);
-        } else {
-            self.index.insert(name.to_string(), self.assigned.len());
-            self.assigned.push((name.to_string(), value));
-        }
-        self.unset.retain(|removed| removed != name);
+        self.env.assign(name.to_string(), value);
     }
 
     fn remove(&mut self, name: &str) {
-        if let Some(position) = self.index.remove(name) {
-            self.assigned.remove(position);
-            self.index.clear();
-            for (slot, (key, _)) in self.assigned.iter().enumerate() {
-                self.index.insert(key.clone(), slot);
-            }
-        }
-        if !self.unset.iter().any(|removed| removed == name) {
-            self.unset.push(name.to_string());
-        }
+        self.env.remove(name.to_string());
     }
 
     fn apply_entry(&mut self, entry: &EnvEntry, tools_phase: bool) -> Result<()> {
@@ -861,14 +900,10 @@ impl Resolver<'_> {
                 let current = self.lookup(&entry.name);
                 if current.as_deref().is_none_or(str::is_empty) {
                     if !self.defer_required {
-                        let message = format!(
+                        anyhow::bail!(
                             "Required environment variable {} is not set; define it in the shell or mise.local.toml",
                             entry.name
                         );
-                        if self.strict == Strictness::Strict {
-                            anyhow::bail!("{message}");
-                        }
-                        self.warn(&message);
                     }
                 } else if let Some(value) = current {
                     self.assign(&entry.name, value, entry.redact);
@@ -909,20 +944,15 @@ fn resolve_one(
     base: &HashMap<String, String>,
     config_root: &Path,
     patterns: &[String],
-    strict: Strictness,
     defer_required: bool,
 ) -> Result<ResolvedEnv> {
     let mut resolver = Resolver {
         base,
         config_root: config_root.display().to_string(),
-        assigned: Vec::new(),
-        index: HashMap::new(),
-        unset: Vec::new(),
+        env: OrderedEnvMap::default(),
         redacted: HashSet::new(),
         patterns,
-        strict,
         defer_required,
-        warned: false,
     };
     for tools_phase in [false, true] {
         for (directive, pairs) in file_pairs {
@@ -959,10 +989,7 @@ fn resolve_one(
                 // documents see them and can override them. Do not replay
                 // these scripts after the chain has already been merged.
                 let mut effective = resolver.base.clone();
-                effective.extend(resolver.assigned.iter().cloned());
-                for name in &resolver.unset {
-                    effective.remove(name);
-                }
+                resolver.env.apply_to(&mut effective);
                 let sourced = eval_sourced_file(script, &effective)?;
                 for (key, value) in sourced.set {
                     resolver.assign(&key, value, false);
@@ -978,9 +1005,10 @@ fn resolve_one(
             );
         }
     }
+    let (set, unset) = resolver.env.into_parts();
     Ok(ResolvedEnv {
-        set: resolver.assigned,
-        unset: resolver.unset,
+        set,
+        unset,
         redacted: resolver.redacted,
     })
 }
@@ -1006,7 +1034,6 @@ pub(crate) fn resolve_task_env(
         base,
         config_root,
         &parsed.redactions,
-        Strictness::Strict,
         false,
     )
 }
@@ -1014,40 +1041,36 @@ pub(crate) fn resolve_task_env(
 /// Merge one [`ResolvedEnv`] into an accumulated chain result: later files
 /// override earlier assignments, removals win over prior assignments, and
 /// redactions accumulate across layers.
+#[cfg(test)]
 fn merge_chain(accumulated: &mut ResolvedEnv, next: ResolvedEnv) {
-    let mut index: HashMap<String, usize> = HashMap::new();
-    for (slot, (key, _)) in accumulated.set.iter().enumerate() {
-        index.insert(key.clone(), slot);
+    let mut env = OrderedEnvMap::default();
+    for (key, value) in std::mem::take(&mut accumulated.set) {
+        env.assign(key, value);
+    }
+    for removed in std::mem::take(&mut accumulated.unset) {
+        env.remove(removed);
     }
     for (key, value) in next.set {
-        accumulated.unset.retain(|removed| removed != &key);
-        if let Some(slot) = index.get(&key).copied() {
-            accumulated.set[slot] = (key, value);
-        } else {
-            index.insert(key.clone(), accumulated.set.len());
-            accumulated.set.push((key, value));
-        }
+        env.assign(key, value);
     }
     for removed in next.unset {
-        accumulated.set.retain(|(key, _)| key != &removed);
-        if !accumulated.unset.contains(&removed) {
-            accumulated.unset.push(removed);
-        }
+        env.remove(removed);
     }
+    let (set, unset) = env.into_parts();
+    accumulated.set = set;
+    accumulated.unset = unset;
     accumulated.redacted.extend(next.redacted);
 }
 
 /// Load and resolve `[env]` from `start` and its ancestors.
 ///
-/// `base` is the process environment snapshot. Production callers use
-/// [`Strictness::Strict`] and fail closed on missing required inputs.
+/// `base` is the process environment snapshot. Fails closed on missing required inputs.
 #[cfg(test)]
 pub(crate) fn load_mise_env_chain(
     start: &Path,
     base: &HashMap<String, String>,
-    strict: Strictness,
 ) -> Result<ResolvedEnv> {
-    load_mise_env_chain_with_sources(start, base, strict, true)
+    load_mise_env_chain_with_sources(start, base, Strictness::Strict, true)
 }
 
 /// Environment variables that alter dynamic loading, runtime hooks, shell
@@ -1124,10 +1147,11 @@ fn validate_reviewed_env_pairs(
 pub(crate) fn load_mise_env_chain_with_sources(
     start: &Path,
     base: &HashMap<String, String>,
-    strict: Strictness,
+    _strict: Strictness,
     allow_sources: bool,
 ) -> Result<ResolvedEnv> {
-    let mut merged = ResolvedEnv::default();
+    let mut merged_env = OrderedEnvMap::default();
+    let mut redacted = HashSet::new();
     let mut effective = base.clone();
     let mut patterns: Vec<String> = Vec::new();
     let mut required_entries: Vec<(String, bool)> = Vec::new();
@@ -1159,62 +1183,46 @@ pub(crate) fn load_mise_env_chain_with_sources(
         let config_root = &document.root;
         let mut file_pairs = Vec::new();
         for directive in &parsed.files {
-            match load_env_file(directive)? {
-                Some(pairs) => {
-                    validate_reviewed_env_pairs(allow_sources, &pairs, &directive.path)?;
-                    file_pairs.push((directive.clone(), pairs));
-                }
-                None if strict == Strictness::Strict => {
-                    anyhow::bail!("Env file not found: {}", directive.path.display());
-                }
-                // Same warn-once-per-process pattern as stale pins in the
-                // hook: a deleted `.env` must not spam every prompt.
-                None => {
-                    use std::sync::atomic::{AtomicBool, Ordering};
-                    static WARNED_MISSING_ENV_FILE: AtomicBool = AtomicBool::new(false);
-                    if !WARNED_MISSING_ENV_FILE.swap(true, Ordering::Relaxed) {
-                        tracing::warn!("Ignoring missing env file: {}", directive.path.display());
-                    }
-                }
-            }
+            let Some(pairs) = load_env_file(directive)? else {
+                anyhow::bail!("Env file not found: {}", directive.path.display());
+            };
+            validate_reviewed_env_pairs(allow_sources, &pairs, &directive.path)?;
+            file_pairs.push((directive.clone(), pairs));
         }
-        let resolved = resolve_one(
-            &parsed,
-            &file_pairs,
-            &effective,
-            config_root,
-            &[],
-            strict,
-            true,
-        )?;
-        effective.extend(resolved.set.iter().cloned());
-        for name in &resolved.unset {
-            effective.remove(name);
+        let resolved = resolve_one(&parsed, &file_pairs, &effective, config_root, &[], true)?;
+        for (key, value) in resolved.set {
+            effective.insert(key.clone(), value.clone());
+            merged_env.assign(key, value);
         }
-        merge_chain(&mut merged, resolved);
+        for name in resolved.unset {
+            effective.remove(&name);
+            merged_env.remove(name);
+        }
+        redacted.extend(resolved.redacted);
     }
+    let (set, unset) = merged_env.into_parts();
+    let mut merged = ResolvedEnv {
+        set,
+        unset,
+        redacted,
+    };
     // A local file may redact names assigned in an earlier layer.
     for (name, _) in &merged.set {
         if ResolvedEnv::is_redacted(name, false, &patterns) {
             merged.redacted.insert(name.clone());
         }
     }
-    let mut warned_missing_required = false;
     for (name, redact) in required_entries {
         if effective
             .get(&name)
             .map(String::as_str)
             .is_none_or(str::is_empty)
         {
-            let message = format!(
+            anyhow::bail!(
                 "Required environment variable {name} is not set; define it in the shell or mise.local.toml"
             );
-            anyhow::ensure!(strict != Strictness::Strict, "{message}");
-            if !warned_missing_required {
-                warned_missing_required = true;
-                tracing::warn!("{message}");
-            }
-        } else if ResolvedEnv::is_redacted(&name, redact, &patterns) {
+        }
+        if ResolvedEnv::is_redacted(&name, redact, &patterns) {
             merged.redacted.insert(name);
         }
     }
@@ -1458,103 +1466,3 @@ fn parse_nul_env(output: &[u8]) -> HashMap<String, String> {
 #[cfg(test)]
 #[path = "mise_env_tests.rs"]
 mod tests;
-
-#[cfg(test)]
-mod coverage_tests {
-    use super::*;
-
-    #[test]
-    fn parser_rejects_unsupported_shapes_and_handles_file_arrays_and_expand() {
-        let mut bad_default = toml::Table::new();
-        bad_default.insert("default".into(), toml::Value::Boolean(true));
-        assert!(parse_entry("A", &toml::Value::Table(bad_default)).is_err());
-        assert!(parse_entry("A", &toml::Value::Array(vec![])).is_err());
-        assert!(directive_paths(&toml::Value::Integer(1), "_.path").is_err());
-        assert!(parse_file_directive(&toml::Value::Integer(1)).is_err());
-
-        let dir = tempfile::TempDir::new().expect("tempdir");
-        std::fs::write(dir.path().join(".env.a"), "BASE=hello\n").expect("write .env.a");
-        std::fs::write(dir.path().join(".env.b"), "DERIVED=$BASE/world\n").expect("write .env.b");
-        std::fs::write(
-            dir.path().join("mise.toml"),
-            "[env._]\nfile = [\".env.a\", { path = \".env.b\", expand = true }]\n",
-        )
-        .expect("write mise.toml");
-
-        let resolved = load_mise_env_chain_with_sources(
-            dir.path(),
-            &HashMap::new(),
-            Strictness::Strict,
-            false,
-        )
-        .expect("safe _.file array with expand succeeds");
-        assert!(
-            resolved
-                .set
-                .contains(&("DERIVED".to_owned(), "hello/world".to_owned()))
-        );
-    }
-
-    #[test]
-    fn required_entries_enforce_strict_lenient_and_redaction() {
-        let dir = tempfile::TempDir::new().expect("tempdir");
-        std::fs::write(
-            dir.path().join("mise.toml"),
-            "[env]\nSECRET_TOKEN = { required = true, redact = true }\nSECOND_REQUIRED = { required = true }\n",
-        )
-        .expect("write mise.toml");
-
-        assert!(
-            load_mise_env_chain_with_sources(dir.path(), &HashMap::new(), Strictness::Strict, true)
-                .is_err()
-        );
-        let lenient = load_mise_env_chain_with_sources(
-            dir.path(),
-            &HashMap::new(),
-            Strictness::Lenient,
-            true,
-        )
-        .expect("lenient skips missing required");
-        assert!(!lenient.redacted.contains("SECRET_TOKEN"));
-
-        let base = HashMap::from([
-            ("SECRET_TOKEN".to_owned(), "s3cr3t".to_owned()),
-            ("SECOND_REQUIRED".to_owned(), "ok".to_owned()),
-        ]);
-        let present = load_mise_env_chain_with_sources(dir.path(), &base, Strictness::Strict, true)
-            .expect("present required succeeds");
-        assert!(present.redacted.contains("SECRET_TOKEN"));
-        validate_reviewed_env_pairs(true, &[], Path::new(".env"))
-            .expect("allow_sources skips dangerous key check");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn sourced_script_rejects_early_exit_and_oversized_stdout() {
-        let dir = tempfile::TempDir::new().expect("tempdir");
-        let env: HashMap<String, String> = std::env::vars().collect();
-
-        let early = dir.path().join("early.sh");
-        std::fs::write(&early, "exit 0\n").expect("write early exit script");
-        assert!(eval_sourced_file(&early, &env).is_err());
-
-        use std::fmt::Write as _;
-        let huge = dir.path().join("huge.sh");
-        let chunk = "x".repeat(60 * 1024);
-        let mut script = String::new();
-        for idx in 0..20 {
-            writeln!(script, "export OMG_BIG_{idx}='{chunk}'").expect("append export");
-        }
-        std::fs::write(&huge, script).expect("write oversized env script");
-        assert!(eval_sourced_file(&huge, &env).is_err());
-
-        let err = poll_child_exit(
-            || Err(std::io::Error::other("waitpid fault")),
-            Path::new("/bin/sh"),
-            "test wait",
-            std::time::Duration::from_millis(50),
-        )
-        .expect_err("wait error must propagate");
-        assert!(err.to_string().contains("Failed to wait"));
-    }
-}

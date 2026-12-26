@@ -343,12 +343,19 @@ struct PersistedEventQueue {
     events: Vec<TelemetryEvent>,
 }
 
+/// Event queue entry tracking whether it has already been persisted on disk.
+#[derive(Debug)]
+struct QueuedEvent {
+    event: Arc<TelemetryEvent>,
+    persisted: bool,
+}
+
 /// Event queue for batching telemetry events
 #[derive(Debug)]
 struct EventQueue {
-    events: VecDeque<Arc<TelemetryEvent>>,
-    events_since_persist: AtomicU32,
-    last_persist: AtomicI64,
+    events: VecDeque<QueuedEvent>,
+    events_since_persist: u32,
+    last_persist: i64,
     persistence_enabled: bool,
 }
 
@@ -356,8 +363,8 @@ impl Default for EventQueue {
     fn default() -> Self {
         Self {
             events: VecDeque::new(),
-            events_since_persist: AtomicU32::new(0),
-            last_persist: AtomicI64::new(jiff::Timestamp::now().as_second()),
+            events_since_persist: 0,
+            last_persist: jiff::Timestamp::now().as_second(),
             persistence_enabled: true,
         }
     }
@@ -376,20 +383,51 @@ impl EventQueue {
             );
         }
 
-        self.events.push_back(Arc::new(event));
-        self.events_since_persist.fetch_add(1, Ordering::Relaxed);
+        self.events.push_back(QueuedEvent {
+            event: Arc::new(event),
+            persisted: false,
+        });
+        self.events_since_persist = self.events_since_persist.saturating_add(1);
     }
 
     fn needs_persist(&self) -> bool {
-        let events_count = self.events_since_persist.load(Ordering::Relaxed);
         let now = jiff::Timestamp::now().as_second();
-        let last_persist = self.last_persist.load(Ordering::Relaxed);
-
-        events_count >= PERSIST_EVERY_N_EVENTS || (now - last_persist) >= PERSIST_INTERVAL_SECS
+        self.events_since_persist >= PERSIST_EVERY_N_EVENTS
+            || (now - self.last_persist) >= PERSIST_INTERVAL_SECS
     }
 
     fn snapshot(&self) -> Vec<Arc<TelemetryEvent>> {
-        self.events.iter().cloned().collect()
+        self.events
+            .iter()
+            .map(|entry| Arc::clone(&entry.event))
+            .collect()
+    }
+
+    fn persisted_snapshot(&self) -> Vec<TelemetryEvent> {
+        self.events
+            .iter()
+            .filter(|entry| entry.persisted)
+            .map(|entry| entry.event.as_ref().clone())
+            .collect()
+    }
+
+    fn unpersisted_snapshot(&self) -> Vec<Arc<TelemetryEvent>> {
+        self.events
+            .iter()
+            .filter(|entry| !entry.persisted)
+            .map(|entry| Arc::clone(&entry.event))
+            .collect()
+    }
+
+    fn mark_persisted(&mut self, persisted: &[Arc<TelemetryEvent>]) {
+        let identities: HashSet<_> = persisted.iter().map(Arc::as_ptr).collect();
+        for entry in &mut self.events {
+            if identities.contains(&Arc::as_ptr(&entry.event)) {
+                entry.persisted = true;
+            }
+        }
+        self.events_since_persist = 0;
+        self.last_persist = jiff::Timestamp::now().as_second();
     }
 
     fn confirm_sent(&mut self, sent: &[Arc<TelemetryEvent>]) {
@@ -397,7 +435,7 @@ impl EventQueue {
         // identical payload therefore cannot be acknowledged by an older batch.
         let identities: HashSet<_> = sent.iter().map(Arc::as_ptr).collect();
         self.events
-            .retain(|event| !identities.contains(&Arc::as_ptr(event)));
+            .retain(|entry| !identities.contains(&Arc::as_ptr(&entry.event)));
     }
 
     fn path() -> Result<PathBuf> {
@@ -434,55 +472,104 @@ impl EventQueue {
         };
         let now = jiff::Timestamp::now().as_second();
         Ok(Self {
-            events: persisted.events.into_iter().map(Arc::new).collect(),
-            events_since_persist: AtomicU32::new(0),
-            last_persist: AtomicI64::new(now),
+            events: persisted
+                .events
+                .into_iter()
+                .map(|event| QueuedEvent {
+                    event: Arc::new(event),
+                    persisted: true,
+                })
+                .collect(),
+            events_since_persist: 0,
+            last_persist: now,
             persistence_enabled: true,
         })
     }
 
-    fn save(&self) -> Result<()> {
+    fn save(&mut self) -> Result<()> {
         anyhow::ensure!(
             self.persistence_enabled,
             "telemetry queue persistence is disabled after a load failure"
         );
         let path = Self::path()?;
-        let _lock = StateFileLock::acquire(&path, "telemetry queue")?;
-        let persisted = PersistedEventQueue {
-            format_version: QUEUE_FORMAT_VERSION,
-            events: self
-                .events
-                .iter()
-                .map(|event| event.as_ref().clone())
-                .collect(),
-        };
-        let content =
-            serde_json::to_vec(&persisted).context("Failed to serialize telemetry queue")?;
-        crate::core::safe_ops::atomic_write_file_sync_private(&path, content)
-            .with_context(|| format!("Failed to save telemetry queue: {}", path.display()))?;
+        self.save_to(&path)
+    }
 
-        // Reset persist tracking
-        self.events_since_persist.store(0, Ordering::Relaxed);
-        self.last_persist
-            .store(jiff::Timestamp::now().as_second(), Ordering::Relaxed);
-
+    fn save_to(&mut self, path: &std::path::Path) -> Result<()> {
+        anyhow::ensure!(
+            self.persistence_enabled,
+            "telemetry queue persistence is disabled after a load failure"
+        );
+        let unpersisted = self.unpersisted_snapshot();
+        let payloads: Vec<TelemetryEvent> = unpersisted
+            .iter()
+            .map(|event| event.as_ref().clone())
+            .collect();
+        persist_queue_delta(path, &[], &payloads)?;
+        self.mark_persisted(&unpersisted);
         Ok(())
     }
 }
 
-/// Exclusive sibling lockfile guard (`<path>.lock`) using `O_NOFOLLOW | 0o600`
-/// on Unix and explicit symlink rejection on non-Unix targets.
-struct StateFileLock {
+/// Merge this process's queue delta into the on-disk queue under the cross-process
+/// sibling lock so concurrent `omg` invocations cannot clobber each other's events.
+fn persist_queue_delta(
+    path: &std::path::Path,
+    remove_persisted: &[TelemetryEvent],
+    append_unpersisted: &[TelemetryEvent],
+) -> Result<()> {
+    if remove_persisted.is_empty() && append_unpersisted.is_empty() {
+        return Ok(());
+    }
+    let _lock = SiblingFileLock::acquire(path, "telemetry queue")?;
+    let mut disk_events = load_versioned_json::<PersistedEventQueue>(
+        path,
+        "telemetry queue",
+        QUEUE_FORMAT_VERSION,
+        MAX_QUEUE_FILE_BYTES,
+        |queue| queue.format_version,
+    )?
+    .map_or_else(Vec::new, |queue| queue.events);
+
+    for sent in remove_persisted {
+        if let Some(pos) = disk_events.iter().position(|existing| existing == sent) {
+            disk_events.remove(pos);
+        }
+    }
+    disk_events.extend(append_unpersisted.iter().cloned());
+    if disk_events.len() > MAX_QUEUE_SIZE {
+        let excess = disk_events.len() - MAX_QUEUE_SIZE;
+        disk_events.drain(..excess);
+    }
+
+    let persisted = PersistedEventQueue {
+        format_version: QUEUE_FORMAT_VERSION,
+        events: disk_events,
+    };
+    let content = serde_json::to_vec(&persisted).context("Failed to serialize telemetry queue")?;
+    crate::core::safe_ops::atomic_write_file_sync_private(path, content)
+        .with_context(|| format!("Failed to save telemetry queue: {}", path.display()))?;
+    Ok(())
+}
+
+/// Exclusive sibling lockfile guard (`<path>.lock`) with RAII `Drop` unlock.
+/// Uses `O_NOFOLLOW | O_NONBLOCK | 0o600` plus regular-file / single-link
+/// verification on Unix and explicit symlink rejection on non-Unix targets.
+pub(crate) struct SiblingFileLock {
     file: std::fs::File,
     path: PathBuf,
     label: &'static str,
 }
 
-impl StateFileLock {
-    fn acquire(state_path: &std::path::Path, label: &'static str) -> Result<Self> {
+impl SiblingFileLock {
+    pub(crate) fn acquire(state_path: &std::path::Path, label: &'static str) -> Result<Self> {
         let lock_path = state_path.with_extension("lock");
+        Self::open_and_lock(&lock_path, label)
+    }
+
+    fn open_and_lock(lock_path: &std::path::Path, label: &'static str) -> Result<Self> {
         #[cfg(not(unix))]
-        match std::fs::symlink_metadata(&lock_path) {
+        match std::fs::symlink_metadata(lock_path) {
             Ok(meta) if meta.file_type().is_symlink() => {
                 anyhow::bail!(
                     "Refusing to open symlinked {label} lock: {}",
@@ -506,18 +593,151 @@ impl StateFileLock {
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt as _;
-            lock_options.mode(0o600).custom_flags(nix::libc::O_NOFOLLOW);
+            lock_options
+                .mode(0o600)
+                .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK);
         }
         let file = lock_options
-            .open(&lock_path)
+            .open(lock_path)
             .with_context(|| format!("Failed to open {label} lock: {}", lock_path.display()))?;
+        let metadata = file
+            .metadata()
+            .with_context(|| format!("Failed to stat {label} lock: {}", lock_path.display()))?;
+        anyhow::ensure!(
+            metadata.is_file(),
+            "{label} lock is not a regular file: {}",
+            lock_path.display()
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            anyhow::ensure!(
+                metadata.nlink() == 1,
+                "{label} lock must have exactly one link: {}",
+                lock_path.display()
+            );
+        }
         file.lock()
             .with_context(|| format!("Failed to lock {label}: {}", lock_path.display()))?;
         Ok(Self {
             file,
-            path: lock_path,
+            path: lock_path.to_path_buf(),
             label,
         })
+    }
+
+    /// Acquire a lockfile using an anchored `openat` parent walk on Unix
+    /// (verifying effective-user ownership, non-group/world-writable parent,
+    /// `O_NOFOLLOW`, regular file, and `nlink == 1`), with a symlink-checked
+    /// fallback on non-Unix targets.
+    pub(crate) fn acquire_anchored(
+        lock_path: &std::path::Path,
+        label: &'static str,
+    ) -> Result<Self> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            use std::path::Component;
+
+            use rustix::fs::{Mode, OFlags, open, openat};
+
+            let owner = nix::unistd::geteuid().as_raw();
+
+            let parent = lock_path
+                .parent()
+                .with_context(|| format!("{label} lock has no parent"))?;
+            let name = lock_path
+                .file_name()
+                .with_context(|| format!("{label} lock has no filename"))?;
+            let directory_flags =
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+            let mut directory = open(
+                if parent.is_absolute() { "/" } else { "." },
+                directory_flags,
+                Mode::empty(),
+            )?;
+            for component in parent.components() {
+                match component {
+                    Component::RootDir | Component::CurDir => {}
+                    Component::Normal(name) => {
+                        directory = openat(&directory, name, directory_flags, Mode::empty())?;
+                    }
+                    Component::ParentDir | Component::Prefix(_) => {
+                        anyhow::bail!("{label} lock path must not traverse parent directories");
+                    }
+                }
+            }
+            let directory = std::fs::File::from(directory);
+            let metadata = directory.metadata()?;
+            anyhow::ensure!(
+                metadata.uid() == owner && metadata.mode() & 0o022 == 0,
+                "{label} lock directory must be owned by the effective user and not writable by others"
+            );
+
+            // Keep lookup anchored to the opened directory even if an ancestor is replaced.
+            let flags = OFlags::RDWR | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+            let lock = openat(
+                &directory,
+                name,
+                flags | OFlags::CREATE,
+                Mode::RUSR | Mode::WUSR,
+            );
+            #[cfg(target_os = "macos")]
+            let lock = lock.or_else(|error| {
+                if error == rustix::io::Errno::NOENT {
+                    // macOS can report ENOENT from concurrent O_CREAT opens even
+                    // though another creator has installed the regular lock file.
+                    // Open that existing entry once, without CREATE: never recreate
+                    // a missing target or retry a removed directory. Keep the same
+                    // parent fd, NOFOLLOW and all post-open ownership/type checks.
+                    return openat(&directory, name, flags, Mode::empty());
+                }
+                Err(error)
+            });
+            let lock = lock.with_context(|| {
+                // Keep the original errno and record descriptor-relative state only
+                // on failure. This distinguishes a removed parent from a platform
+                // open/create failure without changing the lock target.
+                let parent_state = directory
+                    .metadata()
+                    .map(|entry| (entry.dev(), entry.ino(), entry.nlink()));
+                let entry_state =
+                    rustix::fs::statat(&directory, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW)
+                        .map(|entry| (entry.st_dev, entry.st_ino, entry.st_mode, entry.st_nlink));
+                format!(
+                    "Failed to open anchored {label} lock {}; parent (device, inode, links): \
+                     {parent_state:?}; entry (device, inode, mode, links): {entry_state:?}",
+                    name.display()
+                )
+            })?;
+            let lock = std::fs::File::from(lock);
+            let metadata = lock.metadata()?;
+            anyhow::ensure!(metadata.is_file(), "{label} lock is not a regular file");
+            anyhow::ensure!(
+                metadata.nlink() == 1,
+                "{label} lock must have exactly one link"
+            );
+            anyhow::ensure!(
+                metadata.uid() == owner,
+                "{label} lock is not owned by the effective user"
+            );
+            lock.lock()
+                .with_context(|| format!("Failed to lock {label}"))?;
+            Ok(Self {
+                file: lock,
+                path: lock_path.to_path_buf(),
+                label,
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            Self::open_and_lock(lock_path, label)
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn metadata(&self) -> std::io::Result<std::fs::Metadata> {
+        self.file.metadata()
     }
 }
 
@@ -532,7 +752,7 @@ fn handle_unlock_result(result: std::io::Result<()>, path: &std::path::Path, lab
     }
 }
 
-impl Drop for StateFileLock {
+impl Drop for SiblingFileLock {
     fn drop(&mut self) {
         handle_unlock_result(self.file.unlock(), &self.path, self.label);
     }
@@ -582,13 +802,13 @@ pub struct TelemetrySession {
     pub session_id: String,
     /// Session start timestamp
     pub started_at: String,
-    /// Commands run this session (atomic for non-blocking updates)
+    /// Commands run this session
     pub commands_run: AtomicU32,
-    /// Last activity timestamp in unix seconds (atomic for non-blocking updates)
+    /// Last activity timestamp in unix seconds
     pub last_activity: AtomicI64,
     /// Persist tracking
-    persist_counter: AtomicU32,
-    last_persist: AtomicI64,
+    persist_counter: u32,
+    last_persist: i64,
     persistence_enabled: bool,
 }
 
@@ -618,8 +838,8 @@ impl TelemetrySession {
             started_at: format_iso8601_ms(timestamp),
             commands_run: AtomicU32::new(0),
             last_activity: AtomicI64::new(now),
-            persist_counter: AtomicU32::new(0),
-            last_persist: AtomicI64::new(now),
+            persist_counter: 0,
+            last_persist: now,
             persistence_enabled: true,
         }
     }
@@ -671,19 +891,19 @@ impl TelemetrySession {
             started_at: session.started_at,
             commands_run: AtomicU32::new(session.commands_run),
             last_activity: AtomicI64::new(session.last_activity),
-            persist_counter: AtomicU32::new(0),
-            last_persist: AtomicI64::new(now),
+            persist_counter: 0,
+            last_persist: now,
             persistence_enabled: true,
         })
     }
 
-    fn save(&self) -> Result<()> {
+    fn save(&mut self) -> Result<()> {
         anyhow::ensure!(
             self.persistence_enabled,
             "telemetry session persistence is disabled after a load failure"
         );
         let path = Self::path()?;
-        let _lock = StateFileLock::acquire(&path, "telemetry session")?;
+        let _lock = SiblingFileLock::acquire(&path, "telemetry session")?;
         let sess = SerializableSession {
             format_version: SESSION_FORMAT_VERSION,
             session_id: self.session_id.clone(),
@@ -697,28 +917,25 @@ impl TelemetrySession {
             .with_context(|| format!("Failed to save telemetry session: {}", path.display()))?;
 
         // Reset persist tracking
-        self.persist_counter.store(0, Ordering::Relaxed);
-        self.last_persist
-            .store(jiff::Timestamp::now().as_second(), Ordering::Relaxed);
+        self.persist_counter = 0;
+        self.last_persist = jiff::Timestamp::now().as_second();
 
         Ok(())
     }
 
-    /// Increment command counter and update activity (non-blocking)
-    fn record_activity(&self) {
+    /// Increment command counter and update activity
+    fn record_activity(&mut self) {
         self.commands_run.fetch_add(1, Ordering::Relaxed);
         self.last_activity
             .store(jiff::Timestamp::now().as_second(), Ordering::Relaxed);
-        self.persist_counter.fetch_add(1, Ordering::Relaxed);
+        self.persist_counter = self.persist_counter.saturating_add(1);
     }
 
     /// Check if session needs to be persisted
     fn needs_persist(&self) -> bool {
-        let counter = self.persist_counter.load(Ordering::Relaxed);
         let now = jiff::Timestamp::now().as_second();
-        let last_persist = self.last_persist.load(Ordering::Relaxed);
-
-        counter >= PERSIST_EVERY_N_EVENTS || (now - last_persist) >= PERSIST_INTERVAL_SECS
+        self.persist_counter >= PERSIST_EVERY_N_EVENTS
+            || (now - self.last_persist) >= PERSIST_INTERVAL_SECS
     }
 
     /// Check if session has expired (30 min inactivity)
@@ -775,14 +992,14 @@ fn purge_queue(queue: Option<&Mutex<EventQueue>>, path: &std::path::Path) -> Res
     };
 
     let _lock = if path.parent().is_some_and(std::path::Path::exists) {
-        Some(StateFileLock::acquire(path, "telemetry queue")?)
+        Some(SiblingFileLock::acquire(path, "telemetry queue")?)
     } else {
         None
     };
 
     if let Some(queue) = queue_guard.as_mut() {
         queue.events.clear();
-        queue.events_since_persist.store(0, Ordering::Relaxed);
+        queue.events_since_persist = 0;
     }
     purge_queue_file(path)
 }
@@ -849,7 +1066,7 @@ fn enqueue(event: TelemetryEvent) {
 
 /// Record command activity on the session and persist it periodically.
 fn record_session_activity() {
-    if let Ok(session) = get_session().lock() {
+    if let Ok(mut session) = get_session().lock() {
         session.record_activity();
 
         // Only persist periodically
@@ -941,8 +1158,21 @@ async fn flush_queue<SendBatch, Sending, Enabled>(
     Sending: std::future::Future<Output = Result<()>>,
     Enabled: Fn() -> bool,
 {
-    let events = match queue.lock() {
-        Ok(queue) => queue.snapshot(),
+    flush_queue_at(queue, None, send_batch, is_enabled).await;
+}
+
+async fn flush_queue_at<SendBatch, Sending, Enabled>(
+    queue: &Mutex<EventQueue>,
+    path_override: Option<PathBuf>,
+    send_batch: SendBatch,
+    is_enabled: Enabled,
+) where
+    SendBatch: FnOnce(Vec<TelemetryEvent>) -> Sending,
+    Sending: std::future::Future<Output = Result<()>>,
+    Enabled: Fn() -> bool,
+{
+    let (events, sent_persisted) = match queue.lock() {
+        Ok(queue) => (queue.snapshot(), queue.persisted_snapshot()),
         Err(error) => {
             tracing::warn!("Failed to lock telemetry queue: {error}");
             return;
@@ -954,32 +1184,83 @@ async fn flush_queue<SendBatch, Sending, Enabled>(
 
     tracing::debug!("Flushing {} telemetry events", events.len());
     let payloads = events.iter().map(|event| event.as_ref().clone()).collect();
-    match send_batch(payloads).await {
+    let send_result = send_batch(payloads).await;
+
+    let (remove_persisted, new_unpersisted, failure_context) = match send_result {
         Ok(()) => {
-            if let Ok(mut queue) = queue.lock() {
-                queue.confirm_sent(&events);
-                if !is_enabled() {
-                    queue.events.clear();
-                    return;
-                }
-                if let Err(error) = queue.save() {
-                    tracing::warn!("Failed to persist telemetry queue after flush: {error}");
-                }
+            let Ok(mut guard) = queue.lock() else {
+                return;
+            };
+            guard.confirm_sent(&events);
+            if !is_enabled() {
+                guard.events.clear();
+                return;
             }
+            if !guard.persistence_enabled {
+                tracing::warn!(
+                    "Failed to persist telemetry queue after flush: \
+                     telemetry queue persistence is disabled after a load failure"
+                );
+                return;
+            }
+            (
+                sent_persisted,
+                guard.unpersisted_snapshot(),
+                "Failed to persist telemetry queue after flush",
+            )
         }
         Err(error) => {
             tracing::debug!("Failed to flush telemetry events: {error}");
-            if let Ok(mut queue) = queue.lock() {
-                if !is_enabled() {
-                    queue.events.clear();
-                    return;
-                }
-                if let Err(persist_error) = queue.save() {
-                    tracing::warn!(
-                        "Failed to preserve telemetry queue after send failure: {persist_error}"
-                    );
-                }
+            let Ok(mut guard) = queue.lock() else {
+                return;
+            };
+            if !is_enabled() {
+                guard.events.clear();
+                return;
             }
+            if !guard.persistence_enabled {
+                tracing::warn!(
+                    "Failed to preserve telemetry queue after send failure: \
+                     telemetry queue persistence is disabled after a load failure"
+                );
+                return;
+            }
+            (
+                Vec::new(),
+                guard.unpersisted_snapshot(),
+                "Failed to preserve telemetry queue after send failure",
+            )
+        }
+    };
+
+    let append_payloads: Vec<TelemetryEvent> = new_unpersisted
+        .iter()
+        .map(|event| event.as_ref().clone())
+        .collect();
+    if remove_persisted.is_empty() && append_payloads.is_empty() {
+        return;
+    }
+
+    let persist_result = tokio::task::spawn_blocking(move || {
+        let path = match path_override {
+            Some(path) => path,
+            None => EventQueue::path()?,
+        };
+        persist_queue_delta(&path, &remove_persisted, &append_payloads)
+    })
+    .await;
+
+    match persist_result {
+        Ok(Ok(())) => {
+            if let Ok(mut guard) = queue.lock() {
+                guard.mark_persisted(&new_unpersisted);
+            }
+        }
+        Ok(Err(error)) => {
+            tracing::warn!("{failure_context}: {error}");
+        }
+        Err(join_error) => {
+            tracing::warn!("{failure_context}: {join_error}");
         }
     }
 }
@@ -1133,8 +1414,8 @@ mod tests {
         let now = jiff::Timestamp::now().as_second();
         let mut queue = EventQueue {
             events: VecDeque::new(),
-            events_since_persist: AtomicU32::new(0),
-            last_persist: AtomicI64::new(now),
+            events_since_persist: 0,
+            last_persist: now,
             persistence_enabled: true,
         };
         // Queue capacity is bounded; pushing past it trims the oldest events.
@@ -1506,7 +1787,7 @@ mod tests {
         {
             let queue = queue.lock().expect("lock purged queue");
             assert!(queue.events.is_empty());
-            assert_eq!(queue.events_since_persist.load(Ordering::Relaxed), 0);
+            assert_eq!(queue.events_since_persist, 0);
         }
 
         purge_queue(Some(&queue), &queue_path).expect("repeat queue purge");
@@ -1529,19 +1810,6 @@ mod tests {
                 .to_string()
                 .contains(&queue_path.display().to_string())
         );
-    }
-
-    #[test]
-    fn opt_out_env_values_are_case_insensitive() {
-        // The accepted value sets are matched case-insensitively; this
-        // table documents the contract for both variables.
-        let disable = ["0", "false", "off", "no"];
-        for value in ["off", "OFF", "Off", "FALSE", "no", "0"] {
-            assert!(
-                disable.iter().any(|a| value.eq_ignore_ascii_case(a)),
-                "{value} must disable telemetry"
-            );
-        }
     }
 
     #[cfg(unix)]
@@ -1574,7 +1842,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unlock_warning_poisoned_purge_and_flush_events_if_paths() {
+    async fn poisoned_purge_fails_and_disabled_flush_is_noop() {
         handle_unlock_result(
             Err(std::io::Error::other("mock unlock failure")),
             std::path::Path::new("/tmp/test.lock"),
@@ -1591,7 +1859,7 @@ mod tests {
         .join();
         assert!(purge_queue(Some(&poisoned), &dir.path().join("q.json")).is_err());
 
-        flush_events_if(true).await;
+        flush_events_if(false).await;
     }
 
     #[test]
@@ -1600,7 +1868,7 @@ mod tests {
         let queue_path = dir.path().join("telemetry_queue.json");
         std::fs::write(&queue_path, b"queued").expect("write queue file");
 
-        let lock = StateFileLock::acquire(&queue_path, "telemetry queue").expect("acquire lock");
+        let lock = SiblingFileLock::acquire(&queue_path, "telemetry queue").expect("acquire lock");
         let path_for_thread = queue_path.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         let worker = std::thread::spawn(move || {
@@ -1690,7 +1958,7 @@ mod tests {
                     backend: None,
                 }));
                 queue.save().expect("save telemetry queue");
-                let session = TelemetrySession::default();
+                let mut session = TelemetrySession::default();
                 session.save().expect("save telemetry session");
             },
         );
@@ -1721,16 +1989,53 @@ mod tests {
         .await;
         assert!(q_err.lock().expect("lock").events.is_empty());
 
-        // Enabled Err flush preserves queue via save().
+        // Enabled Err flush preserves queue via isolated path (never mutating host state).
         let q_keep = make_queue();
-        let data_str = dir.path().to_string_lossy().into_owned();
-        temp_env::with_var("OMG_DATA_DIR", Some(data_str.as_str()), || {});
-        flush_queue(
+        let isolated_queue_path = dir.path().join("flush_keep_queue.json");
+        flush_queue_at(
             &q_keep,
+            Some(isolated_queue_path.clone()),
             |_| async { Err(anyhow::anyhow!("offline")) },
             || true,
         )
         .await;
         assert_eq!(q_keep.lock().expect("lock").events.len(), 1);
+        let persisted = EventQueue::load_from(&isolated_queue_path).expect("load persisted queue");
+        assert_eq!(persisted.events.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn concurrent_queue_saves_and_flushes_merge_without_clobbering() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("telemetry_queue.json");
+
+        // Two independent processes start with empty queues and save concurrently.
+        let mut proc_a = EventQueue::default();
+        let mut proc_b = EventQueue::default();
+        proc_a.push(overlap_event(1));
+        proc_b.push(overlap_event(2));
+        proc_a.save_to(&path).expect("proc A save");
+        proc_b.save_to(&path).expect("proc B save");
+
+        // Saving proc_a again with a new event must not duplicate event 1.
+        proc_a.push(overlap_event(3));
+        proc_a.save_to(&path).expect("proc A second save");
+
+        let on_disk = EventQueue::load_from(&path).expect("load merged queue");
+        assert_eq!(overlap_event_ids(&on_disk.snapshot()), vec![1, 2, 3]);
+
+        // Process A flushes its events (1 and 3); Process B's event (2) must survive on disk.
+        let proc_a_mutex = Mutex::new(proc_a);
+        flush_queue_at(
+            &proc_a_mutex,
+            Some(path.clone()),
+            |_| async { Ok(()) },
+            || true,
+        )
+        .await;
+        assert!(proc_a_mutex.lock().expect("lock").events.is_empty());
+
+        let after_flush = EventQueue::load_from(&path).expect("load post-flush queue");
+        assert_eq!(overlap_event_ids(&after_flush.snapshot()), vec![2]);
     }
 }

@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 /// Maximum number of transactions to retain in the live file
 const MAX_HISTORY_TRANSACTIONS: usize = 1000;
 const MAX_HISTORY_FILE_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_HISTORY_ARCHIVE_BYTES: u64 = 64 * 1024 * 1024;
 /// Leave room for new transactions before validating the archive again.
 const LIVE_HISTORY_AFTER_RETIREMENT: usize = 900;
 
@@ -204,22 +205,33 @@ impl HistoryManager {
             let archive_path = self.archive_path();
             let mut options = fs::OpenOptions::new();
             options.read(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt as _;
-                options.custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK);
-            }
-            let archive = match options.open(&archive_path) {
+            let archive = match open_regular_file_nofollow(
+                &archive_path,
+                &mut options,
+                None,
+                "History archive",
+            ) {
                 Ok(file) => {
-                    anyhow::ensure!(file.metadata()?.is_file(), "History archive must be a regular file: {}", archive_path.display());
+                    anyhow::ensure!(
+                        file.metadata()?.len() <= MAX_HISTORY_ARCHIVE_BYTES,
+                        "History archive exceeds {MAX_HISTORY_ARCHIVE_BYTES} bytes: {}",
+                        archive_path.display()
+                    );
                     Some(file)
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-                Err(error) => return Err(error).with_context(|| format!("Failed to read history archive: {}", archive_path.display())),
+                Err(error) => {
+                    return Err(error).with_context(|| {
+                        format!("Failed to read history archive: {}", archive_path.display())
+                    });
+                }
             };
             let archived = archive.into_iter().flat_map(|file| {
-                serde_json::Deserializer::from_reader(std::io::BufReader::new(file))
-                    .into_iter::<Transaction>()
+                use std::io::Read as _;
+                serde_json::Deserializer::from_reader(std::io::BufReader::new(
+                    file.take(MAX_HISTORY_ARCHIVE_BYTES),
+                ))
+                .into_iter::<Transaction>()
             });
             let mut history: Vec<Transaction> = Vec::new();
             let mut positions = std::collections::HashMap::new();
@@ -237,41 +249,27 @@ impl HistoryManager {
     }
 
     fn load_locked(&self) -> Result<Vec<Transaction>> {
-        // Refuse symlinks before reading, mirroring the audit log discipline.
-        let is_symlink = std::fs::symlink_metadata(&self.log_path)
-            .is_ok_and(|meta| meta.file_type().is_symlink());
-        if is_symlink {
-            anyhow::bail!(
-                "Refusing to read history that is a symlink: {}",
-                self.log_path.display()
-            );
-        }
         let mut options = fs::OpenOptions::new();
         options.read(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            options.custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK);
-        }
-        let mut file = match options.open(&self.log_path) {
-            Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(error) => {
-                return Err(error).with_context(|| {
-                    format!("Failed to read history file: {}", self.log_path.display())
-                });
-            }
-        };
-        if !file.metadata()?.is_file() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!(
-                    "History file must be a regular file: {}",
-                    self.log_path.display()
-                ),
-            )
-            .into());
-        }
+        let mut file =
+            match open_regular_file_nofollow(&self.log_path, &mut options, None, "History file") {
+                Ok(file) => file,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    return Ok(Vec::new());
+                }
+                #[cfg(unix)]
+                Err(error) if error.raw_os_error() == Some(nix::libc::ELOOP) => {
+                    anyhow::bail!(
+                        "Refusing to read history that is a symlink: {}",
+                        self.log_path.display()
+                    );
+                }
+                Err(error) => {
+                    return Err(error).with_context(|| {
+                        format!("Failed to read history file: {}", self.log_path.display())
+                    });
+                }
+            };
         let content = read_bounded_history_file(&mut file, MAX_HISTORY_FILE_BYTES, &self.log_path)?;
 
         serde_json::from_str(&content).with_context(|| {
@@ -301,7 +299,7 @@ impl HistoryManager {
 
         let mut quarantined = parent.join(format!("{file_name}.corrupt-{stamp}"));
         let mut counter = 1u32;
-        while quarantined.exists() {
+        while fs::symlink_metadata(&quarantined).is_ok() {
             quarantined = parent.join(format!("{file_name}.corrupt-{stamp}-{counter}"));
             counter += 1;
         }
@@ -475,23 +473,13 @@ impl HistoryManager {
         let archive_path = self.archive_path();
         let mut options = fs::OpenOptions::new();
         options.create(true).read(true).append(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            options
-                .mode(0o600)
-                .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK);
-        }
         use std::io::{Read as _, Seek as _, Write as _};
-        let mut archive = options.open(&archive_path).with_context(|| {
-            format!("Failed to open history archive: {}", archive_path.display())
-        })?;
+        let mut archive =
+            open_regular_file_nofollow(&archive_path, &mut options, Some(0o600), "History archive")
+                .with_context(|| {
+                    format!("Failed to open history archive: {}", archive_path.display())
+                })?;
         let metadata = archive.metadata()?;
-        anyhow::ensure!(
-            metadata.is_file(),
-            "History archive must be a regular file: {}",
-            archive_path.display()
-        );
         // Only scan the uncommitted tail beyond the last durable completion
         // marker. When the marker equals the current file length, the previous
         // retirement completed cleanly and no rescan is needed.
@@ -500,12 +488,19 @@ impl HistoryManager {
             .filter(|&offset| offset <= metadata.len())
             .unwrap_or(0);
         if scan_offset < metadata.len() {
+            let scan_bytes = metadata.len().saturating_sub(scan_offset);
+            anyhow::ensure!(
+                scan_bytes <= MAX_HISTORY_ARCHIVE_BYTES,
+                "History archive tail exceeds {MAX_HISTORY_ARCHIVE_BYTES} bytes: {}",
+                archive_path.display()
+            );
             archive
                 .seek(std::io::SeekFrom::Start(scan_offset))
                 .context("Failed to seek history archive")?;
-            for transaction in
-                serde_json::Deserializer::from_reader(std::io::BufReader::new(&archive))
-                    .into_iter::<Transaction>()
+            for transaction in serde_json::Deserializer::from_reader(std::io::BufReader::new(
+                (&archive).take(MAX_HISTORY_ARCHIVE_BYTES),
+            ))
+            .into_iter::<Transaction>()
             {
                 let transaction = transaction.with_context(|| {
                     format!(
@@ -580,15 +575,13 @@ impl HistoryManager {
         use std::io::Read as _;
         let mut options = fs::OpenOptions::new();
         options.read(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            options.custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK);
-        }
-        let file = options.open(self.archive_marker_path()).ok()?;
-        if !file.metadata().ok()?.is_file() {
-            return None;
-        }
+        let file = open_regular_file_nofollow(
+            &self.archive_marker_path(),
+            &mut options,
+            None,
+            "History archive marker",
+        )
+        .ok()?;
         // At most 20 decimal digits and a newline. Invalid markers require a full scan.
         let mut marker = String::new();
         file.take(22).read_to_string(&mut marker).ok()?;
@@ -618,32 +611,11 @@ impl HistoryManager {
 
     fn with_history_lock<T>(&self, op: impl FnOnce() -> Result<T>) -> Result<T> {
         let lock_path = self.lock_path();
-        #[cfg(not(unix))]
-        match fs::symlink_metadata(&lock_path) {
-            Ok(meta) if meta.file_type().is_symlink() => {
-                anyhow::bail!(
-                    "Refusing to open symlinked history lock: {}",
-                    lock_path.display()
-                );
-            }
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => {
-                return Err(error).with_context(|| {
-                    format!("Failed to inspect history lock: {}", lock_path.display())
-                });
-            }
-        }
         let mut options = fs::OpenOptions::new();
         options.create(true).read(true).write(true).truncate(false);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            options.mode(0o600).custom_flags(nix::libc::O_NOFOLLOW);
-        }
-        let lock = options
-            .open(&lock_path)
-            .with_context(|| format!("Failed to open history lock: {}", lock_path.display()))?;
+        let lock =
+            open_regular_file_nofollow(&lock_path, &mut options, Some(0o600), "History lock")
+                .with_context(|| format!("Failed to open history lock: {}", lock_path.display()))?;
         lock.lock()
             .with_context(|| format!("Failed to lock package history: {}", lock_path.display()))?;
 
@@ -658,6 +630,37 @@ impl HistoryManager {
         }
         result
     }
+}
+
+fn open_regular_file_nofollow(
+    path: &Path,
+    options: &mut fs::OpenOptions,
+    #[cfg_attr(not(unix), allow(unused_variables))] mode: Option<u32>,
+    label: &str,
+) -> std::io::Result<fs::File> {
+    #[cfg(not(unix))]
+    if fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("Refusing to open symlinked {label}: {}", path.display()),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        if let Some(mode) = mode {
+            options.mode(mode);
+        }
+        options.custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{label} must be a regular file: {}", path.display()),
+        ));
+    }
+    Ok(file)
 }
 
 fn read_bounded_history_file(file: &mut fs::File, limit: u64, path: &Path) -> Result<String> {
@@ -1645,6 +1648,18 @@ mod tests {
         let err = read_bounded_history_file(&mut bad_utf8_file, 16, &bad_utf8_path)
             .expect_err("invalid UTF-8 history file must fail");
         assert!(err.to_string().contains("Failed to read history file"));
+        Ok(())
+    }
+
+    #[test]
+    fn history_lock_rejects_non_regular_files() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let manager = HistoryManager::new_in(dir.path().join("history.json"))?;
+        fs::create_dir(manager.lock_path())?;
+        let error = manager
+            .load()
+            .expect_err("directory at history lock path must be refused");
+        assert!(format!("{error:#}").contains("regular file"), "{error:#}");
         Ok(())
     }
 }

@@ -21,7 +21,7 @@ pub fn suggest_for_anyhow(err: &anyhow::Error) -> Option<&'static str> {
     if msg.contains("rate limit") || msg.contains("too many requests") {
         return Some("Wait for the cooldown period, then retry your request");
     }
-    if msg.contains("daemon") {
+    if is_daemon_connectivity_error(&msg) {
         return Some("Start the daemon with: omg daemon");
     }
     if msg.contains("no such file") || msg.contains("file not found") {
@@ -41,6 +41,30 @@ pub fn suggest_for_anyhow(err: &anyhow::Error) -> Option<&'static str> {
     }
 
     None
+}
+
+fn is_daemon_connectivity_error(msg: &str) -> bool {
+    if !msg.contains("daemon") {
+        return false;
+    }
+    if msg.contains("daemon disabled")
+        || msg.contains("refusing daemon")
+        || msg.contains("refusing insecure daemon")
+        || msg.contains("daemon error (")
+        || msg.contains("invalid daemon")
+        || msg.contains("peer credentials")
+    {
+        return false;
+    }
+    msg.contains("connect")
+        || msg.contains("disconnect")
+        || msg.contains("timeout")
+        || msg.contains("timed out")
+        || msg.contains("not running")
+        || msg.contains("unavailable")
+        || msg.contains("socket")
+        || msg.contains("broken pipe")
+        || msg.contains("interrupted")
 }
 
 #[cfg(test)]
@@ -124,6 +148,25 @@ mod tests {
             suggest_for_anyhow(&err),
             Some("Wait for the cooldown period, then retry your request")
         );
+    }
+
+    #[test]
+    fn daemon_disabled_security_and_rpc_errors_do_not_suggest_starting_daemon() {
+        for message in [
+            "Daemon disabled by environment",
+            "Refusing daemon socket owned by unexpected UID 1001 (expected 1000)",
+            "Refusing insecure daemon socket directory for /tmp/omg.sock",
+            "Invalid daemon security audit",
+            "Daemon error (42): refused",
+            "Failed to verify daemon peer credentials",
+            "Daemon protocol error: unsupported version",
+        ] {
+            assert_eq!(
+                suggest_for_anyhow(&anyhow::anyhow!(message)),
+                None,
+                "unexpected suggestion for: {message}"
+            );
+        }
     }
 
     #[test]

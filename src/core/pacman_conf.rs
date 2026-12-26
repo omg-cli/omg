@@ -96,31 +96,61 @@ pub struct PacmanConfig {
     pub repos: Vec<RepoConfig>,
 }
 
+const MAX_PACMAN_CONF_DEPTH: usize = 64;
+const MAX_PACMAN_CONF_INCLUDES: usize = 1024;
+const MAX_PACMAN_CONF_BYTES: usize = 4 * 1024 * 1024;
+
 fn strip_inline_comment(line: &str) -> &str {
     line.split('#').next().unwrap_or_default().trim_end()
 }
 
-fn collect_glob_paths<E>(
-    iter: impl IntoIterator<Item = std::result::Result<PathBuf, E>>,
-    include: &str,
-) -> Result<Vec<PathBuf>>
-where
-    E: std::error::Error + Send + Sync + 'static,
-{
-    iter.into_iter()
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .with_context(|| format!("Failed to expand pacman Include pattern {include:?}"))
+fn read_bounded_config_file(path: &Path, limit: usize) -> Result<String> {
+    use std::io::Read as _;
+
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(nix::libc::O_NONBLOCK);
+    }
+    let file = options
+        .open(path)
+        .with_context(|| format!("Failed to read {}", path.display()))?;
+    anyhow::ensure!(
+        file.metadata()
+            .with_context(|| format!("Failed to inspect {}", path.display()))?
+            .is_file(),
+        "Pacman configuration must be a regular file: {}",
+        path.display()
+    );
+    let mut content = String::new();
+    file.take(limit.saturating_add(1) as u64)
+        .read_to_string(&mut content)
+        .with_context(|| format!("Failed to read {}", path.display()))?;
+    anyhow::ensure!(
+        content.len() <= limit,
+        "Pacman configuration exceeds {MAX_PACMAN_CONF_BYTES}-byte limit at {}",
+        path.display()
+    );
+    Ok(content)
 }
 
 fn load_config_with_includes(
     path: &Path,
     visited: &mut HashSet<PathBuf>,
+    expanded_count: &mut usize,
     output: &mut String,
 ) -> Result<()> {
     anyhow::ensure!(
-        visited.len() < 64,
+        visited.len() < MAX_PACMAN_CONF_DEPTH,
         "Pacman configuration includes are nested too deeply"
     );
+    anyhow::ensure!(
+        *expanded_count < MAX_PACMAN_CONF_INCLUDES,
+        "Pacman configuration exceeded maximum include expansions ({MAX_PACMAN_CONF_INCLUDES})"
+    );
+    *expanded_count += 1;
     let canonical = path
         .canonicalize()
         .with_context(|| format!("Failed to resolve pacman configuration {}", path.display()))?;
@@ -130,8 +160,8 @@ fn load_config_with_includes(
         canonical.display()
     );
 
-    let content = std::fs::read_to_string(&canonical)
-        .with_context(|| format!("Failed to read {}", canonical.display()))?;
+    let remaining_bytes = MAX_PACMAN_CONF_BYTES.saturating_sub(output.len());
+    let content = read_bounded_config_file(&canonical, remaining_bytes)?;
     for raw_line in content.lines() {
         let line = strip_inline_comment(raw_line).trim();
         let include = line
@@ -164,7 +194,11 @@ fn load_config_with_includes(
                 };
                 let glob_iter = glob::glob_with(&pattern, options)
                     .with_context(|| format!("Invalid pacman Include pattern {include:?}"))?;
-                let mut paths = collect_glob_paths(glob_iter, include)?;
+                let mut paths = glob_iter
+                    .collect::<std::result::Result<Vec<_>, _>>()
+                    .with_context(|| {
+                        format!("Failed to expand pacman Include pattern {include:?}")
+                    })?;
                 anyhow::ensure!(
                     !paths.is_empty(),
                     "Pacman Include pattern {include:?} matched no files"
@@ -172,12 +206,25 @@ fn load_config_with_includes(
                 // Match pacman's ordered glob expansion so includes retain mirror priority.
                 paths.sort_unstable();
                 for path in paths {
-                    load_config_with_includes(&path, visited, output)?;
+                    load_config_with_includes(&path, visited, expanded_count, output)?;
                 }
             } else {
-                load_config_with_includes(&parent.join(include_path), visited, output)?;
+                load_config_with_includes(
+                    &parent.join(include_path),
+                    visited,
+                    expanded_count,
+                    output,
+                )?;
             }
         } else {
+            anyhow::ensure!(
+                output
+                    .len()
+                    .saturating_add(raw_line.len())
+                    .saturating_add(1)
+                    <= MAX_PACMAN_CONF_BYTES,
+                "Pacman configuration exceeds {MAX_PACMAN_CONF_BYTES}-byte limit"
+            );
             output.push_str(raw_line);
             output.push('\n');
         }
@@ -211,7 +258,13 @@ impl PacmanConfig {
             format!("Failed to resolve pacman configuration {}", path.display())
         })?;
         let mut content = String::new();
-        load_config_with_includes(&canonical, &mut HashSet::new(), &mut content)?;
+        let mut expanded_count = 0;
+        load_config_with_includes(
+            &canonical,
+            &mut HashSet::new(),
+            &mut expanded_count,
+            &mut content,
+        )?;
         let mut hash = Sha256::new();
         hash.update(b"omg-pacman-config-v1");
         let path_bytes = canonical.as_os_str().as_encoded_bytes();
@@ -224,7 +277,13 @@ impl PacmanConfig {
 
     pub fn parse<P: AsRef<Path>>(path: P) -> Result<Self> {
         let mut content = String::new();
-        load_config_with_includes(path.as_ref(), &mut HashSet::new(), &mut content)?;
+        let mut expanded_count = 0;
+        load_config_with_includes(
+            path.as_ref(),
+            &mut HashSet::new(),
+            &mut expanded_count,
+            &mut content,
+        )?;
         Self::parse_str(&content)
     }
 
@@ -547,7 +606,7 @@ mod tests {
     }
 
     #[test]
-    fn batch2_rejects_invalid_repository_usage() {
+    fn rejects_invalid_repository_usage() {
         for usage in ["Upgarde", "", "Search Unknown"] {
             let result = PacmanConfig::parse_str(&format!("[core]\nUsage = {usage}\n"));
             assert!(
@@ -642,12 +701,6 @@ mod tests {
             ["https://primary.invalid", "https://backup.invalid"]
         );
         assert_ne!(before, PacmanConfig::fingerprint(&config_path)?);
-        let err = collect_glob_paths(
-            [Err(std::io::Error::other("glob unreadable"))],
-            "mirrors-*.conf",
-        )
-        .expect_err("glob entry error must propagate with include context");
-        assert!(format!("{err:#}").contains("Failed to expand pacman Include pattern"));
         Ok(())
     }
 
@@ -914,5 +967,31 @@ Server = https://example.com/$repo/$arch
         .expect("write config");
         let config = PacmanConfig::parse(&config_path).expect("parse absolute wildcard");
         assert_eq!(config.repos[0].servers, ["https://abs.invalid"]);
+    }
+
+    #[test]
+    fn include_expansion_rejects_diamond_dag_bomb_and_non_regular_files() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        // Build a depth-12 binary DAG (2^12 = 4096 expansions > MAX_PACMAN_CONF_INCLUDES).
+        let leaf = directory.path().join("level-12.conf");
+        std::fs::write(&leaf, "Server = https://mirror.invalid/$repo/$arch\n")?;
+        for level in (0..12).rev() {
+            let next = format!("level-{}.conf", level + 1);
+            std::fs::write(
+                directory.path().join(format!("level-{level}.conf")),
+                format!("Include = {next}\nInclude = {next}\n"),
+            )?;
+        }
+        let dag_root = directory.path().join("dag.conf");
+        std::fs::write(&dag_root, "[core]\nInclude = level-0.conf\n")?;
+        let error = PacmanConfig::parse(&dag_root).expect_err("diamond DAG must hit include cap");
+        assert!(
+            error.to_string().contains("maximum include expansions"),
+            "{error:#}"
+        );
+
+        let dir_err = PacmanConfig::parse(directory.path()).expect_err("directory must be refused");
+        assert!(dir_err.to_string().contains("regular file"), "{dir_err:#}");
+        Ok(())
     }
 }

@@ -47,14 +47,22 @@ impl ContainerRuntime {
     }
 }
 
-fn is_program_available(command: &str, test_mode: bool) -> bool {
-    let program = if test_mode {
-        std::path::PathBuf::from(command)
+pub(super) fn resolve_runtime_program(
+    command: &str,
+    test_mode: bool,
+) -> Result<std::path::PathBuf> {
+    if test_mode {
+        Ok(which::which(command)
+            .with_context(|| format!("Container runtime '{command}' not found on PATH"))?
+            .canonicalize()?)
     } else {
-        let Ok(program) = crate::core::privilege::root_controlled_program_path(command) else {
-            return false;
-        };
-        program
+        crate::core::privilege::root_controlled_program_path(command)
+    }
+}
+
+fn is_program_available(command: &str, test_mode: bool) -> bool {
+    let Ok(program) = resolve_runtime_program(command, test_mode) else {
+        return false;
     };
     Command::new(program)
         .arg("--version")
@@ -139,24 +147,17 @@ impl ContainerManager {
     }
 
     fn resolve_runtime_program(&self) -> Result<std::path::PathBuf> {
-        self.resolve_runtime_program_with(crate::core::paths::test_mode())
+        resolve_runtime_program(self.runtime.command(), crate::core::paths::test_mode())
     }
 
+    #[cfg(test)]
     fn resolve_runtime_program_with(&self, test_mode: bool) -> Result<std::path::PathBuf> {
-        if test_mode {
-            return Ok(std::path::PathBuf::from(self.runtime.command()));
-        }
-        crate::core::privilege::root_controlled_program_path(self.runtime.command())
+        resolve_runtime_program(self.runtime.command(), test_mode)
     }
 
     /// Run a command in a container and wait for it to exit
     pub fn run(&self, config: &ContainerConfig, command: &[&str]) -> Result<i32> {
-        validate_run_config(config)?;
-        let program = self.resolve_runtime_program()?;
-        let status = Self::build_run_command_with_program(&program, config, command, false)?
-            .status()
-            .context("Failed to run container")?;
-        Ok(status.code().unwrap_or(1))
+        self.run_with_detach(config, command, false)
     }
 
     /// Start a command in a background (detached) container.
@@ -165,11 +166,24 @@ impl ContainerManager {
     /// returns immediately; the runtime prints the container ID on stdout.
     /// See <https://docs.docker.com/reference/cli/docker/container/run/>.
     pub fn run_detached(&self, config: &ContainerConfig, command: &[&str]) -> Result<i32> {
+        self.run_with_detach(config, command, true)
+    }
+
+    fn run_with_detach(
+        &self,
+        config: &ContainerConfig,
+        command: &[&str],
+        detach: bool,
+    ) -> Result<i32> {
         validate_run_config(config)?;
         let program = self.resolve_runtime_program()?;
-        let status = Self::build_run_command_with_program(&program, config, command, true)?
+        let status = Self::build_validated_run_command(&program, config, command, detach)
             .status()
-            .context("Failed to run detached container")?;
+            .context(if detach {
+                "Failed to run detached container"
+            } else {
+                "Failed to run container"
+            })?;
         Ok(status.code().unwrap_or(1))
     }
 
@@ -185,22 +199,21 @@ impl ContainerManager {
         command: &[&str],
         detach: bool,
     ) -> Result<Command> {
-        Self::build_run_command_with_program(
+        validate_run_config(config)?;
+        Ok(Self::build_validated_run_command(
             Path::new(self.runtime.command()),
             config,
             command,
             detach,
-        )
+        ))
     }
 
-    fn build_run_command_with_program(
+    fn build_validated_run_command(
         program: &Path,
         config: &ContainerConfig,
         command: &[&str],
         detach: bool,
-    ) -> Result<Command> {
-        validate_run_config(config)?;
-
+    ) -> Command {
         let mut cmd = Command::new(program);
         cmd.arg("run");
 
@@ -236,7 +249,7 @@ impl ContainerManager {
         cmd.arg(&config.image);
         cmd.args(command);
 
-        Ok(cmd)
+        cmd
     }
 
     /// Run an interactive shell in a container

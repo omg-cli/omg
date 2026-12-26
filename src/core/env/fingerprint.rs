@@ -7,7 +7,6 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-use std::fs;
 use std::path::Path;
 use tokio::task;
 
@@ -76,15 +75,34 @@ impl EnvironmentState {
     /// Calculate SHA256 hash of the state
     #[must_use]
     pub fn calculate_hash(&self) -> String {
-        self.clone().normalize_and_hash()
+        let runtimes: BTreeMap<&str, &str> = self
+            .runtimes
+            .iter()
+            .map(|(k, v)| (k.trim(), v.trim()))
+            .collect();
+        let mut packages: Vec<&str> = self
+            .packages
+            .iter()
+            .map(|pkg| pkg.trim())
+            .filter(|pkg| !pkg.is_empty())
+            .collect();
+        packages.sort_unstable();
+        packages.dedup();
+        hash_normalized(runtimes, packages)
     }
 
     fn normalize_and_hash(&mut self) -> String {
-        self.runtimes = self
+        if self
             .runtimes
             .iter()
-            .map(|(k, v)| (k.trim().to_owned(), v.trim().to_owned()))
-            .collect();
+            .any(|(k, v)| k.len() != k.trim().len() || v.len() != v.trim().len())
+        {
+            self.runtimes = self
+                .runtimes
+                .iter()
+                .map(|(k, v)| (k.trim().to_owned(), v.trim().to_owned()))
+                .collect();
+        }
         self.packages.retain_mut(|pkg| {
             if pkg.len() != pkg.trim().len() {
                 *pkg = pkg.trim().to_owned();
@@ -94,20 +112,10 @@ impl EnvironmentState {
         self.packages.sort_unstable();
         self.packages.dedup();
 
-        let mut hasher = Sha256::new();
-        for (key, value) in &self.runtimes {
-            hasher.update(key.as_bytes());
-            hasher.update(b":");
-            hasher.update(value.as_bytes());
-            hasher.update(b";");
-        }
-
-        for pkg in &self.packages {
-            hasher.update(pkg.as_bytes());
-            hasher.update(b";");
-        }
-
-        hex::encode(hasher.finalize())
+        hash_normalized(
+            self.runtimes.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+            self.packages.iter().map(String::as_str),
+        )
     }
 
     /// Save state to omg.lock file
@@ -129,22 +137,36 @@ impl EnvironmentState {
 
     /// Parse and verify lockfile content before it is persisted.
     pub fn parse_lockfile(content: &str) -> Result<Self> {
-        // Reject files written by a newer schema BEFORE parsing, so unknown
-        // future fields produce an actionable message instead of accidental
-        // best-effort deserialization.
-        if let Ok(raw) = toml::from_str::<toml::Value>(content) {
-            let file_version = raw
-                .get("schema_version")
-                .and_then(toml::Value::as_integer)
-                .unwrap_or_else(|| i64::from(Self::SCHEMA_VERSION));
-            if file_version > i64::from(Self::SCHEMA_VERSION) {
-                anyhow::bail!(
-                    "Lockfile was written by a newer omg (schema version {file_version}). \
-                     Upgrade omg to read it."
-                );
-            }
+        #[derive(Deserialize)]
+        struct SchemaHeader {
+            schema_version: Option<i64>,
         }
-        let mut state: Self = toml::from_str(content).context("Failed to parse lockfile")?;
+
+        let mut state: Self = match toml::from_str(content) {
+            Ok(state) => state,
+            Err(parse_error) => {
+                // Reject files written by a newer schema with an actionable
+                // message when future fields/removals prevent deserialization.
+                if let Ok(SchemaHeader {
+                    schema_version: Some(file_version),
+                }) = toml::from_str::<SchemaHeader>(content)
+                    && file_version > i64::from(Self::SCHEMA_VERSION)
+                {
+                    anyhow::bail!(
+                        "Lockfile was written by a newer omg (schema version {file_version}). \
+                         Upgrade omg to read it."
+                    );
+                }
+                return Err(parse_error).context("Failed to parse lockfile");
+            }
+        };
+        if state.schema_version > Self::SCHEMA_VERSION {
+            anyhow::bail!(
+                "Lockfile was written by a newer omg (schema version {}). \
+                 Upgrade omg to read it.",
+                state.schema_version
+            );
+        }
         // Corruption check, not authentication: the hash is recomputed from
         // the same content, so anyone who can write the file can forge it.
         // Trust comes from the transport (gist ownership, file ownership),
@@ -155,6 +177,26 @@ impl EnvironmentState {
         }
         Ok(state)
     }
+}
+
+fn hash_normalized<'a>(
+    runtimes: impl IntoIterator<Item = (&'a str, &'a str)>,
+    packages: impl IntoIterator<Item = &'a str>,
+) -> String {
+    let mut hasher = Sha256::new();
+    for (key, value) in runtimes {
+        hasher.update(key.as_bytes());
+        hasher.update(b":");
+        hasher.update(value.as_bytes());
+        hasher.update(b";");
+    }
+
+    for pkg in packages {
+        hasher.update(pkg.as_bytes());
+        hasher.update(b";");
+    }
+
+    hex::encode(hasher.finalize())
 }
 
 #[allow(
@@ -200,46 +242,9 @@ pub(crate) fn read_lockfile(path: &Path) -> Result<String> {
 }
 
 fn write_lockfile(path: &Path, content: &[u8]) -> Result<()> {
-    use std::io::Write;
-
     super::files::ensure_size(content.len() as u64, "lockfile", path)?;
-    let parent = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent)
-        .with_context(|| format!("Failed to create lockfile directory {}", parent.display()))?;
-
-    let mut temporary = tempfile::NamedTempFile::new_in(parent).with_context(|| {
-        format!(
-            "Failed to create temporary lockfile in {}",
-            parent.display()
-        )
-    })?;
-    temporary
-        .as_file_mut()
-        .write_all(content)
-        .with_context(|| format!("Failed to write lockfile {}", path.display()))?;
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        temporary
-            .as_file_mut()
-            .set_permissions(fs::Permissions::from_mode(0o600))
-            .with_context(|| format!("Failed to set lockfile permissions {}", path.display()))?;
-    }
-
-    temporary
-        .as_file_mut()
-        .sync_all()
-        .with_context(|| format!("Failed to sync lockfile {}", path.display()))?;
-    temporary
-        .persist(path)
-        .map_err(|error| error.error)
-        .with_context(|| format!("Failed to replace lockfile {}", path.display()))?;
-    crate::core::safe_ops::sync_parent_directory_sync(path)?;
-    Ok(())
+    crate::core::safe_ops::atomic_write_file_sync_private(path, content)
+        .with_context(|| format!("Failed to write lockfile {}", path.display()))
 }
 
 /// Drift analysis result
@@ -507,6 +512,16 @@ mod tests {
             error.to_string().contains("newer omg"),
             "error must explain the version mismatch: {error}"
         );
+
+        // Even when a future schema removes or renames required fields, the
+        // version mismatch error must still be surfaced.
+        let incompatible_future = "schema_version = 99\nfuture_field = true\n";
+        let error = EnvironmentState::parse_lockfile(incompatible_future)
+            .expect_err("incompatible future schema must be rejected");
+        assert!(
+            error.to_string().contains("newer omg"),
+            "error must explain the version mismatch: {error}"
+        );
     }
 
     #[test]
@@ -547,7 +562,7 @@ mod tests {
         };
         state.hash = state.calculate_hash();
         state.packages.push("tampered".to_string());
-        fs::write(
+        std::fs::write(
             &path,
             toml::to_string_pretty(&state).expect("serialize state"),
         )

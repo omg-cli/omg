@@ -14,6 +14,11 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
+use crate::core::telemetry::SiblingFileLock;
+
+/// Maximum persisted usage stats file size (4 MiB).
+const MAX_USAGE_FILE_BYTES: u64 = 4 * 1024 * 1024;
+
 /// Time saved per operation (in milliseconds)
 /// Based on benchmark comparisons vs traditional tools
 pub mod time_saved {
@@ -226,15 +231,29 @@ impl UsageStats {
                 use std::os::unix::fs::OpenOptionsExt as _;
                 options.custom_flags(nix::libc::O_NONBLOCK);
             }
-            let mut file = options.open(path)?;
-            if !file.metadata()?.is_file() {
+            let file = options.open(path)?;
+            let metadata = file.metadata()?;
+            if !metadata.is_file() {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,
                     "usage storage must be a regular file",
                 ));
             }
+            if metadata.len() > MAX_USAGE_FILE_BYTES {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("usage storage exceeds {MAX_USAGE_FILE_BYTES} bytes"),
+                ));
+            }
             let mut content = String::new();
-            file.read_to_string(&mut content)?;
+            file.take(MAX_USAGE_FILE_BYTES.saturating_add(1))
+                .read_to_string(&mut content)?;
+            if content.len() as u64 > MAX_USAGE_FILE_BYTES {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("usage storage exceeds {MAX_USAGE_FILE_BYTES} bytes"),
+                ));
+            }
             Ok(content)
         };
         let content = match read() {
@@ -465,11 +484,19 @@ impl UsageStats {
         if !allowed {
             return Ok(());
         }
-        let endpoint = Self::report_usage_endpoint();
-        self.sync_to(&endpoint).await
+        let path = Self::path()?;
+        self.sync_with_consent_at(true, path).await
     }
 
-    async fn sync_to(&mut self, endpoint: &str) -> Result<()> {
+    async fn sync_with_consent_at(&mut self, allowed: bool, path: PathBuf) -> Result<()> {
+        if !allowed {
+            return Ok(());
+        }
+        let endpoint = Self::report_usage_endpoint();
+        self.sync_to_path(&endpoint, path).await
+    }
+
+    async fn sync_to_path(&mut self, endpoint: &str, path: PathBuf) -> Result<()> {
         let payload = self.sync_payload();
         let client = crate::core::http::shared_client();
         let response = client
@@ -488,9 +515,13 @@ impl UsageStats {
         // while the request was in flight still need to be reported.
         let synced_at = jiff::Timestamp::now().as_second();
         let commands = self.total_commands;
-        update_locked(&Self::path()?, |stats| {
-            stats.mark_synced(commands, synced_at);
-        })?;
+        tokio::task::spawn_blocking(move || {
+            update_locked(&path, |stats| {
+                stats.mark_synced(commands, synced_at);
+            })
+        })
+        .await
+        .context("Usage sync persistence task failed")??;
         self.mark_synced(commands, synced_at);
 
         Ok(())
@@ -517,13 +548,13 @@ fn load_for_tracking() -> Option<UsageStats> {
 /// Acquire the cross-process usage lock (`usage.lock`) so a full
 /// load-modify-save cycle cannot interleave with another omg invocation
 /// (which would silently lose counters to last-writer-wins). The lock is
-/// released when the returned file is dropped. Same pattern as
+/// released when the returned guard is dropped. Same pattern as
 /// [`crate::core::history::HistoryManager`].
-fn lock_usage_file() -> Option<std::fs::File> {
+fn lock_usage_file() -> Option<SiblingFileLock> {
     lock_file_at(&UsageStats::path().ok()?.with_extension("lock"))
 }
 
-fn lock_file_at(lock_path: &std::path::Path) -> Option<std::fs::File> {
+fn lock_file_at(lock_path: &std::path::Path) -> Option<SiblingFileLock> {
     match acquire_usage_lock(lock_path) {
         Ok(lock) => Some(lock),
         Err(error) => {
@@ -536,91 +567,8 @@ fn lock_file_at(lock_path: &std::path::Path) -> Option<std::fs::File> {
     }
 }
 
-fn acquire_usage_lock(lock_path: &Path) -> Result<std::fs::File> {
-    use std::os::unix::fs::MetadataExt;
-    use std::path::Component;
-
-    use rustix::fs::{Mode, OFlags, open, openat};
-
-    let owner = nix::unistd::geteuid().as_raw();
-
-    let parent = lock_path.parent().context("Usage lock has no parent")?;
-    let name = lock_path
-        .file_name()
-        .context("Usage lock has no filename")?;
-    let directory_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let mut directory = open(
-        if parent.is_absolute() { "/" } else { "." },
-        directory_flags,
-        Mode::empty(),
-    )?;
-    for component in parent.components() {
-        match component {
-            Component::RootDir | Component::CurDir => {}
-            Component::Normal(name) => {
-                directory = openat(&directory, name, directory_flags, Mode::empty())?;
-            }
-            Component::ParentDir | Component::Prefix(_) => {
-                anyhow::bail!("Usage lock path must not traverse parent directories");
-            }
-        }
-    }
-    let directory = std::fs::File::from(directory);
-    let metadata = directory.metadata()?;
-    anyhow::ensure!(
-        metadata.uid() == owner && metadata.mode() & 0o022 == 0,
-        "Usage lock directory must be owned by the effective user and not writable by others"
-    );
-
-    // Keep lookup anchored to the opened directory even if an ancestor is replaced.
-    let flags = OFlags::RDWR | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
-    let lock = openat(
-        &directory,
-        name,
-        flags | OFlags::CREATE,
-        Mode::RUSR | Mode::WUSR,
-    );
-    #[cfg(target_os = "macos")]
-    let lock = lock.or_else(|error| {
-        if error == rustix::io::Errno::NOENT {
-            // macOS can report ENOENT from concurrent O_CREAT opens even
-            // though another creator has installed the regular lock file.
-            // Open that existing entry once, without CREATE: never recreate
-            // a missing target or retry a removed directory. Keep the same
-            // parent fd, NOFOLLOW and all post-open ownership/type checks.
-            return openat(&directory, name, flags, Mode::empty());
-        }
-        Err(error)
-    });
-    let lock = lock.with_context(|| {
-        // Keep the original errno and record descriptor-relative state only
-        // on failure. This distinguishes a removed parent from a platform
-        // open/create failure without changing the lock target.
-        let parent_state = directory
-            .metadata()
-            .map(|entry| (entry.dev(), entry.ino(), entry.nlink()));
-        let entry_state =
-            rustix::fs::statat(&directory, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW)
-                .map(|entry| (entry.st_dev, entry.st_ino, entry.st_mode, entry.st_nlink));
-        format!(
-            "Failed to open anchored usage lock {}; parent (device, inode, links): \
-             {parent_state:?}; entry (device, inode, mode, links): {entry_state:?}",
-            name.display()
-        )
-    })?;
-    let lock = std::fs::File::from(lock);
-    let metadata = lock.metadata()?;
-    anyhow::ensure!(metadata.is_file(), "Usage lock is not a regular file");
-    anyhow::ensure!(
-        metadata.nlink() == 1,
-        "Usage lock must have exactly one link"
-    );
-    anyhow::ensure!(
-        metadata.uid() == owner,
-        "Usage lock is not owned by the effective user"
-    );
-    lock.lock().context("Failed to lock usage stats")?;
-    Ok(lock)
+fn acquire_usage_lock(lock_path: &Path) -> Result<SiblingFileLock> {
+    SiblingFileLock::acquire_anchored(lock_path, "Usage")
 }
 
 /// Run a load-modify-save cycle while holding the usage file lock.
@@ -823,11 +771,30 @@ fn sync_allowed() -> bool {
     sync_decision(enabled, licensed_for_sync)
 }
 
-fn sync_candidate() -> Option<UsageStats> {
-    if !sync_allowed() {
+fn sync_candidate_with(
+    telemetry_enabled: bool,
+    load: impl FnOnce() -> Option<UsageStats>,
+    license_valid: impl FnOnce() -> bool,
+) -> Option<UsageStats> {
+    if !telemetry_enabled {
         return None;
     }
-    load_for_tracking()
+    let stats = load()?;
+    if !stats.needs_sync() && !stats.needs_immediate_sync() {
+        return None;
+    }
+    if !license_valid() {
+        return None;
+    }
+    Some(stats)
+}
+
+fn sync_candidate() -> Option<UsageStats> {
+    sync_candidate_with(
+        !crate::core::telemetry::is_telemetry_opt_out(),
+        load_for_tracking,
+        licensed_for_sync,
+    )
 }
 
 #[cfg(test)]
@@ -1019,6 +986,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
     #[test]
     #[ignore = "requires isolated user/mount namespaces with the state fixture mounted at /var/lib"]
     fn elevated_state_roundtrip_preserves_caller_files() -> Result<()> {
@@ -1088,6 +1056,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
     #[test]
     fn usage_lock_rejects_symlink_without_changing_target() {
         use std::os::unix::fs::{MetadataExt, symlink};
@@ -1105,6 +1074,7 @@ mod tests {
         assert_eq!(std::fs::read(&target).unwrap(), b"unchanged");
     }
 
+    #[cfg(unix)]
     #[test]
     fn usage_lock_rejects_symlinked_ancestor() {
         let directory = tempfile::tempdir().unwrap();
@@ -1116,6 +1086,7 @@ mod tests {
         assert!(!target.join("usage.lock").exists());
     }
 
+    #[cfg(unix)]
     #[test]
     fn usage_lock_rejects_hardlinks_and_special_files() {
         let directory = tempfile::tempdir().unwrap();
@@ -1223,16 +1194,48 @@ mod tests {
             ..Default::default()
         };
         let url = format!("http://{addr}/usage");
+        let usage_path = dir.path().join("usage.json");
         let guard = USAGE_SYNC_LOCK.lock().await;
         // Held lock causes maybe_sync_background try_lock to bail cleanly.
         maybe_sync_background();
         drop(guard);
 
-        let result_ok = stats.sync_to(&url).await;
+        let result_ok = stats.sync_to_path(&url, usage_path.clone()).await;
         assert!(result_ok.is_ok());
         assert_eq!(stats.last_synced_commands, 10);
-        assert!(stats.sync_to(&url).await.is_err());
+        assert!(stats.sync_to_path(&url, usage_path).await.is_err());
         server.await.expect("server done");
+    }
+
+    #[test]
+    fn sync_candidate_skips_license_check_when_sync_is_not_due() {
+        let license_checks = std::cell::Cell::new(0_u32);
+        let not_due = UsageStats {
+            total_commands: 2,
+            last_sync: jiff::Timestamp::now().as_second(),
+            last_synced_commands: 2,
+            ..Default::default()
+        };
+        let result = sync_candidate_with(
+            true,
+            || Some(not_due),
+            || {
+                license_checks.set(license_checks.get() + 1);
+                true
+            },
+        );
+        assert!(result.is_none());
+        assert_eq!(license_checks.get(), 0);
+    }
+
+    #[test]
+    fn load_from_rejects_oversized_usage_file() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let path = directory.path().join("usage.json");
+        std::fs::write(&path, vec![b' '; (MAX_USAGE_FILE_BYTES + 1) as usize])
+            .expect("write oversized usage file");
+        let error = UsageStats::load_from(&path).expect_err("oversized usage file must fail");
+        assert!(format!("{error:#}").contains("exceeds"));
     }
 
     #[test]
@@ -1439,6 +1442,7 @@ mod tests {
         assert_eq!(stats.total_commands, (WRITERS * UPDATES_PER_WRITER) as u64);
     }
 
+    #[cfg(unix)]
     #[test]
     fn simultaneous_first_usage_locks_share_one_inode() {
         use std::os::unix::fs::MetadataExt;
@@ -1658,11 +1662,14 @@ mod tests {
                 .await
                 .expect("write resp");
         });
+        let dir = lock_fixture_tempdir();
         *REPORT_USAGE_ENDPOINT_OVERRIDE
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) =
             Some(format!("http://{addr}/usage"));
-        let sync_res = due.sync_with_consent(true).await;
+        let sync_res = due
+            .sync_with_consent_at(true, dir.path().join("usage.json"))
+            .await;
         *REPORT_USAGE_ENDPOINT_OVERRIDE
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;

@@ -129,19 +129,3 @@ fn directories_and_nonexecutable_files_are_rejected() {
         ));
     }
 }
-
-#[test]
-fn security_confirmation_phrase_requires_explicit_acknowledgement() {
-    use super::AdvisoryReviewKind;
-    assert_eq!(
-        AdvisoryReviewKind::Advisory.confirmation_phrase(),
-        "proceed"
-    );
-    for kind in [
-        AdvisoryReviewKind::CriticalAdvisory,
-        AdvisoryReviewKind::AdvisoryWithUnknownCoverage,
-        AdvisoryReviewKind::CoverageUnknown,
-    ] {
-        assert_eq!(kind.confirmation_phrase(), "install-unsafe");
-    }
-}

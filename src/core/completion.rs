@@ -17,6 +17,8 @@ use crate::core::paths;
 const MAX_AUR_COMPLETION_COMPRESSED_BYTES: usize = 16 * 1024 * 1024;
 const MAX_AUR_COMPLETION_DECOMPRESSED_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_AUR_COMPLETION_PACKAGES: usize = 500_000;
+/// Maximum persisted completion-cache JSON size (decompressed AUR cap + JSON overhead).
+const MAX_COMPLETION_CACHE_BYTES: u64 = MAX_AUR_COMPLETION_DECOMPRESSED_BYTES + 1024 * 1024;
 
 /// File-backed completion cache (single atomically-replaced JSON document).
 ///
@@ -36,8 +38,46 @@ impl PersistedCompletionCache {
     }
 
     fn load() -> Self {
-        std::fs::read_to_string(Self::path())
-            .map_or_else(|_| Self::default(), |content| Self::decode(&content))
+        Self::load_from(&Self::path(), MAX_COMPLETION_CACHE_BYTES)
+    }
+
+    fn load_from(path: &Path, max_bytes: u64) -> Self {
+        use std::io::Read as _;
+
+        let Ok(file) = std::fs::File::open(path) else {
+            return Self::default();
+        };
+        if file
+            .metadata()
+            .is_ok_and(|meta| !meta.is_file() || meta.len() > max_bytes)
+        {
+            tracing::debug!("Discarding oversized or non-regular completion cache");
+            return Self::default();
+        }
+        let mut content = String::new();
+        if file
+            .take(max_bytes.saturating_add(1))
+            .read_to_string(&mut content)
+            .is_err()
+        {
+            return Self::default();
+        }
+        if (content.len() as u64) > max_bytes {
+            tracing::debug!("Discarding oversized completion cache (> {max_bytes} bytes)");
+            return Self::default();
+        }
+        Self::decode(&content)
+    }
+
+    fn with_aur_packages(names: &[String], refreshed_at: Timestamp) -> Self {
+        let mut cache = Self::default();
+        cache
+            .entries
+            .insert("aur_packages".to_string(), names.join(","));
+        cache
+            .entries
+            .insert("aur_last_refresh".to_string(), refreshed_at.to_string());
+        cache
     }
 
     fn decode(content: &str) -> Self {
@@ -274,21 +314,21 @@ impl CompletionEngine {
 
     /// Get AUR package names from cache or refresh if needed
     pub async fn get_aur_package_names(&self) -> Result<Vec<String>> {
-        if let Some(names) = Self::cached_aur_package_names() {
+        if let Ok(Some(names)) = tokio::task::spawn_blocking(Self::cached_aur_package_names).await {
             return Ok(names);
         }
 
-        // Refresh cache
+        // Refresh cache without re-reading the stale file on miss.
         let names = self.fetch_aur_names().await?;
-        let mut cache = PersistedCompletionCache::load();
-        cache
-            .entries
-            .insert("aur_packages".to_string(), names.join(","));
-        cache
-            .entries
-            .insert("aur_last_refresh".to_string(), Timestamp::now().to_string());
-        if let Err(error) = cache.save() {
-            tracing::warn!("AUR completion cache could not be persisted: {error:#}");
+        let cache = PersistedCompletionCache::with_aur_packages(&names, Timestamp::now());
+        match tokio::task::spawn_blocking(move || cache.save()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                tracing::warn!("AUR completion cache could not be persisted: {error:#}");
+            }
+            Err(error) => {
+                tracing::warn!("AUR completion cache persistence task failed: {error}");
+            }
         }
 
         Ok(names)
@@ -389,6 +429,45 @@ mod tests {
             valid.entries.get("aur_packages").map(String::as_str),
             Some("pkg-one,pkg-two")
         );
+    }
+
+    #[test]
+    fn completion_cache_load_from_enforces_size_limit_and_populates_keys() {
+        let dir = TempDir::new().unwrap();
+        let missing = dir.path().join("missing.json");
+        assert!(
+            PersistedCompletionCache::load_from(&missing, 1024)
+                .entries
+                .is_empty()
+        );
+
+        let now = Timestamp::now();
+        let built = PersistedCompletionCache::with_aur_packages(
+            &["pkg-a".to_string(), "pkg-b".to_string()],
+            now,
+        );
+        assert_eq!(
+            built.entries.get("aur_packages").map(String::as_str),
+            Some("pkg-a,pkg-b")
+        );
+        assert_eq!(
+            built.entries.get("aur_last_refresh").map(String::as_str),
+            Some(now.to_string().as_str())
+        );
+
+        let cache_file = dir.path().join("cache.json");
+        let serialized = serde_json::to_vec(&built).unwrap();
+        std::fs::write(&cache_file, &serialized).unwrap();
+
+        let loaded = PersistedCompletionCache::load_from(&cache_file, serialized.len() as u64);
+        assert_eq!(
+            loaded.entries.get("aur_packages").map(String::as_str),
+            Some("pkg-a,pkg-b")
+        );
+
+        let oversized =
+            PersistedCompletionCache::load_from(&cache_file, (serialized.len() - 1) as u64);
+        assert!(oversized.entries.is_empty());
     }
 
     #[test]

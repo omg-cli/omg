@@ -79,7 +79,9 @@ pub(crate) fn ensure_dockerignore(root: &Path) -> Result<()> {
 }
 
 fn ensure_dockerignore_file(ignore_path: &Path, create: bool) -> Result<()> {
-    let existing = crate::config::mise_env::read_bounded_regular_file(ignore_path)?;
+    const MAX_IGNORE_BYTES: u64 = 1024 * 1024;
+    let existing =
+        crate::core::env::files::read_optional_utf8(ignore_path, "ignore file", MAX_IGNORE_BYTES)?;
     if existing.is_none() && !create {
         return Ok(());
     }
@@ -427,17 +429,15 @@ pub(super) fn generate_dockerfile(
                     .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
             })
             .unwrap_or(version);
-        let version = if !version.is_empty()
+        if !version.is_empty()
             && let Err(error) = crate::core::security::validate_runtime_version(version)
         {
             runtime_errors.push(format!(
                 "{runtime}: unsupported version request {version:?}: {error}; use a numeric pin or system"
             ));
             push_runtime_request_failure(&mut dockerfile, runtime);
-            ""
-        } else {
-            version
-        };
+            continue;
+        }
         let system_package = if version == "system" || !is_debian_base(base_image) {
             runtime_system_package(base_image, runtime, version)
         } else {

@@ -11,13 +11,17 @@ pub(crate) enum Symlinks {
     Refuse,
 }
 
-pub(crate) fn ensure_size(size: u64, kind: &str, path: &Path) -> Result<()> {
+pub(crate) fn ensure_size_limit(size: u64, max_bytes: u64, kind: &str, path: &Path) -> Result<()> {
     anyhow::ensure!(
-        size <= MAX_BYTES,
-        "{kind} exceeds the {MAX_BYTES} byte limit: {}",
+        size <= max_bytes,
+        "{kind} exceeds the {max_bytes} byte limit: {}",
         path.display()
     );
     Ok(())
+}
+
+pub(crate) fn ensure_size(size: u64, kind: &str, path: &Path) -> Result<()> {
+    ensure_size_limit(size, MAX_BYTES, kind, path)
 }
 
 fn require_regular_file(metadata: &fs::Metadata, kind: &str, path: &Path) -> Result<()> {
@@ -29,12 +33,26 @@ fn require_regular_file(metadata: &fs::Metadata, kind: &str, path: &Path) -> Res
     Ok(())
 }
 
-pub(crate) fn read_utf8(path: &Path, kind: &str, symlinks: Symlinks) -> Result<String> {
+fn open_bounded_regular_file(
+    path: &Path,
+    kind: &str,
+    symlinks: Symlinks,
+    allow_missing: bool,
+) -> Result<Option<fs::File>> {
     let metadata = match symlinks {
         Symlinks::Follow => fs::metadata(path),
         Symlinks::Refuse => fs::symlink_metadata(path),
-    }
-    .with_context(|| format!("Failed to inspect {kind} {}", path.display()))?;
+    };
+    let metadata = match metadata {
+        Ok(metadata) => metadata,
+        Err(error) if allow_missing && error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(None);
+        }
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("Failed to inspect {kind} {}", path.display()));
+        }
+    };
     require_regular_file(&metadata, kind, path)?;
 
     let mut options = OpenOptions::new();
@@ -48,19 +66,77 @@ pub(crate) fn read_utf8(path: &Path, kind: &str, symlinks: Symlinks) -> Result<S
         };
         options.custom_flags(flags);
     }
-    let file = options
-        .open(path)
-        .with_context(|| format!("Failed to open {kind} {} safely", path.display()))?;
+    let file = match options.open(path) {
+        Ok(file) => file,
+        Err(error) if allow_missing && error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(None);
+        }
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("Failed to open {kind} {} safely", path.display()));
+        }
+    };
     let metadata = file.metadata()?;
     require_regular_file(&metadata, kind, path)?;
-    ensure_size(metadata.len(), kind, path)?;
+    Ok(Some(file))
+}
+
+fn read_bounded_bytes(file: fs::File, max_bytes: u64, kind: &str, path: &Path) -> Result<Vec<u8>> {
+    let metadata = file.metadata()?;
+    ensure_size_limit(metadata.len(), max_bytes, kind, path)?;
 
     let mut bytes = Vec::new();
-    file.take(MAX_BYTES + 1)
+    file.take(max_bytes + 1)
         .read_to_end(&mut bytes)
         .with_context(|| format!("Failed to read {kind} {}", path.display()))?;
-    ensure_size(bytes.len() as u64, kind, path)?;
+    ensure_size_limit(bytes.len() as u64, max_bytes, kind, path)?;
+    Ok(bytes)
+}
+
+pub(crate) fn read_utf8(path: &Path, kind: &str, symlinks: Symlinks) -> Result<String> {
+    let file = open_bounded_regular_file(path, kind, symlinks, false)?
+        .expect("allow_missing=false always returns a file or error");
+    let bytes = read_bounded_bytes(file, MAX_BYTES, kind, path)?;
     String::from_utf8(bytes).with_context(|| format!("{kind} is not UTF-8: {}", path.display()))
+}
+
+pub(crate) fn read_optional_utf8(
+    path: &Path,
+    kind: &str,
+    max_bytes: u64,
+) -> Result<Option<String>> {
+    let Some(file) = open_bounded_regular_file(path, kind, Symlinks::Refuse, true)? else {
+        return Ok(None);
+    };
+    let bytes = read_bounded_bytes(file, max_bytes, kind, path)?;
+    String::from_utf8(bytes)
+        .map(Some)
+        .with_context(|| format!("{kind} is not UTF-8: {}", path.display()))
+}
+
+pub(crate) fn read_optional_regular_bytes(
+    path: &Path,
+    kind: &str,
+    max_bytes: u64,
+) -> Result<Option<Vec<u8>>> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK);
+    }
+    let file = match options.open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(error).with_context(|| format!("Cannot inspect {kind} {}", path.display()));
+        }
+    };
+    if !file.metadata()?.is_file() {
+        return Ok(None);
+    }
+    read_bounded_bytes(file, max_bytes, kind, path).map(Some)
 }
 
 #[cfg(test)]
@@ -79,6 +155,36 @@ mod tests {
         let error = read_utf8(&path, "snapshot file", Symlinks::Refuse)
             .expect_err("snapshot files must be UTF-8");
         assert!(error.to_string().contains("not UTF-8"));
+        Ok(())
+    }
+
+    #[test]
+    fn read_optional_helpers_handle_missing_valid_non_file_and_oversized() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let missing = directory.path().join("missing.txt");
+        assert_eq!(read_optional_utf8(&missing, "ignore file", 16)?, None);
+        assert_eq!(read_optional_regular_bytes(&missing, "recipe", 16)?, None);
+        assert_eq!(
+            read_optional_regular_bytes(directory.path(), "recipe", 16)?,
+            None
+        );
+
+        let small = directory.path().join("small.txt");
+        fs::write(&small, "hello")?;
+        assert_eq!(
+            read_optional_utf8(&small, "ignore file", 16)?.as_deref(),
+            Some("hello")
+        );
+        assert_eq!(
+            read_optional_regular_bytes(&small, "recipe", 16)?.as_deref(),
+            Some(b"hello".as_slice())
+        );
+
+        let big = directory.path().join("big.txt");
+        fs::write(&big, "0123456789abcdefX")?;
+        let err = read_optional_utf8(&big, "ignore file", 16)
+            .expect_err("oversized file must be rejected");
+        assert!(err.to_string().contains("exceeds the 16 byte limit"));
         Ok(())
     }
 

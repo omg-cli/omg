@@ -162,7 +162,11 @@ pub(super) fn verify_review_terminal(
         if !name.starts_with(b"tty") && name != b"console" {
             continue;
         }
-        let metadata = std::fs::symlink_metadata(entry.path())?;
+        let metadata = match std::fs::symlink_metadata(entry.path()) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        };
         if metadata.file_type().is_char_device() && metadata.rdev() == u64::from(info.e_tdev) {
             anyhow::ensure!(
                 metadata.uid() == invoking_uid || metadata.uid() == 0,
@@ -179,7 +183,14 @@ pub(super) fn review_io_count(result: std::io::Result<usize>) -> anyhow::Result<
     match result {
         Ok(0) => anyhow::bail!("Security acknowledgement terminal closed"),
         Ok(count) => Ok(Some(count)),
-        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+            ) =>
+        {
+            Ok(None)
+        }
         Err(error) => Err(error.into()),
     }
 }
@@ -207,6 +218,7 @@ fn read_security_review(
         let bound = descriptor
             .checked_add(1)
             .context("Invalid terminal descriptor")?;
+        let mut descriptors = vec![FdSetElement::default(); fd_set_num_elements(1, bound)];
         loop {
             check_cancelled()?;
             anyhow::ensure!(
@@ -219,21 +231,29 @@ fn read_security_review(
             let timeout = Timespec::try_from(remaining.min(std::time::Duration::from_millis(100)))
                 .context("Invalid acknowledgement timeout")?;
             // Darwin cannot poll /dev/tty; select supports the controlling-terminal alias.
-            let mut descriptors = vec![FdSetElement::default(); fd_set_num_elements(1, bound)];
+            descriptors.fill(FdSetElement::default());
             fd_set_insert(&mut descriptors, descriptor);
             // SAFETY: the only selected descriptor belongs to tty, borrowed for this entire call.
             #[expect(
                 unsafe_code,
                 reason = "select requires proof that every selected descriptor remains open"
             )]
-            let result = unsafe {
+            let result = match unsafe {
                 if writing {
                     select(bound, None, Some(&mut descriptors), None, Some(&timeout))
                 } else {
                     select(bound, Some(&mut descriptors), None, None, Some(&timeout))
                 }
-            }
-            .context("Security acknowledgement interrupted")?;
+            } {
+                Ok(ready_count) => ready_count,
+                Err(rustix::io::Errno::INTR) => {
+                    check_cancelled()?;
+                    continue;
+                }
+                Err(error) => {
+                    return Err(error).context("Security acknowledgement interrupted");
+                }
+            };
             check_cancelled()?;
             anyhow::ensure!(
                 nix::unistd::tcgetpgrp(tty)? == nix::unistd::getpgrp(),

@@ -3,7 +3,7 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use crate::core::paths;
 
@@ -141,8 +141,7 @@ fn canonicalize_deepest_ancestor(path: &Path, field_name: &str) -> Result<PathBu
     }
 }
 
-/// Validate a path doesn't contain path traversal sequences or symlink escapes.
-fn validate_config_path(path: &Path, field_name: &str) -> Result<()> {
+fn validate_config_path_syntax(path: &Path, field_name: &str) -> Result<()> {
     let path_str = path.to_string_lossy();
 
     if path
@@ -156,53 +155,83 @@ fn validate_config_path(path: &Path, field_name: &str) -> Result<()> {
         anyhow::bail!("Config error: {field_name} contains null byte");
     }
 
+    Ok(())
+}
+
+/// Validate a path doesn't contain path traversal sequences or symlink escapes.
+fn validate_config_path(path: &Path, field_name: &str) -> Result<()> {
+    validate_config_path_syntax(path, field_name)?;
+
     if path.is_absolute() {
-        let home = dirs::home_dir();
-        let temp = std::env::temp_dir();
-        let allowed_roots: Vec<PathBuf> = home
-            .into_iter()
-            .chain([
-                temp.clone(),
-                PathBuf::from("/var/cache"),
-                PathBuf::from("/var/tmp"),
-            ])
-            .collect();
-        let matches_allowed = |candidate: &Path| {
-            allowed_roots.iter().any(|root| {
-                candidate.starts_with(root)
-                    || root
-                        .canonicalize()
-                        .is_ok_and(|canonical_root| candidate.starts_with(canonical_root))
-            })
-        };
+        validate_config_path_resolved(path, field_name)
+    } else {
+        let cwd = std::env::current_dir().with_context(|| {
+            format!(
+                "Config error: failed to resolve relative {field_name} against current directory"
+            )
+        })?;
+        validate_config_path_with_base(path, &cwd, field_name)
+    }
+}
 
-        if !matches_allowed(path) {
-            anyhow::bail!(
-                "Config error: {field_name} absolute path must be under the current home directory, {}, /var/cache, or /var/tmp",
-                temp.display()
+fn validate_config_path_with_base(path: &Path, base_dir: &Path, field_name: &str) -> Result<()> {
+    validate_config_path_syntax(path, field_name)?;
+    let candidate = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        base_dir.join(path)
+    };
+    validate_config_path_resolved(&candidate, field_name)
+}
+
+fn validate_config_path_resolved(path: &Path, field_name: &str) -> Result<()> {
+    let home = dirs::home_dir();
+    let temp = std::env::temp_dir();
+    let mut allowed_roots: Vec<PathBuf> = home
+        .into_iter()
+        .chain([
+            temp.clone(),
+            PathBuf::from("/var/cache"),
+            PathBuf::from("/var/tmp"),
+        ])
+        .collect();
+    let canonical_roots: Vec<PathBuf> = allowed_roots
+        .iter()
+        .filter_map(|root| root.canonicalize().ok())
+        .collect();
+    allowed_roots.extend(canonical_roots);
+
+    let matches_allowed =
+        |candidate: &Path| allowed_roots.iter().any(|root| candidate.starts_with(root));
+
+    if !matches_allowed(path) {
+        anyhow::bail!(
+            "Config error: {field_name} path must be under the current home directory, {}, /var/cache, or /var/tmp",
+            temp.display()
+        );
+    }
+
+    let resolved = canonicalize_deepest_ancestor(path, field_name)?;
+    if !matches_allowed(&resolved) {
+        anyhow::bail!(
+            "Config error: {field_name} resolves outside the current home directory, {}, /var/cache, or /var/tmp",
+            temp.display()
+        );
+    }
+
+    // Shared-writable build dirs let another local user plant files the
+    // build later trusts. Sticky dirs (like /tmp) still allow planting,
+    // so warn via tracing instead of failing closed on common setups.
+    #[cfg(unix)]
+    if let Ok(meta) = std::fs::metadata(path) {
+        use std::os::unix::fs::MetadataExt as _;
+        if meta.mode() & 0o022 != 0 {
+            let sanitized = crate::cli::style::sanitize_terminal_text(&path.display().to_string());
+            tracing::warn!(
+                field = field_name,
+                path = %sanitized,
+                "{field_name} '{sanitized}' is group/world-writable; another local user could plant build inputs there."
             );
-        }
-
-        let resolved = canonicalize_deepest_ancestor(path, field_name)?;
-        if !matches_allowed(&resolved) {
-            anyhow::bail!(
-                "Config error: {field_name} resolves outside the current home directory, {}, /var/cache, or /var/tmp",
-                temp.display()
-            );
-        }
-
-        // Shared-writable build dirs let another local user plant files the
-        // build later trusts. Sticky dirs (like /tmp) still allow planting,
-        // so say so loudly instead of failing closed on common setups.
-        #[cfg(unix)]
-        if let Ok(meta) = std::fs::metadata(path) {
-            use std::os::unix::fs::MetadataExt as _;
-            if meta.mode() & 0o022 != 0 {
-                eprintln!(
-                    "Warning: {field_name} '{}' is group/world-writable; another local user could plant build inputs there.",
-                    crate::cli::style::sanitize_terminal_text(&path.display().to_string())
-                );
-            }
         }
     }
 
@@ -366,11 +395,12 @@ impl Default for AurBuildSettings {
 }
 
 impl Settings {
-    /// Reject unknown top-level and `aur`-table keys before deserialization.
+    /// Reject unknown top-level and `aur`-table keys before deserialization,
+    /// returning the parsed TOML table so callers deserialize without parsing twice.
     ///
     /// Serde would otherwise silently ignore typos, fabricating a working-looking
     /// config from misspelled settings.
-    fn validate_known_keys(content: &str) -> Result<()> {
+    fn validate_known_keys(content: &str) -> Result<toml::Table> {
         let table: toml::Table = toml::from_str(content).context("Config is not valid TOML")?;
         crate::core::security::policy::validate_legacy_security_config(
             &table,
@@ -397,15 +427,19 @@ impl Settings {
             if Self::TOP_LEVEL_KEYS.contains(&key.as_str()) {
                 continue;
             }
-            if LEGACY_KEYS.contains(&key.as_str()) {
+            if let Some(legacy_index) = LEGACY_KEYS
+                .iter()
+                .position(|legacy| *legacy == key.as_str())
+            {
                 // Settings::load runs many times per invocation (telemetry
-                // gates, completions, ...); warn once per process so a daily
-                // command is not spammed with the same notice. This stays a
+                // gates, completions, ...); warn once per deprecated key per
+                // process so a daily command is not spammed while still
+                // reporting every distinct legacy key present. This stays a
                 // warn (not debug): RUST_LOG=warn must surface it, per the
                 // tracing-diagnostics contract test.
-                use std::sync::atomic::{AtomicBool, Ordering};
-                static WARNED: AtomicBool = AtomicBool::new(false);
-                if !WARNED.swap(true, Ordering::Relaxed) {
+                static WARNED_MASK: AtomicU8 = AtomicU8::new(0);
+                let bit = 1u8 << legacy_index;
+                if WARNED_MASK.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
                     tracing::warn!(
                         key = key.as_str(),
                         "config section '{key}' is deprecated and ignored by this omg version"
@@ -424,7 +458,7 @@ impl Settings {
         }
 
         if unknown.is_empty() {
-            return Ok(());
+            return Ok(table);
         }
         anyhow::bail!(
             "unknown configuration keys: {}. Allowed top-level keys: {}; allowed 'aur' keys: {}",
@@ -572,83 +606,26 @@ impl Settings {
     }
 
     pub(crate) fn read_config_file(config_path: &Path) -> Result<Option<String>> {
-        use std::io::Read;
-
-        #[cfg(not(unix))]
-        match std::fs::symlink_metadata(config_path) {
-            Ok(meta) if meta.file_type().is_symlink() => {
-                anyhow::bail!("Config must not be a symlink: {}", config_path.display());
-            }
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => {
-                return Err(error)
-                    .with_context(|| format!("Failed to stat config: {}", config_path.display()));
-            }
-        }
-
-        // Security: open without following symlinks (catching dangling symlinks
-        // too via ELOOP) and without blocking on FIFOs so TOCTOU swaps cannot
-        // bypass validation.
-        let mut options = std::fs::OpenOptions::new();
-        options.read(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options
-                .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK | nix::libc::O_CLOEXEC);
-        }
-
-        let file = match options.open(config_path) {
-            Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            #[cfg(unix)]
-            Err(error) if error.raw_os_error() == Some(nix::libc::ELOOP) => {
-                anyhow::bail!("Config must not be a symlink: {}", config_path.display());
-            }
-            Err(error) => {
-                return Err(error)
-                    .with_context(|| format!("Failed to stat config: {}", config_path.display()));
-            }
-        };
-
-        let metadata = file
-            .metadata()
-            .with_context(|| format!("Failed to stat config: {}", config_path.display()))?;
-        if !metadata.file_type().is_file() {
-            anyhow::bail!("Config must be a regular file: {}", config_path.display());
-        }
-
-        // Security: bound read to MAX_CONFIG_SIZE + 1 so both statically
-        // oversized files and files that grow during read fail closed.
-        let mut bytes = Vec::new();
-        file.take(MAX_CONFIG_SIZE + 1)
-            .read_to_end(&mut bytes)
-            .with_context(|| format!("Failed to read config: {}", config_path.display()))?;
-        if (bytes.len() as u64) > MAX_CONFIG_SIZE {
-            anyhow::bail!(
-                "Config file too large: {} bytes (max {} bytes)",
-                metadata.len().max(bytes.len() as u64),
-                MAX_CONFIG_SIZE
-            );
-        }
-
-        let content = String::from_utf8(bytes)
-            .with_context(|| format!("Failed to read config: {}", config_path.display()))?;
-        Ok(Some(content))
+        super::mise_env::read_bounded_regular_file_labeled(
+            config_path,
+            MAX_CONFIG_SIZE,
+            "config",
+            None,
+        )
     }
 
     pub fn load() -> Result<Self> {
         let config_path = Self::config_path()?;
 
         if let Some(content) = Self::read_config_file(&config_path)? {
-            Self::validate_known_keys(&content).with_context(|| {
+            let table = Self::validate_known_keys(&content).with_context(|| {
                 format!(
                     "Invalid config: {} (unknown keys are rejected to catch typos)",
                     config_path.display()
                 )
             })?;
-            let settings: Self = toml::from_str(&content)
+            let settings: Self = toml::Value::Table(table)
+                .try_into()
                 .with_context(|| format!("Failed to parse config: {}", config_path.display()))?;
 
             settings.validate()?;
@@ -913,58 +890,8 @@ impl Settings {
 
         Ok(config_dir.join("config.toml"))
     }
-
-    /// Get the versions directory
-    #[must_use]
-    pub fn versions_dir(&self) -> PathBuf {
-        self.data_dir.join("versions")
-    }
 }
 
 #[cfg(test)]
 #[path = "settings_tests.rs"]
 mod tests;
-
-#[cfg(test)]
-mod coverage_tests {
-    use super::*;
-
-    #[test]
-    fn canonicalize_deepest_ancestor_and_read_config_error_paths() {
-        let missing_rel = Path::new("nonexistent_omg_relative_dir");
-        assert_eq!(
-            canonicalize_deepest_ancestor(missing_rel, "pkgdest").expect("relative fallback"),
-            missing_rel
-        );
-
-        let dir = tempfile::tempdir().expect("tempdir");
-        let regular_file = dir.path().join("not_a_dir");
-        std::fs::write(&regular_file, b"file").expect("write file");
-        assert!(validate_config_path(&regular_file.join("child"), "pkgdest").is_err());
-
-        // Directory is rejected as a non-regular config file.
-        assert!(Settings::read_config_file(dir.path()).is_err());
-
-        // Oversized config file (> MAX_CONFIG_SIZE) is rejected.
-        let huge = dir.path().join("huge.toml");
-        std::fs::write(&huge, vec![b' '; (MAX_CONFIG_SIZE + 1) as usize]).expect("write huge");
-        assert!(Settings::read_config_file(&huge).is_err());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn write_lock_rejects_fifo_and_save_rejects_oversized_serialized_config() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let fifo = dir.path().join("config.lock");
-        nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::from_bits_truncate(0o600))
-            .expect("create fifo");
-        assert!(Settings::write_lock_at(&fifo).is_err());
-
-        // Existing valid config at MAX_CONFIG_SIZE bytes grows past limit on merge.
-        let config = dir.path().join("config.toml");
-        let mut comment = vec![b'#'; MAX_CONFIG_SIZE as usize];
-        comment[MAX_CONFIG_SIZE as usize - 1] = b'\n';
-        std::fs::write(&config, comment).expect("write near-limit config");
-        assert!(Settings::default().save_to(&config).is_err());
-    }
-}

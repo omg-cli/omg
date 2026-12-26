@@ -48,8 +48,40 @@ fn hardened_aur_settings_refuse_incompatible_build_options() -> Result<()> {
 
 #[test]
 fn config_paths_check_components_instead_of_dot_substrings() {
-    assert!(validate_config_path(Path::new("pkg..cache/output"), "pkgdest").is_ok());
+    let dir = tempfile::tempdir().expect("tempdir");
+    assert!(validate_config_path(&dir.path().join("pkg..cache/output"), "pkgdest").is_ok());
+    assert!(validate_config_path(&dir.path().join("cache/../escape"), "pkgdest").is_err());
     assert!(validate_config_path(Path::new("cache/../escape"), "pkgdest").is_err());
+    assert!(validate_config_path(Path::new("bad\0path"), "pkgdest").is_err());
+}
+
+#[test]
+fn relative_config_paths_enforce_allowed_roots_and_symlink_escape_checks() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    assert!(
+        validate_config_path_with_base(Path::new("pkg..cache/output"), dir.path(), "ccache_dir")
+            .is_ok()
+    );
+    assert!(
+        validate_config_path_with_base(Path::new("omg-output"), Path::new("/etc"), "ccache_dir")
+            .is_err()
+    );
+
+    #[cfg(unix)]
+    {
+        let escape = dir.path().join("link_to_etc");
+        std::os::unix::fs::symlink("/etc", &escape).expect("create escaping symlink");
+        let err = validate_config_path_with_base(
+            Path::new("link_to_etc/omg-output"),
+            dir.path(),
+            "ccache_dir",
+        )
+        .expect_err("relative symlink escaping allowed roots must be rejected");
+        assert!(
+            err.to_string().contains("resolves outside"),
+            "unexpected error: {err:#}"
+        );
+    }
 }
 
 #[cfg(unix)]
@@ -574,4 +606,54 @@ fn load_rejects_dangling_config_symlink() {
             );
         },
     );
+}
+
+#[test]
+fn validate_known_keys_accepts_multiple_legacy_keys_and_returns_parsed_table() {
+    let table =
+        Settings::validate_known_keys("cache = {}\nauto_update = true\ntelemetry_enabled = true\n")
+            .expect("multiple legacy keys must be accepted");
+    let settings: Settings = toml::Value::Table(table)
+        .try_into()
+        .expect("deserialize from validated table");
+    assert!(settings.telemetry_enabled);
+}
+
+#[test]
+fn canonicalize_deepest_ancestor_and_read_config_error_paths() {
+    let missing_rel = Path::new("nonexistent_omg_relative_dir");
+    assert_eq!(
+        canonicalize_deepest_ancestor(missing_rel, "pkgdest").expect("relative fallback"),
+        missing_rel
+    );
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let regular_file = dir.path().join("not_a_dir");
+    std::fs::write(&regular_file, b"file").expect("write file");
+    assert!(validate_config_path(&regular_file.join("child"), "pkgdest").is_err());
+
+    // Directory is rejected as a non-regular config file.
+    assert!(Settings::read_config_file(dir.path()).is_err());
+
+    // Oversized config file (> MAX_CONFIG_SIZE) is rejected.
+    let huge = dir.path().join("huge.toml");
+    std::fs::write(&huge, vec![b' '; (MAX_CONFIG_SIZE + 1) as usize]).expect("write huge");
+    assert!(Settings::read_config_file(&huge).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn write_lock_rejects_fifo_and_save_rejects_oversized_serialized_config() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let fifo = dir.path().join("config.lock");
+    nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::from_bits_truncate(0o600))
+        .expect("create fifo");
+    assert!(Settings::write_lock_at(&fifo).is_err());
+
+    // Existing valid config at MAX_CONFIG_SIZE bytes grows past limit on merge.
+    let config = dir.path().join("config.toml");
+    let mut comment = vec![b'#'; MAX_CONFIG_SIZE as usize];
+    comment[MAX_CONFIG_SIZE as usize - 1] = b'\n';
+    std::fs::write(&config, comment).expect("write near-limit config");
+    assert!(Settings::default().save_to(&config).is_err());
 }
