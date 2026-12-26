@@ -367,7 +367,9 @@ pub fn security_inventory() -> Result<Vec<crate::package_managers::types::Securi
                 let version = package.version().to_string();
                 anyhow::ensure!(
                     local.get(name.as_str()).is_some_and(|expected| {
-                        parse_version(&version).as_ref() == Some(*expected)
+                        let normalized = version.strip_prefix("0:").unwrap_or(&version);
+                        parse_version(normalized).as_ref() == Some(*expected)
+                            || expected.to_string() == normalized
                     }),
                     "Native ALPM inventory disagrees with local metadata for '{name}'"
                 );

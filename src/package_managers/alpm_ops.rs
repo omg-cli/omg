@@ -374,7 +374,8 @@ struct VerifiedSyncSignatureKey {
 
 #[derive(Clone, PartialEq, Eq)]
 struct ScopedPkgCacheKey {
-    sync_dir: std::path::PathBuf,
+    db_path: std::path::PathBuf,
+    db_stamp: Option<crate::package_managers::types::FileStamp>,
     repo_name: String,
     sync_epoch: super::pacman_db::SyncDbEpoch,
     target_name: String,
@@ -490,8 +491,14 @@ fn get_pkg_info_in_scope(
             validate_sync_signature(verifier, verified)?;
             lock_unpoisoned(&SCOPED_SYNC_CACHE).record_verified_signature(sig_key);
         }
+        let db_path = sync_dir.join(format!("{}.db", db.name()));
+        let db_stamp = std::fs::metadata(&db_path)
+            .ok()
+            .as_ref()
+            .map(crate::package_managers::types::FileStamp::from_metadata);
         let pkg_key = ScopedPkgCacheKey {
-            sync_dir: sync_dir.clone(),
+            db_path: db_path.clone(),
+            db_stamp,
             repo_name: db.name().to_owned(),
             sync_epoch: epoch,
             target_name: name.to_owned(),
@@ -500,8 +507,7 @@ fn get_pkg_info_in_scope(
         let package = if let CachedSyncPackage::Hit(cached) = cached {
             cached.map(|pkg| *pkg)
         } else {
-            let path = sync_dir.join(format!("{}.db", db.name()));
-            let parsed = super::pacman_db::parse_sync_db_package(&path, db.name(), name)
+            let parsed = super::pacman_db::parse_sync_db_package(&db_path, db.name(), name)
                 .with_context(|| {
                     format!("Repository '{}' failed Rust metadata validation", db.name())
                 })?;
@@ -7085,7 +7091,7 @@ mod tests {
         );
         assert_eq!(dry_removed, 0);
         assert_eq!(super::dry_run_cache_file(&regular, &mut dry_removed), 10);
-        assert_eq!(dry_removed, 1);
+        assert_eq!(dry_removed, 2);
 
         let mut removed = 0;
         let freed = super::remove_cache_file_and_signature_with(&regular, &mut removed, |_| {

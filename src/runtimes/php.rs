@@ -514,7 +514,7 @@ impl PhpManager {
                 "The prebuilt PHP {version} binary does not run here (likely a foreign distro build); try OMG_PHP_DISTRO=<distro>"
             )));
         }
-        admission.verify(staging.path())?;
+        admission.before_execution(staging.path())?;
 
         if is_valid_version_dir(&version_dir) {
             replace_staged_install(&staging, &version_dir, version)?;

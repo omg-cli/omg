@@ -501,7 +501,7 @@ impl SwiftManager {
         admission.before_execution(staging.path())?;
         println!("{} Verifying installation...", style::informative("→"));
         smoke_swift_async(staging.path(), version).await?;
-        admission.verify(staging.path())?;
+        admission.before_execution(staging.path())?;
         complete_staged_install(staging, &version_dir, version)?;
         publisher.commit();
         Ok(())
