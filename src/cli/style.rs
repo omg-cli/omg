@@ -216,7 +216,7 @@ pub fn dim(msg: &str) -> String {
 /// Inline code/command formatting
 #[must_use]
 pub fn command(cmd: &str) -> String {
-    format!("`{}`", maybe_color(cmd, |c| c.cyan().to_string()))
+    maybe_color(cmd, |c| format!("`{}`", c.cyan()))
 }
 
 /// Remove terminal-control and bidi-override characters from remote text.

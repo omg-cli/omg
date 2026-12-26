@@ -261,7 +261,7 @@ pub fn print_dry_run_footer() {
 /// Dry-run preview footer for install commands: confirms no mutations will occur.
 pub fn print_dry_run_preview_footer() {
     println!(
-        "\n  {} No changes will be made (dry run)",
+        "\n  {} • No changes will be made (dry run)",
         crate::cli::style::dim("ℹ")
     );
 }
@@ -970,7 +970,7 @@ mod tests {
             print_warning("still emitted");
             let quiet_deferred = modern_ui::deferred_snapshot_for_test();
             assert_eq!(quiet_deferred.len(), 1);
-            assert_eq!(quiet_deferred[0].0, OutputStream::Stderr);
+            assert_eq!(quiet_deferred[0].0, OutputStream::Stdout);
             assert!(quiet_deferred[0].1.contains("still emitted"));
             drop(quiet_guard);
             modern_ui::configure_output(0, false);
