@@ -16,22 +16,29 @@ pub(crate) fn current_euid() -> u32 {
     0
 }
 
-/// Whether `dir` is safe to traverse as an ancestor for inherited project
-/// configuration: must be an existing directory owned by `euid` or root (`0`)
-/// and not world-writable (`mode & 0o002 == 0`, rejecting sticky `/tmp` and
-/// `/var/tmp`).
+/// Whether `meta` represents a directory safe to traverse as an ancestor for
+/// inherited project configuration: owned by `euid` or root (`0`) and neither
+/// group- nor world-writable (`mode & 0o022 == 0`, matching
+/// `read_trusted_ancestor_file` and rejecting sticky `/tmp` and `/var/tmp`).
 #[cfg(unix)]
-pub(crate) fn is_trusted_config_dir(dir: &Path, euid: u32) -> bool {
+fn is_trusted_config_meta(meta: &std::fs::Metadata, euid: u32) -> bool {
     use std::os::unix::fs::MetadataExt as _;
-    let Ok(meta) = std::fs::metadata(dir) else {
-        return false;
-    };
     if !meta.is_dir() {
         return false;
     }
     let uid = meta.uid();
     let mode = meta.mode();
-    (uid == euid || uid == 0) && (mode & 0o002 == 0)
+    (uid == euid || uid == 0) && (mode & 0o022 == 0)
+}
+
+/// Whether `dir` is safe to traverse as an ancestor for inherited project
+/// configuration: must be an existing directory owned by `euid` or root (`0`)
+/// and neither group- nor world-writable (`mode & 0o022 == 0`). Uses
+/// `std::fs::metadata` so symlinked system ancestors (such as `/var` or
+/// `/home`) remain traversable while target permissions are enforced.
+#[cfg(unix)]
+pub(crate) fn is_trusted_config_dir(dir: &Path, euid: u32) -> bool {
+    std::fs::metadata(dir).is_ok_and(|meta| is_trusted_config_meta(&meta, euid))
 }
 
 #[cfg(not(unix))]
@@ -40,17 +47,14 @@ pub(crate) fn is_trusted_config_dir(dir: &Path, _euid: u32) -> bool {
 }
 
 /// Starting project directories owned by `euid` are allowed (so tempdirs under
-/// `/tmp` continue to work); otherwise fall back to `is_trusted_config_dir`.
+/// `/tmp` continue to work); otherwise fall back to `is_trusted_config_meta`.
 #[cfg(unix)]
 pub(crate) fn is_trusted_start_dir(dir: &Path, euid: u32) -> bool {
     use std::os::unix::fs::MetadataExt as _;
     let Ok(meta) = std::fs::metadata(dir) else {
         return false;
     };
-    if !meta.is_dir() {
-        return false;
-    }
-    meta.uid() == euid || is_trusted_config_dir(dir, euid)
+    meta.is_dir() && (meta.uid() == euid || is_trusted_config_meta(&meta, euid))
 }
 
 #[cfg(not(unix))]
@@ -151,7 +155,7 @@ fn add_fragments(
     is_ancestor: bool,
     euid: u32,
 ) -> Result<()> {
-    if is_ancestor && directory.exists() && !is_trusted_config_dir(directory, euid) {
+    if is_ancestor && !is_trusted_config_dir(directory, euid) {
         return Ok(());
     }
     let entries = match std::fs::read_dir(directory) {
@@ -350,7 +354,7 @@ fn append_directory(
 
 #[cfg(test)]
 mod compatibility {
-    use super::super::mise_env::{Strictness, load_mise_env_chain};
+    use super::super::mise_env::load_mise_env_chain;
     use std::collections::HashMap;
     use std::fs;
 
@@ -375,7 +379,7 @@ mod compatibility {
             fs::write(root.path().join(filename), "not a directory").unwrap();
         }
         fs::write(root.path().join("mise.toml"), "[env]\nMODE='base'\n").unwrap();
-        let env = load_mise_env_chain(root.path(), &HashMap::new(), Strictness::Strict).unwrap();
+        let env = load_mise_env_chain(root.path(), &HashMap::new()).unwrap();
         assert!(env.set.contains(&("MODE".into(), "base".into())));
     }
 
@@ -385,7 +389,7 @@ mod compatibility {
         fs::write(root.path().join("mise.local.toml"), "[env]\nMODE='local'\n").unwrap();
         fs::write(root.path().join("mise.test.toml"), "[env]\nMODE='test'\n").unwrap();
         let base = HashMap::from([("MISE_ENV".into(), "test".into())]);
-        let env = load_mise_env_chain(root.path(), &base, Strictness::Strict).unwrap();
+        let env = load_mise_env_chain(root.path(), &base).unwrap();
         assert!(env.set.contains(&("MODE".into(), "test".into())));
     }
 
@@ -399,7 +403,7 @@ mod compatibility {
         .unwrap();
         fs::write(root.path().join("mise.prod.toml"), "[env]\nMODE='prod'\n").unwrap();
         let base = HashMap::from([("MISE_ENV".into(), "test,prod".into())]);
-        let env = load_mise_env_chain(root.path(), &base, Strictness::Strict).unwrap();
+        let env = load_mise_env_chain(root.path(), &base).unwrap();
         assert!(env.set.contains(&("MODE".into(), "prod".into())));
     }
 
@@ -426,7 +430,7 @@ mod compatibility {
             "[env]\nROOT='{{config_root}}'\n",
         )
         .unwrap();
-        let env = load_mise_env_chain(root.path(), &HashMap::new(), Strictness::Strict).unwrap();
+        let env = load_mise_env_chain(root.path(), &HashMap::new()).unwrap();
         assert!(
             env.set
                 .contains(&("ROOT".into(), root.path().display().to_string()))
@@ -440,8 +444,7 @@ mod compatibility {
             let directory = root.path().join(".config/mise");
             fs::create_dir_all(&directory).unwrap();
             fs::write(directory.join(filename), "[env]\nROOT='{{config_root}}'\n").unwrap();
-            let env =
-                load_mise_env_chain(root.path(), &HashMap::new(), Strictness::Strict).unwrap();
+            let env = load_mise_env_chain(root.path(), &HashMap::new()).unwrap();
             assert!(
                 env.set
                     .contains(&("ROOT".into(), directory.display().to_string()))
@@ -466,7 +469,7 @@ mod compatibility {
             "[env]\nMAIN='config'\n",
         )
         .unwrap();
-        let env = load_mise_env_chain(root.path(), &HashMap::new(), Strictness::Strict).unwrap();
+        let env = load_mise_env_chain(root.path(), &HashMap::new()).unwrap();
         assert!(env.set.contains(&("ORDER".into(), "last".into())));
         assert!(env.set.contains(&("MAIN".into(), "config".into())));
         assert!(!env.set.iter().any(|(name, _)| name == "HIDDEN"));
@@ -477,8 +480,7 @@ mod compatibility {
         let root = tempfile::tempdir().unwrap();
         let file = root.path().join("mise.local.toml");
         fs::write(&file, "[env]\nBAD-NAME='invalid'\n").unwrap();
-        let error =
-            load_mise_env_chain(root.path(), &HashMap::new(), Strictness::Strict).unwrap_err();
+        let error = load_mise_env_chain(root.path(), &HashMap::new()).unwrap_err();
         assert!(error.to_string().contains(&file.display().to_string()));
     }
 
@@ -490,8 +492,7 @@ mod compatibility {
         for index in 0..257 {
             fs::write(directory.join(format!("{index:03}.toml")), "[env]\n").unwrap();
         }
-        let error =
-            load_mise_env_chain(root.path(), &HashMap::new(), Strictness::Strict).unwrap_err();
+        let error = load_mise_env_chain(root.path(), &HashMap::new()).unwrap_err();
         assert!(
             error
                 .to_string()
@@ -504,7 +505,7 @@ mod compatibility {
         let root = tempfile::tempdir().unwrap();
         fs::write(root.path().join("mise.toml"), "[env]\nMODE='base'\n").unwrap();
         fs::write(root.path().join("mise.local.toml"), "[env]\nMODE='local'\n").unwrap();
-        let env = load_mise_env_chain(root.path(), &HashMap::new(), Strictness::Strict).unwrap();
+        let env = load_mise_env_chain(root.path(), &HashMap::new()).unwrap();
         assert!(env.set.contains(&("MODE".into(), "local".into())));
     }
 
@@ -523,7 +524,7 @@ mod compatibility {
         )
         .unwrap();
         let base = HashMap::from([("MISE_ENV".into(), "test".into())]);
-        let env = load_mise_env_chain(root.path(), &base, Strictness::Strict).unwrap();
+        let env = load_mise_env_chain(root.path(), &base).unwrap();
         assert!(env.set.contains(&("MODE".into(), "local-test".into())));
         assert!(env.set.contains(&("TEST_ONLY".into(), "yes".into())));
     }
@@ -540,7 +541,7 @@ mod compatibility {
         .unwrap();
         fs::write(child.join("mise.toml"), "[env]\nMODE='child'\n").unwrap();
         let base = HashMap::from([("MISE_ENV".into(), "test".into())]);
-        let env = load_mise_env_chain(&child, &base, Strictness::Strict).unwrap();
+        let env = load_mise_env_chain(&child, &base).unwrap();
         assert!(env.set.contains(&("MODE".into(), "child".into())));
         assert!(env.set.contains(&("INHERITED".into(), "yes".into())));
     }
@@ -615,6 +616,21 @@ mod compatibility {
         fs::create_dir(&child).unwrap();
         fs::set_permissions(&child, fs::Permissions::from_mode(0o700)).unwrap();
         assert!(super::load(&child, &HashMap::new()).unwrap().is_empty());
+
+        // Group-writable ancestor directories are also rejected as untrusted.
+        let group_parent = root.path().join("group_writable_parent");
+        fs::create_dir(&group_parent).unwrap();
+        fs::write(group_parent.join("mise.toml"), "[env]\nBAD='group_dir'\n").unwrap();
+        fs::set_permissions(&group_parent, fs::Permissions::from_mode(0o770)).unwrap();
+        assert!(!super::is_trusted_config_dir(&group_parent, euid));
+        let group_child = group_parent.join("child");
+        fs::create_dir(&group_child).unwrap();
+        fs::set_permissions(&group_child, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(
+            super::load(&group_child, &HashMap::new())
+                .unwrap()
+                .is_empty()
+        );
 
         // Malformed grouped config files propagate errors from each loader slot.
         for rel in [

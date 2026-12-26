@@ -228,7 +228,6 @@ fn mise_child_source_sees_parent_path_directives() {
     let resolved = crate::config::mise_env::load_mise_env_chain(
         &child,
         &command_environment(&command).unwrap(),
-        crate::config::mise_env::Strictness::Strict,
     )
     .unwrap();
     apply_resolved_environment(&mut command, &resolved);
@@ -262,7 +261,6 @@ fn mise_child_paths_survive_parent_source_path_changes() {
     let resolved = crate::config::mise_env::load_mise_env_chain(
         &child,
         &command_environment(&command).unwrap(),
-        crate::config::mise_env::Strictness::Strict,
     )
     .unwrap();
     apply_resolved_environment(&mut command, &resolved);

@@ -102,10 +102,28 @@ pub fn run_task_advanced(
     using: Option<&str>,
     all: bool,
 ) -> Result<()> {
+    let current_dir = std::env::current_dir()?;
+    run_task_advanced_in(&current_dir, task_name, extra_args, using, all)
+}
+
+pub(super) fn run_task_in(
+    current_dir: &Path,
+    task_name: &str,
+    extra_args: &[String],
+) -> Result<()> {
+    run_task_advanced_in(current_dir, task_name, extra_args, None, false)
+}
+
+fn run_task_advanced_in(
+    current_dir: &Path,
+    task_name: &str,
+    extra_args: &[String],
+    using: Option<&str>,
+    all: bool,
+) -> Result<()> {
     validate_task_name(task_name)?;
 
-    let current_dir = std::env::current_dir()?;
-    let detector = TaskDetector::new(current_dir.clone())?;
+    let detector = TaskDetector::new(current_dir.to_path_buf())?;
     let matches = detector.resolve(task_name, using, all)?;
 
     if matches.is_empty() {
@@ -113,25 +131,39 @@ pub fn run_task_advanced(
         if project_install::is_manager_operation(task_name, extra_args)
             || project_manager::is_scoped_operation(task_name, extra_args)
         {
-            return execute_process(task_name, &[], extra_args, None);
+            return execute_process_in(
+                task_name,
+                &[],
+                extra_args,
+                None,
+                current_dir,
+                current_dir,
+                current_dir,
+            );
         }
         // Ordered fallback table: (marker_files, command, args_before_task).
-        // Reuse the package-manager detector so known and fallback scripts
-        // cannot diverge merely because the requested script was not listed.
-        let js_package_manager =
-            detect_js_package_manager(&current_dir)?.unwrap_or_else(|| "npm".to_string());
-        let fallbacks: &[(&[&str], &str, &[&str])] = &[
-            (&["Makefile"], "make", &[]),
-            (&["package.json"], js_package_manager.as_str(), &["run"]),
-            (&["Taskfile.yml", "Taskfile.yaml"], "task", &[]),
-            (&["Rakefile"], "rake", &[]),
-            (&["Pipfile"], "pipenv", &["run"]),
-            (&["deno.json"], "deno", &["task"]),
-            (&["composer.json"], "composer", &["run-script"]),
+        // `None` resolves the JS package manager lazily from `package.json`
+        // only when that fallback entry is actually selected.
+        const FALLBACKS: &[(&[&str], Option<&str>, &[&str])] = &[
+            (&["Makefile"], Some("make"), &[]),
+            (&["package.json"], None, &["run"]),
+            (&["Taskfile.yml", "Taskfile.yaml"], Some("task"), &[]),
+            (&["Rakefile"], Some("rake"), &[]),
+            (&["Pipfile"], Some("pipenv"), &["run"]),
+            (&["deno.json"], Some("deno"), &["task"]),
+            (&["composer.json"], Some("composer"), &["run-script"]),
         ];
 
-        for (markers, cmd, prefix_args) in fallbacks {
+        for (markers, cmd, prefix_args) in FALLBACKS {
             if markers.iter().any(|f| current_dir.join(f).exists()) {
+                let resolved_cmd;
+                let cmd = if let Some(cmd) = cmd {
+                    *cmd
+                } else {
+                    resolved_cmd = detect_js_package_manager(current_dir)?
+                        .unwrap_or_else(|| "npm".to_string());
+                    resolved_cmd.as_str()
+                };
                 let display_cmd = if prefix_args.is_empty() {
                     format!("{cmd} {task_name}")
                 } else {
@@ -146,16 +178,27 @@ pub fn run_task_advanced(
                     .map(std::string::ToString::to_string)
                     .collect();
                 args.push(task_name.to_string());
-                return execute_process(
+                return execute_process_in(
                     cmd,
                     &with_arg_separator(cmd, args, extra_args),
                     extra_args,
                     None,
+                    current_dir,
+                    current_dir,
+                    current_dir,
                 );
             }
         }
 
-        return execute_process(task_name, &[], extra_args, None);
+        return execute_process_in(
+            task_name,
+            &[],
+            extra_args,
+            None,
+            current_dir,
+            current_dir,
+            current_dir,
+        );
     }
 
     for task in matches {
@@ -168,13 +211,16 @@ pub fn run_task_advanced(
         );
 
         if task.ecosystem == Ecosystem::Mise {
-            execute_native_mise_task(&current_dir, &task.name, extra_args)?;
+            execute_native_mise_task(current_dir, &task.name, extra_args)?;
         } else {
-            execute_process(
+            execute_process_in(
                 &task.command,
                 &with_arg_separator(&task.command, task.args, extra_args),
                 extra_args,
                 None,
+                current_dir,
+                current_dir,
+                current_dir,
             )?;
         }
     }
@@ -282,34 +328,6 @@ fn execute_native_mise_task(directory: &Path, name: &str, extra_args: &[String])
     Ok(())
 }
 
-fn execute_process(
-    cmd: &str,
-    args: &[String],
-    extra_args: &[String],
-    task_env: Option<&crate::config::mise_env::MiseEnv>,
-) -> Result<()> {
-    let directory = std::env::current_dir()?;
-    execute_process_in(
-        cmd, args, extra_args, task_env, &directory, &directory, &directory,
-    )
-}
-
-fn ensure_js_manager_available(
-    name: &str,
-    has_managed_node: bool,
-    current_path: Option<&str>,
-) -> Result<()> {
-    if !has_managed_node {
-        let has_corepack = resolve_program_from_path(OsStr::new("corepack"), current_path).is_ok();
-        if !has_corepack {
-            anyhow::bail!(
-                "{name} is missing and corepack is unavailable. Install {name} or enable corepack."
-            );
-        }
-    }
-    Ok(())
-}
-
 fn maybe_install_rust_toolchain(
     rust_manager: &RustManager,
     request: &crate::runtimes::rust::RustToolchainRequest,
@@ -337,6 +355,20 @@ fn rust_toolchain_needs_install(
         anyhow::bail!("Rust toolchain setup cancelled");
     }
     Ok(false)
+}
+
+fn ensure_js_manager_available(
+    name: &str,
+    has_managed_node: bool,
+    current_path: Option<&str>,
+) -> Result<()> {
+    if !has_managed_node && resolve_program_from_path(OsStr::new("corepack"), current_path).is_err()
+    {
+        anyhow::bail!(
+            "{name} is missing and corepack is unavailable. Install {name} or enable corepack."
+        );
+    }
+    Ok(())
 }
 
 fn execute_process_in(
@@ -381,10 +413,13 @@ fn execute_process_in(
     if let Some((runtime, default_version)) = detect_js_runtime(current_dir)? {
         versions.entry(runtime).or_insert(default_version);
     }
-    if let Some(name @ ("pnpm" | "yarn")) = normalize_js_manager(OsStr::new(cmd)) {
+    let cmd_name = Path::new(cmd).file_name().and_then(OsStr::to_str);
+    if !current_dir.join("mise.toml").exists()
+        && let Some(name @ ("pnpm" | "yarn")) = cmd_name
+    {
         let current_path = std::env::var("PATH").ok();
         let has_manager =
-            resolve_program_from_path(OsStr::new(cmd), current_path.as_deref()).is_ok();
+            resolve_program_from_path(OsStr::new(name), current_path.as_deref()).is_ok();
         if !has_manager {
             let has_managed_node = crate::runtimes::NodeManager::new()
                 .list_installed()
@@ -443,6 +478,7 @@ fn execute_process_in(
     command.args(args);
     command.args(extra_args);
 
+    let mut validated_venv_base = None;
     if let Some(venv) = &venv_path {
         let bin_path = venv.join("bin");
         if bin_path.is_dir() {
@@ -456,8 +492,9 @@ fn execute_process_in(
                 crate::runtimes::security::ReviewMode::FreshAttended,
             )?);
             if selected.is_none() {
-                selected_paths.push(("python".to_owned(), base));
+                selected_paths.push(("python".to_owned(), base.clone()));
             }
+            validated_venv_base = Some(base);
             path_additions.insert(0, bin_path.display().to_string());
             command.env("VIRTUAL_ENV", venv.display().to_string());
             command.env_remove("PYTHONHOME");
@@ -492,15 +529,12 @@ fn execute_process_in(
     }
 
     ensure_js_package_manager(&mut command)?;
-    if let Some(venv) = venv_path.as_ref().filter(|path| path.join("bin").is_dir()) {
-        let selected = selected_paths
-            .iter()
-            .find(|(runtime, _)| runtime == "python");
-        validate_venv_python(venv, selected.map(|(_, bin)| bin.as_path()))?;
-    }
-    if let Some((executable, argv0, admission)) =
-        admitted_runtime_for_command(&command, &selected_paths, venv_path.as_deref())?
-    {
+    if let Some((executable, argv0, admission)) = admitted_runtime_for_command(
+        &command,
+        &selected_paths,
+        venv_path.as_deref(),
+        validated_venv_base.as_deref(),
+    )? {
         let mut pinned = Command::new(executable);
         #[cfg(unix)]
         if let Some(argv0) = argv0 {
@@ -528,44 +562,31 @@ fn execute_process_in(
     }
     verify_runtime_admissions(&runtime_admissions)?;
     drop(setup_guard);
-    run_reviewed_or_direct(
+    run_project_manager_or_continue(
         cmd,
         &mut command,
         working_dir,
         &runtime_admissions,
-        |cmd, command, working_dir, verify| {
-            project_manager::execute(cmd, command, working_dir, verify)
-        },
-        project_install::review,
+        |c, cmd, dir, verify| project_manager::execute(c, cmd, dir, verify),
     )
 }
 
-fn verify_runtime_admissions(
-    runtime_admissions: &[crate::runtimes::security::RuntimeAdmission],
-) -> Result<()> {
-    for admission in runtime_admissions {
-        admission.verify_before_execution()?;
-    }
-    Ok(())
-}
-
-fn run_reviewed_or_direct<F>(
+fn run_project_manager_or_continue<F>(
     cmd: &str,
     command: &mut Command,
     working_dir: &Path,
     runtime_admissions: &[crate::runtimes::security::RuntimeAdmission],
-    execute_manager: F,
-    review_project: fn(&str, &Command, &Path) -> Result<Option<project_install::ReviewedProject>>,
+    execute_fn: F,
 ) -> Result<()>
 where
     F: FnOnce(&str, &Command, &Path, &dyn Fn() -> Result<()>) -> Result<bool>,
 {
     let verify = || verify_runtime_admissions(runtime_admissions);
-    if execute_manager(cmd, command, working_dir, &verify)? {
+    if execute_fn(cmd, command, working_dir, &verify)? {
         return Ok(());
     }
-    let project = review_project(cmd, command, working_dir)?;
-    verify_runtime_admissions(runtime_admissions)?;
+    let project = project_install::review(cmd, command, working_dir)?;
+    verify()?;
     let status = command
         .status()
         .with_context(|| format!("Failed to execute '{cmd}'"))?;
@@ -579,6 +600,15 @@ where
         status.code()
     );
 
+    Ok(())
+}
+
+fn verify_runtime_admissions(
+    runtime_admissions: &[crate::runtimes::security::RuntimeAdmission],
+) -> Result<()> {
+    for admission in runtime_admissions {
+        admission.verify_before_execution()?;
+    }
     Ok(())
 }
 
@@ -717,7 +747,7 @@ mod coverage_tests {
                 assert!(!env.contains_key("OMG_NON_UTF8_\u{fffd}"));
             });
 
-            // Cover project_manager::execute return Ok(true) and corepack-present check.
+            // Cover pnpm provided via mise.toml [env._].path when ambient PATH is empty.
             let sandbox = TempDir::new().expect("sandbox");
             let bin_dir = sandbox.path().join("bin");
             let proj = sandbox.path().join("proj");
@@ -725,14 +755,17 @@ mod coverage_tests {
             for d in [&bin_dir, &proj, &home] {
                 fs::create_dir_all(d).expect("mkdir");
             }
-            for bin in ["pnpm", "corepack"] {
-                let path = bin_dir.join(bin);
-                fs::write(&path, "#!/bin/sh\nexit 0\n").expect("write bin");
-                fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod");
-            }
+            let pnpm_path = bin_dir.join("pnpm");
+            fs::write(&pnpm_path, "#!/bin/sh\nexit 0\n").expect("write pnpm");
+            fs::set_permissions(&pnpm_path, fs::Permissions::from_mode(0o755)).expect("chmod");
+            fs::write(
+                proj.join("mise.toml"),
+                format!("[env._]\npath = ['{}']\n", bin_dir.display()),
+            )
+            .expect("write mise.toml");
             temp_env::with_vars(
                 [
-                    ("PATH", Some(bin_dir.as_os_str())),
+                    ("PATH", Some(OsStr::new(""))),
                     ("HOME", Some(home.as_os_str())),
                 ],
                 || {
@@ -745,83 +778,50 @@ mod coverage_tests {
                         &proj,
                         &proj,
                     )
-                    .expect("pnpm --version exercises corepack check");
+                    .expect("pnpm from mise.toml PATH overlay succeeds with empty ambient PATH");
 
-                    // Missing yarn with corepack present passes the early corepack gate.
-                    assert!(
-                        execute_process_in(
-                            "yarn",
-                            &["--version".into()],
-                            &[],
-                            None,
-                            &proj,
-                            &proj,
-                            &proj,
-                        )
-                        .is_err()
-                    );
+                    let err = execute_process_in(
+                        "yarn",
+                        &["--version".into()],
+                        &[],
+                        None,
+                        &proj,
+                        &proj,
+                        &proj,
+                    )
+                    .expect_err("missing yarn fails via ensure_js_package_manager");
+                    assert!(err.to_string().contains("omg tool install yarn"));
                 },
             );
 
-            // Missing yarn with a managed Node version installed skips the corepack check.
-            let data_dir = sandbox.path().join("data");
-            let node_bin = data_dir.join("versions/node/22.0.0/bin");
-            fs::create_dir_all(&node_bin).expect("node bin");
-            fs::write(node_bin.join("node"), "#!/bin/sh\nexit 0\n").expect("node");
-            fs::set_permissions(node_bin.join("node"), fs::Permissions::from_mode(0o755))
-                .expect("chmod node");
-            temp_env::with_vars(
-                [
-                    ("PATH", Some(OsStr::new(""))),
-                    ("OMG_DATA_DIR", Some(data_dir.as_os_str())),
-                    ("OMG_NATIVE_TEST_DATA_DIR", Some(OsStr::new("1"))),
-                ],
-                || {
-                    assert!(
-                        execute_process_in(
-                            "yarn",
-                            &["--version".into()],
-                            &[],
-                            None,
-                            &proj,
-                            &proj,
-                            &proj,
-                        )
-                        .is_err()
-                    );
-                },
-            );
-            let mut reviewed_cmd = Command::new("/bin/sh");
-            reviewed_cmd.args(["-c", "exit 0"]);
-            run_reviewed_or_direct(
-                "pnpm",
-                &mut reviewed_cmd,
-                &proj,
-                &[],
-                |_, _, _, verify| {
-                    verify()?;
-                    Ok(true)
-                },
-                project_install::review,
+            // Cover run_task_in resolving tasks in the passed directory instead of process cwd.
+            let task_dir = sandbox.path().join("task-dir");
+            fs::create_dir_all(&task_dir).expect("task dir");
+            fs::write(
+                task_dir.join("mise.toml"),
+                "[tasks.ping]\nrun = \"printf ok > ran\"\n",
             )
-            .expect("reviewed project manager short-circuit returns Ok");
+            .expect("write task mise.toml");
+            run_task_in(&task_dir, "ping", &[]).expect("run_task_in runs task in target dir");
+            assert_eq!(fs::read_to_string(task_dir.join("ran")).expect("ran"), "ok");
 
+            // Cover Makefile fallback without parsing unrelated fallback manifests.
+            let fallback_dir = sandbox.path().join("fallback-dir");
+            fs::create_dir_all(&fallback_dir).expect("fallback dir");
+            fs::write(fallback_dir.join("Makefile"), "").expect("write Makefile");
+            let make_bin = bin_dir.join("make");
+            fs::write(&make_bin, "#!/bin/sh\nprintf \"%s\" \"$1\" > made\n").expect("write make");
+            fs::set_permissions(&make_bin, fs::Permissions::from_mode(0o755)).expect("chmod make");
+            temp_env::with_var("PATH", Some(bin_dir.as_os_str()), || {
+                run_task_in(&fallback_dir, "custom", &[]).expect("Makefile fallback succeeds");
+            });
+            assert_eq!(
+                fs::read_to_string(fallback_dir.join("made")).expect("made"),
+                "custom"
+            );
             ensure_js_manager_available("yarn", true, None)
                 .expect("managed node satisfies yarn availability");
             assert!(ensure_js_manager_available("yarn", false, Some("")).is_err());
-
-            // Cover ReviewedProject::report_changes deterministically without network or TTY.
-            let mut direct_cmd = Command::new("/bin/sh");
-            direct_cmd.args(["-c", "exit 0"]);
-            run_reviewed_or_direct(
-                "npm",
-                &mut direct_cmd,
-                &proj,
-                &[],
-                |_, _, _, _| Ok(false),
-                |_, _, _| Ok(Some(project_install::ReviewedProject::test_stub())),
-            )
-            .expect("direct reviewed project reports changes cleanly");
         }
 
         fs::write(
@@ -845,5 +845,11 @@ mod coverage_tests {
                     .contains("Interactive confirmation required")
             );
         });
+        let mut fake_pnpm = Command::new("pnpm");
+        run_project_manager_or_continue("pnpm", &mut fake_pnpm, root.path(), &[], |_, _, _, v| {
+            v()?;
+            Ok(true)
+        })
+        .expect("project manager dispatch invokes verify closure and returns early");
     }
 }

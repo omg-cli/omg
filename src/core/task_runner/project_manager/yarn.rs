@@ -195,7 +195,6 @@ fn build_plan(args: &[String], format: Format) -> Result<Plan> {
         // Git fetchers can prepare external projects during Yarn's fetch phase.
         // Node denies their subprocesses even when the fetch is not a lifecycle phase.
         env.push(("NODE_OPTIONS", NODE_NO_SUBPROCESSES));
-        env.push(("GIT_ALLOW_PROTOCOL", ""));
         if format == Format::Modern {
             // Yarn normally uses workers for archive conversion. Keep the
             // resolver within the permission-limited Node process.

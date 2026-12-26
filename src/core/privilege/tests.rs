@@ -1,3 +1,7 @@
+use super::*;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+
 #[test]
 fn direct_sudo_requires_a_maintenance_command() {
     use super::elevation::validate_native_maintenance;
@@ -22,6 +26,7 @@ fn direct_sudo_requires_a_maintenance_command() {
     for (program, args) in [
         ("apt-get", &["update"][..]),
         ("dnf", &["--comment=omg-test", "remove", "-y", "pkg"]),
+        ("dnf", &["--comment=omg-test", "clean", "packages"]),
         ("dnf", &["autoremove", "--assumeyes"]),
         ("dnf", &["clean", "packages"]),
         (
@@ -38,6 +43,37 @@ fn direct_sudo_requires_a_maintenance_command() {
             validate_native_maintenance(program, args).is_ok(),
             "{args:?}"
         );
+    }
+}
+
+#[test]
+fn strip_dnf_comment_prefix_matches_only_omg_comments() {
+    assert_eq!(
+        strip_dnf_comment_prefix(&["--comment=omg-123", "clean", "packages"]),
+        &["clean", "packages"]
+    );
+    assert_eq!(
+        strip_dnf_comment_prefix(&["clean", "packages"]),
+        &["clean", "packages"]
+    );
+    assert_eq!(
+        strip_dnf_comment_prefix(&["--comment=other", "clean", "packages"]),
+        &["--comment=other", "clean", "packages"]
+    );
+}
+
+#[test]
+fn security_confirmation_phrase_requires_explicit_acknowledgement() {
+    assert_eq!(
+        AdvisoryReviewKind::Advisory.confirmation_phrase(),
+        "proceed"
+    );
+    for kind in [
+        AdvisoryReviewKind::CriticalAdvisory,
+        AdvisoryReviewKind::AdvisoryWithUnknownCoverage,
+        AdvisoryReviewKind::CoverageUnknown,
+    ] {
+        assert_eq!(kind.confirmation_phrase(), "install-unsafe");
     }
 }
 
@@ -92,6 +128,10 @@ fn review_io_preserves_nonblocking_progress_closure_and_kernel_errors() {
         .find_map(|_| sender.write(&payload).err())
         .expect("the bounded real socket buffer must apply backpressure");
     assert_eq!(super::review_io_count(Err(pending)).unwrap(), None);
+    assert_eq!(
+        super::review_io_count(Err(std::io::Error::from(std::io::ErrorKind::Interrupted))).unwrap(),
+        None
+    );
     // Local write shutdown makes the kernel error independent of peer
     // closure timing and queued data.
     sender.shutdown(Shutdown::Write).unwrap();
@@ -279,13 +319,6 @@ fn install_snapshot_follows_global_flags_and_aliases() {
     }
 }
 
-use super::*;
-use std::os::unix::fs::PermissionsExt;
-
-fn run_isolated_sudo_test(name: &str) -> bool {
-    isolated_sudo_test_output(name).is_some()
-}
-
 fn isolated_sudo_test_output(name: &str) -> Option<std::process::Output> {
     const CHILD: &str = "OMG_ISOLATED_SUDO_TEST";
     let full_name = format!("core::privilege::tests::{name}");
@@ -330,11 +363,19 @@ fn fake_sudo(
     (directory, sudo, log)
 }
 
-struct YesFlagReset;
+struct YesFlagGuard(bool);
 
-impl Drop for YesFlagReset {
+impl YesFlagGuard {
+    fn set(value: bool) -> Self {
+        let previous = get_yes_flag();
+        set_yes_flag(value);
+        Self(previous)
+    }
+}
+
+impl Drop for YesFlagGuard {
     fn drop(&mut self) {
-        set_yes_flag(false);
+        set_yes_flag(self.0);
     }
 }
 
@@ -561,7 +602,7 @@ fn payload_command_transmits_elevation_via_argv_marker() {
         .iter()
         .position(|a| *a == ELEVATED_MARKER)
         .expect("elevation marker missing from sudo payload argv");
-    // Layout: sudo â€¦ --  <exe>  <MARKER>  <payload argsâ€¦>
+    // Layout: sudo ... --  <exe>  <MARKER>  <payload args...>
     assert_eq!(argv[marker_pos - 1], "/usr/bin/omg");
     assert_eq!(argv[marker_pos + 1], "fullupdate");
     assert_eq!(argv[marker_pos + 2], "--");
@@ -745,8 +786,12 @@ fn failed_program_reports_signal_termination_instead_of_a_generic_exit_code() {
 
 #[test]
 fn system_command_does_not_inherit_apt_config() {
-    const CHILD: &str = "OMG_APT_CONFIG_SCRUB_TEST_CHILD";
-    if std::env::var_os(CHILD).is_some() {
+    if crate::core::testing::run_isolated_test(
+        "core::privilege::tests::system_command_does_not_inherit_apt_config",
+    ) {
+        return;
+    }
+    temp_env::with_var("APT_CONFIG", Some("/untrusted/apt.conf"), || {
         assert!(std::env::var_os("APT_CONFIG").is_some());
         let output = super::system_command("printenv")
             .unwrap()
@@ -755,23 +800,7 @@ fn system_command_does_not_inherit_apt_config() {
             .unwrap();
         assert_eq!(output.status.code(), Some(1));
         assert!(output.stdout.is_empty());
-        return;
-    }
-    let result = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "core::privilege::tests::system_command_does_not_inherit_apt_config",
-            "--nocapture",
-        ])
-        .env(CHILD, "1")
-        .env("APT_CONFIG", "/untrusted/apt.conf")
-        .output()
-        .unwrap();
-    assert!(
-        result.status.success(),
-        "isolated environment regression failed: {}",
-        String::from_utf8_lossy(&result.stderr)
-    );
+    });
 }
 
 #[cfg(unix)]
@@ -846,11 +875,12 @@ fn system_command_does_not_pass_legacy_dnf_repository_variables() {
 
 #[tokio::test]
 async fn external_sudo_expired_credentials_fail_without_prompting() {
-    if run_isolated_sudo_test("external_sudo_expired_credentials_fail_without_prompting") {
+    if crate::core::testing::run_isolated_test(
+        "core::privilege::tests::external_sudo_expired_credentials_fail_without_prompting",
+    ) {
         return;
     }
-    set_yes_flag(true);
-    let _reset = YesFlagReset;
+    let _reset = YesFlagGuard::set(true);
     let (_directory, sudo, log) = fake_sudo(0, 0);
     let script = format!(
         "#!/bin/sh\n\
@@ -888,11 +918,12 @@ async fn external_sudo_expired_credentials_fail_without_prompting() {
 
 #[tokio::test]
 async fn external_sudo_failed_preflight_with_yes_never_authenticates() {
-    if run_isolated_sudo_test("external_sudo_failed_preflight_with_yes_never_authenticates") {
+    if crate::core::testing::run_isolated_test(
+        "core::privilege::tests::external_sudo_failed_preflight_with_yes_never_authenticates",
+    ) {
         return;
     }
-    set_yes_flag(true);
-    let _reset = YesFlagReset;
+    let _reset = YesFlagGuard::set(true);
     let (_directory, sudo, log) = fake_sudo(1, 0);
     let error = run_privileged_program_in(
         &sudo,
@@ -922,8 +953,7 @@ async fn external_sudo_authenticates_once_then_runs_one_payload() {
         assert!(String::from_utf8_lossy(&output.stdout).contains("native transaction output"));
         return;
     }
-    set_yes_flag(false);
-    let _reset = YesFlagReset;
+    let _reset = YesFlagGuard::set(false);
     let (directory, sudo, log) = fake_sudo(1, 0);
     let completed = directory.path().join("completed");
     let script = format!(
@@ -973,14 +1003,17 @@ async fn elevation_bails_in_dev_mode_instead_of_exiting() {
     // than terminating the process, so composite flows keep executing.
     // The injectable core guarantees no real sudo invocation occurs.
     let exe = std::env::current_exe().expect("current exe");
-    let result = sudo_payload_status_in(std::path::Path::new("sudo"), exe, true, &["sync"]).await;
+    let result =
+        sudo_payload_status_in(std::path::Path::new("sudo"), exe, true, &["sync"], false).await;
     let err = result.expect_err("dev-mode elevation must fail closed, not exit");
     assert!(err.to_string().contains("development mode"));
 }
 
 #[tokio::test]
 async fn cached_credentials_run_one_noninteractive_payload() {
-    if run_isolated_sudo_test("cached_credentials_run_one_noninteractive_payload") {
+    if crate::core::testing::run_isolated_test(
+        "core::privilege::tests::cached_credentials_run_one_noninteractive_payload",
+    ) {
         return;
     }
     let (_directory, sudo, log) = fake_sudo(0, 7);
@@ -989,6 +1022,7 @@ async fn cached_credentials_run_one_noninteractive_payload() {
         std::path::PathBuf::from("/usr/bin/omg"),
         false,
         &["sync"],
+        true,
     )
     .await
     .expect("fake sudo should execute");
@@ -1007,7 +1041,9 @@ async fn cached_credentials_run_one_noninteractive_payload() {
 
 #[tokio::test]
 async fn sudo_shaped_payload_stderr_does_not_authorize_retry() {
-    if run_isolated_sudo_test("sudo_shaped_payload_stderr_does_not_authorize_retry") {
+    if crate::core::testing::run_isolated_test(
+        "core::privilege::tests::sudo_shaped_payload_stderr_does_not_authorize_retry",
+    ) {
         return;
     }
     let (_directory, sudo, log) = fake_sudo(0, 1);
@@ -1024,6 +1060,7 @@ async fn sudo_shaped_payload_stderr_does_not_authorize_retry() {
         std::path::PathBuf::from("/proc/710/exe"),
         false,
         &["sync"],
+        true,
     )
     .await
     .expect("fake sudo executes");
@@ -1041,7 +1078,7 @@ async fn sudo_shaped_payload_stderr_does_not_authorize_retry() {
 
 #[test]
 fn privileged_program_dev_mode_rejection_is_actionable() {
-    let error = reject_privileged_program_in_dev_mode(true, "apt-get", &["update"])
+    let error = reject_in_dev_mode(true, "apt-get", &["update"])
         .expect_err("development mode must reject external elevation");
     let message = error.to_string();
     assert!(message.contains("development mode"));
@@ -1051,17 +1088,19 @@ fn privileged_program_dev_mode_rejection_is_actionable() {
 
 #[tokio::test]
 async fn failed_preflight_with_yes_never_runs_payload() {
-    if run_isolated_sudo_test("failed_preflight_with_yes_never_runs_payload") {
+    if crate::core::testing::run_isolated_test(
+        "core::privilege::tests::failed_preflight_with_yes_never_runs_payload",
+    ) {
         return;
     }
-    set_yes_flag(true);
-    let _reset = YesFlagReset;
+    let _reset = YesFlagGuard::set(true);
     let (_directory, sudo, log) = fake_sudo(1, 0);
     let error = sudo_payload_status_in(
         &sudo,
         std::path::PathBuf::from("/usr/bin/omg"),
         false,
         &["sync"],
+        true,
     )
     .await
     .expect_err("--yes must reject a password-requiring preflight");
@@ -1079,6 +1118,33 @@ async fn failed_preflight_with_yes_never_runs_payload() {
 }
 
 #[tokio::test]
+async fn failed_preflight_without_attended_terminal_never_runs_payload() {
+    if crate::core::testing::run_isolated_test(
+        "core::privilege::tests::failed_preflight_without_attended_terminal_never_runs_payload",
+    ) {
+        return;
+    }
+    let _reset = YesFlagGuard::set(false);
+    let (_directory, sudo, log) = fake_sudo(1, 0);
+    let error = sudo_payload_status_in(
+        &sudo,
+        std::path::PathBuf::from("/usr/bin/omg"),
+        false,
+        &["sync"],
+        false,
+    )
+    .await
+    .expect_err("unattended session must fail closed before spawning interactive sudo");
+
+    assert!(error.to_string().contains("no interactive terminal"));
+    assert_eq!(
+        std::fs::read_to_string(log).expect("read fake sudo log"),
+        "-n -v\n",
+        "failed preflight must not execute the payload"
+    );
+}
+
+#[tokio::test]
 async fn payload_spawn_failure_keeps_context_without_retry() {
     const TEST: &str = "core::privilege::tests::payload_spawn_failure_keeps_context_without_retry";
     if crate::core::testing::run_isolated_test(TEST)
@@ -1087,8 +1153,7 @@ async fn payload_spawn_failure_keeps_context_without_retry() {
         return;
     }
     assert!(!is_root(), "spawn fixture must be unprivileged");
-    set_yes_flag(false);
-    let _reset = YesFlagReset;
+    let _reset = YesFlagGuard::set(false);
     for (validation_exit, context) in [
         (1, "Failed to run with sudo privileges:"),
         (0, "Failed to elevate privileges:"),
@@ -1107,6 +1172,7 @@ async fn payload_spawn_failure_keeps_context_without_retry() {
                 std::path::PathBuf::from("/usr/bin/omg"),
                 false,
                 &["fullupdate"],
+                true,
             ),
         )
         .await
@@ -1179,6 +1245,7 @@ fn elevation_rejects_malformed_or_injected_arguments() -> std::io::Result<()> {
         vec!["omg", "install", "__omg_policy=deadbeef"],
         vec!["omg", "install", "__omg_policy=aaa", "__omg_policy=bbb"],
         vec!["omg", "install", ELEVATED_MARKER],
+        vec!["omg", "install", FLOW_PARENT_RECORDS, "ripgrep"],
     ] {
         let owned: Vec<String> = bad_args.into_iter().map(str::to_owned).collect();
         let error = validate_elevation_operation("install", &owned).unwrap_err();
@@ -1239,8 +1306,7 @@ fn root_controlled_program_path_rejects_untrusted_absolute_candidate() {
 
 #[test]
 fn dev_mode_and_dnf_autoremove_validation_cover_ok_branches() {
-    reject_privileged_program_in_dev_mode(false, "apt-get", &["update"])
-        .expect("non-dev mode allows elevation");
+    reject_in_dev_mode(false, "apt-get", &["update"]).expect("non-dev mode allows elevation");
     elevation::validate_native_maintenance(
         "dnf",
         &[
@@ -1270,36 +1336,20 @@ fn elevate_if_needed_and_system_checker_fail_closed_in_dev_mode() {
         elevate_if_needed_with_root(&install_args, false).expect_err("dev mode refuses elevation")
     });
     let message = err.to_string();
-    #[cfg(target_os = "linux")]
     assert!(message.contains("development mode"), "{message}");
-    #[cfg(not(target_os = "linux"))]
-    assert!(
-        message.contains("development mode")
-            || message.contains("writable by an unprivileged account")
-            || message.contains("Refusing untrusted system executable candidate"),
-        "{message}"
-    );
 }
 
 #[serial_test::serial]
 #[tokio::test]
 async fn elevate_if_needed_inside_runtime_and_sudo_error_paths() {
-    let _reset = YesFlagReset;
+    let _reset = YesFlagGuard::set(false);
     // Inside a tokio runtime, elevate_if_needed_with_root spawns a scoped thread.
     let err = temp_env::with_var("CARGO_PRIMARY_PACKAGE", Some("1"), || {
         elevate_if_needed_with_root(&["omg".to_owned(), "install".to_owned()], false)
             .expect_err("dev mode refuses elevation inside runtime")
     });
     let message = err.to_string();
-    #[cfg(target_os = "linux")]
     assert!(message.contains("development mode"), "{message}");
-    #[cfg(not(target_os = "linux"))]
-    assert!(
-        message.contains("development mode")
-            || message.contains("writable by an unprivileged account")
-            || message.contains("Refusing untrusted system executable candidate"),
-        "{message}"
-    );
 
     // run_privileged_program in dev mode bails immediately before touching sudo.
     let err = temp_env::with_var("CARGO_PRIMARY_PACKAGE", Some("1"), || {
@@ -1326,6 +1376,7 @@ async fn elevate_if_needed_inside_runtime_and_sudo_error_paths() {
         std::path::PathBuf::from("/usr/bin/omg"),
         false,
         &["fullupdate"],
+        false,
     )
     .await
     .expect_err("missing sudo in payload status must fail");
@@ -1352,5 +1403,82 @@ async fn elevate_if_needed_inside_runtime_and_sudo_error_paths() {
     assert!(
         elevation::check_privileged_child_status(std::process::ExitStatus::from_raw(1 << 8))
             .is_err()
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn run_privileged_program_with_unattended_preflight_failure_bails() {
+    if crate::core::testing::run_isolated_test(
+        "core::privilege::tests::run_privileged_program_with_unattended_preflight_failure_bails",
+    ) {
+        return;
+    }
+    let (dir, fake_sudo, _log) = fake_sudo(1, 0);
+    let fake_prog = dir.path().join("fake-apt");
+    let err = run_privileged_program_with(
+        false,
+        "apt-get",
+        &["update"],
+        |name| {
+            if name == "sudo" {
+                Ok(fake_sudo.clone())
+            } else {
+                Ok(fake_prog.clone())
+            }
+        },
+        false,
+    )
+    .await
+    .expect_err("unattended failing preflight must error");
+    assert!(err.to_string().contains("no interactive terminal"));
+}
+
+#[cfg(unix)]
+#[test]
+fn combine_privileged_program_result_propagates_command_and_audit_errors() {
+    use std::os::unix::process::ExitStatusExt;
+
+    let ok_status = std::process::ExitStatus::from_raw(0);
+    let err_status = std::process::ExitStatus::from_raw(2 << 8);
+
+    combine_privileged_program_result("apt-get", Ok(ok_status), Ok(())).expect("ok");
+    assert!(
+        combine_privileged_program_result(
+            "apt-get",
+            Ok(ok_status),
+            Err(anyhow::anyhow!("audit fail")),
+        )
+        .expect_err("audit failure on ok cmd")
+        .to_string()
+        .contains("audit persistence failed")
+    );
+    assert!(
+        combine_privileged_program_result(
+            "apt-get",
+            Ok(err_status),
+            Err(anyhow::anyhow!("audit fail")),
+        )
+        .expect_err("both cmd and audit failure")
+        .to_string()
+        .contains("audit persistence also failed")
+    );
+    assert!(
+        combine_privileged_program_result(
+            "apt-get",
+            Err(std::io::Error::other("spawn boom")),
+            Ok(()),
+        )
+        .expect_err("spawn error")
+        .to_string()
+        .contains("Failed to run apt-get under sudo")
+    );
+}
+
+#[test]
+fn sudo_preflight_timeout_error_has_timed_out_kind() {
+    assert_eq!(
+        sudo_preflight_timeout_error().kind(),
+        std::io::ErrorKind::TimedOut
     );
 }

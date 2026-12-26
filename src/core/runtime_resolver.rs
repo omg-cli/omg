@@ -108,6 +108,11 @@ mod tests {
     }
 
     #[test]
+    fn test_find_in_path_returns_none_for_nonexistent() {
+        assert!(find_in_path("this-binary-definitely-does-not-exist-12345").is_none());
+    }
+
+    #[test]
     fn nvm_depth_limit_counts_alias_files_only() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let aliases = directory.path().join("alias");
@@ -126,11 +131,6 @@ mod tests {
             Some(NvmAliasRejection::TooDeep)
         ));
         Ok(())
-    }
-
-    #[test]
-    fn test_find_in_path_returns_none_for_nonexistent() {
-        assert!(find_in_path("this-binary-definitely-does-not-exist-12345").is_none());
     }
 
     #[cfg(unix)]

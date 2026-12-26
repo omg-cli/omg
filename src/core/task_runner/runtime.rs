@@ -79,61 +79,59 @@ fn needs_runtime_install(
     }
 }
 
-fn ensure_python_runtime_with(
+fn ensure_managed_runtime<F>(
+    display_name: &str,
     version: &str,
+    installed: Result<Vec<String>>,
+    install_fut: F,
     confirm: impl FnOnce(&str) -> Result<bool>,
-) -> Result<String> {
+) -> Result<String>
+where
+    F: Future<Output = Result<()>> + Send,
+{
     let normalized = version.trim_start_matches('v').to_string();
-    let manager = crate::runtimes::PythonManager::new();
-    let installed = manager
-        .list_installed()
-        .context("Failed to list installed Python versions")?;
-    if needs_runtime_install("Python", &normalized, &installed, confirm)? {
-        run_async(manager.install(&normalized))?;
+    let installed =
+        installed.with_context(|| format!("Failed to list installed {display_name} versions"))?;
+    if needs_runtime_install(display_name, &normalized, &installed, confirm)? {
+        run_async(install_fut)?;
     }
     Ok(normalized)
 }
 
 pub(super) fn ensure_python_runtime(version: &str) -> Result<String> {
-    ensure_python_runtime_with(version, confirm_interactively)
-}
-
-fn ensure_go_runtime_with(
-    version: &str,
-    confirm: impl FnOnce(&str) -> Result<bool>,
-) -> Result<String> {
-    let normalized = version.trim_start_matches('v').to_string();
-    let manager = crate::runtimes::GoManager::new();
-    let installed = manager
-        .list_installed()
-        .context("Failed to list installed Go versions")?;
-    if needs_runtime_install("Go", &normalized, &installed, confirm)? {
-        run_async(manager.install(&normalized))?;
-    }
-    Ok(normalized)
+    let manager = crate::runtimes::PythonManager::new();
+    let normalized = version.trim_start_matches('v');
+    ensure_managed_runtime(
+        "Python",
+        version,
+        manager.list_installed(),
+        manager.install(normalized),
+        confirm_interactively,
+    )
 }
 
 pub(super) fn ensure_go_runtime(version: &str) -> Result<String> {
-    ensure_go_runtime_with(version, confirm_interactively)
-}
-
-fn ensure_ruby_runtime_with(
-    version: &str,
-    confirm: impl FnOnce(&str) -> Result<bool>,
-) -> Result<String> {
-    let normalized = version.trim_start_matches('v').to_string();
-    let manager = crate::runtimes::RubyManager::new();
-    let installed = manager
-        .list_installed()
-        .context("Failed to list installed Ruby versions")?;
-    if needs_runtime_install("Ruby", &normalized, &installed, confirm)? {
-        run_async(manager.install(&normalized))?;
-    }
-    Ok(normalized)
+    let manager = crate::runtimes::GoManager::new();
+    let normalized = version.trim_start_matches('v');
+    ensure_managed_runtime(
+        "Go",
+        version,
+        manager.list_installed(),
+        manager.install(normalized),
+        confirm_interactively,
+    )
 }
 
 pub(super) fn ensure_ruby_runtime(version: &str) -> Result<String> {
-    ensure_ruby_runtime_with(version, confirm_interactively)
+    let manager = crate::runtimes::RubyManager::new();
+    let normalized = version.trim_start_matches('v');
+    ensure_managed_runtime(
+        "Ruby",
+        version,
+        manager.list_installed(),
+        manager.install(normalized),
+        confirm_interactively,
+    )
 }
 
 fn java_version_installed(installed: &[String], feature: &str) -> bool {
@@ -162,30 +160,31 @@ fn java_needs_install(
     }
 }
 
-fn ensure_java_runtime_with(
-    version: &str,
-    installed_override: Option<&[String]>,
+fn ensure_java_runtime_with<F>(
+    feature: &str,
+    installed: Result<Vec<String>>,
+    install_fut: F,
     confirm: impl FnOnce(&str) -> Result<bool>,
-) -> Result<String> {
-    let manager = crate::runtimes::JavaManager::new();
-    let feature = crate::runtimes::java::java_feature_number(version.trim())?;
-    let owned_installed;
-    let installed = if let Some(list) = installed_override {
-        list
-    } else {
-        owned_installed = manager
-            .list_installed()
-            .context("Failed to list installed Java versions")?;
-        &owned_installed
-    };
-    if java_needs_install(&feature, installed, confirm)? {
-        run_async(manager.install(&feature))?;
+) -> Result<String>
+where
+    F: Future<Output = Result<()>> + Send,
+{
+    let installed = installed.context("Failed to list installed Java versions")?;
+    if java_needs_install(feature, &installed, confirm)? {
+        run_async(install_fut)?;
     }
-    Ok(feature)
+    Ok(feature.to_string())
 }
 
 pub(super) fn ensure_java_runtime(version: &str) -> Result<String> {
-    ensure_java_runtime_with(version, None, confirm_interactively)
+    let feature = crate::runtimes::java::java_feature_number(version.trim())?;
+    let manager = crate::runtimes::JavaManager::new();
+    ensure_java_runtime_with(
+        &feature,
+        manager.list_installed(),
+        manager.install(&feature),
+        confirm_interactively,
+    )
 }
 
 fn js_runtime_ready_or_confirm(
@@ -216,95 +215,105 @@ fn js_runtime_ready_or_confirm(
     }
 }
 
-fn ensure_node_runtime_with(
-    version: &str,
+struct JsRuntimeHooks<'a, M, L, FB, RF, IN, C> {
+    display_name: &'static str,
     system_ok: bool,
-    installed_override: Option<&[String]>,
-    confirm: impl FnOnce(&str) -> Result<bool>,
-) -> Result<String> {
+    manager: &'a M,
+    list_installed: L,
+    fallback_version: FB,
+    resolve_alias: RF,
+    install: IN,
+    confirm: C,
+}
+
+fn ensure_js_runtime<M, L, FB, RF, IN, C>(
+    version: &str,
+    hooks: JsRuntimeHooks<'_, M, L, FB, RF, IN, C>,
+) -> Result<String>
+where
+    L: FnOnce(&M) -> Result<Vec<String>>,
+    FB: FnOnce(&str) -> Result<Option<String>>,
+    RF: Future<Output = Result<String>> + Send,
+    IN: FnOnce(&M, &str) -> Result<()>,
+    C: FnOnce(&str) -> Result<bool>,
+{
     let normalized = version.trim_start_matches('v');
-    let node_manager = NodeManager::new();
-    let owned_installed;
-    let installed: &[String] = if let Some(list) = installed_override {
-        list
-    } else if system_ok {
-        &[]
+    let installed = if hooks.system_ok {
+        Vec::new()
     } else {
-        owned_installed = node_manager
-            .list_installed()
-            .context("Failed to list installed Node.js versions")?;
-        &owned_installed
+        (hooks.list_installed)(hooks.manager)
+            .with_context(|| format!("Failed to list installed {} versions", hooks.display_name))?
     };
-    let nvm_version = if system_ok
+    let fallback = if hooks.system_ok
         || installed
             .iter()
             .any(|installed_version| runtime_version_satisfies(installed_version, normalized))
     {
         None
     } else {
-        nvm_resolve_version(normalized)?
+        (hooks.fallback_version)(normalized)?
     };
     if let Some(ready) = js_runtime_ready_or_confirm(
-        "Node.js",
+        hooks.display_name,
         normalized,
-        system_ok,
-        installed,
-        nvm_version,
-        confirm,
+        hooks.system_ok,
+        &installed,
+        fallback,
+        hooks.confirm,
     )? {
         return Ok(ready);
     }
-    let resolved = run_async(node_manager.resolve_alias(normalized))?;
-    run_async(node_manager.install(&resolved))?;
+    let resolved = run_async(hooks.resolve_alias)?;
+    (hooks.install)(hooks.manager, &resolved)?;
     Ok(resolved)
+}
+
+fn install_node_version(manager: &NodeManager, version: &str) -> Result<()> {
+    run_async(manager.install(version))
+}
+
+fn install_bun_version(manager: &BunManager, version: &str) -> Result<()> {
+    run_async(manager.install(version))
+}
+
+#[expect(clippy::unnecessary_wraps)]
+fn no_js_fallback(_: &str) -> Result<Option<String>> {
+    Ok(None)
 }
 
 pub(super) fn ensure_node_runtime(version: &str) -> Result<String> {
     let normalized = version.trim_start_matches('v');
-    ensure_node_runtime_with(
+    let manager = NodeManager::new();
+    ensure_js_runtime(
         version,
-        system_runtime_satisfies("node", normalized),
-        None,
-        confirm_interactively,
+        JsRuntimeHooks {
+            display_name: "Node.js",
+            system_ok: system_runtime_satisfies("node", normalized),
+            manager: &manager,
+            list_installed: NodeManager::list_installed,
+            fallback_version: nvm_resolve_version,
+            resolve_alias: manager.resolve_alias(normalized),
+            install: install_node_version,
+            confirm: confirm_interactively,
+        },
     )
-}
-
-fn ensure_bun_runtime_with(
-    version: &str,
-    system_ok: bool,
-    installed_override: Option<&[String]>,
-    confirm: impl FnOnce(&str) -> Result<bool>,
-) -> Result<String> {
-    let normalized = version.trim_start_matches('v');
-    let bun_manager = BunManager::new();
-    let owned_installed;
-    let installed: &[String] = if let Some(list) = installed_override {
-        list
-    } else if system_ok {
-        &[]
-    } else {
-        owned_installed = bun_manager
-            .list_installed()
-            .context("Failed to list installed Bun versions")?;
-        &owned_installed
-    };
-    if let Some(ready) =
-        js_runtime_ready_or_confirm("Bun", normalized, system_ok, installed, None, confirm)?
-    {
-        return Ok(ready);
-    }
-    let resolved = run_async(bun_manager.resolve_alias(normalized))?;
-    run_async(bun_manager.install(&resolved))?;
-    Ok(resolved)
 }
 
 pub(super) fn ensure_bun_runtime(version: &str) -> Result<String> {
     let normalized = version.trim_start_matches('v');
-    ensure_bun_runtime_with(
+    let manager = BunManager::new();
+    ensure_js_runtime(
         version,
-        system_runtime_satisfies("bun", normalized),
-        None,
-        confirm_interactively,
+        JsRuntimeHooks {
+            display_name: "Bun",
+            system_ok: system_runtime_satisfies("bun", normalized),
+            manager: &manager,
+            list_installed: BunManager::list_installed,
+            fallback_version: no_js_fallback,
+            resolve_alias: manager.resolve_alias(normalized),
+            install: install_bun_version,
+            confirm: confirm_interactively,
+        },
     )
 }
 
@@ -312,6 +321,7 @@ pub(super) fn admitted_runtime_for_command(
     command: &Command,
     selected_paths: &[(String, PathBuf)],
     venv: Option<&Path>,
+    validated_venv_base: Option<&Path>,
 ) -> Result<
     Option<(
         PathBuf,
@@ -365,7 +375,10 @@ pub(super) fn admitted_runtime_for_command(
         && venv.join("bin").is_dir()
         && binary_dir == venv.join("bin").canonicalize()?
     {
-        let base = validate_venv_python(venv, selected)?;
+        let base = match validated_venv_base {
+            Some(base) => base.to_path_buf(),
+            None => validate_venv_python(venv, selected)?,
+        };
         let original = [name, "python3", "python"]
             .into_iter()
             .map(|name| base.join(name))
@@ -768,198 +781,230 @@ mod tests {
         assert!(err.to_string().contains("is missing"));
     }
 
-    fn run_unless_delegated(delegated: bool, f: impl FnOnce()) {
-        if !delegated {
-            f();
-        }
-    }
-
     #[test]
     #[serial_test::serial]
     fn ensure_runtime_helpers_cover_installed_install_cancel_and_missing_nvm_home() {
-        run_unless_delegated(true, || ());
-        let delegated = crate::core::testing::run_isolated_test(
-            "core::task_runner::runtime::tests::ensure_runtime_helpers_cover_installed_install_cancel_and_missing_nvm_home",
+        const NAME: &str = "core::task_runner::runtime::tests::ensure_runtime_helpers_cover_installed_install_cancel_and_missing_nvm_home";
+        (!crate::core::testing::run_isolated_test(NAME)).then(run_ensure_runtime_helpers_body);
+        // nvm_resolve_version_in(None, ...) returns Ok(None) deterministically.
+        assert!(
+            nvm_resolve_version_in(None, "20")
+                .expect("no nvm dir")
+                .is_none()
         );
-        run_unless_delegated(delegated, || {
-            let confirm_yes = |_: &str| Ok(true);
-            let confirm_no = |_: &str| Ok(false);
+    }
 
-            // Generic managed runtime helper: installed, confirmed, cancelled.
-            assert!(
-                !needs_runtime_install("Python", "3.12.0", &["3.12.0".into()], confirm_no)
-                    .expect("installed python")
-            );
-            assert!(
-                needs_runtime_install("Python", "3.12.0", &[], confirm_yes)
-                    .expect("confirmed python")
-            );
-            assert!(
-                needs_runtime_install("Python", "3.12.0", &[], confirm_no)
-                    .expect_err("cancelled python")
-                    .to_string()
-                    .contains("Python setup cancelled")
-            );
+    fn run_ensure_runtime_helpers_body() {
+        let confirm_yes = |_: &str| Ok(true);
+        let confirm_no = |_: &str| Ok(false);
+        let install_ok = |(): &(), _: &str| Ok(());
+        let list_empty = |(): &()| Ok(Vec::new());
+        let fallback_none = |_: &str| Ok(None);
 
-            // Java: installed, confirmed install, and cancelled.
-            assert!(!java_needs_install("21", &["21".into()], confirm_no).expect("installed java"));
-            assert!(java_needs_install("21", &[], confirm_yes).expect("confirmed java"));
-            assert!(
-                java_needs_install("21", &[], confirm_no)
-                    .expect_err("cancelled java")
-                    .to_string()
-                    .contains("Java setup cancelled")
-            );
+        // Generic managed runtime helper: installed, confirmed, cancelled.
+        assert_eq!(
+            ensure_managed_runtime(
+                "Python",
+                "v3.12.0",
+                Ok(vec!["3.12.0".into()]),
+                std::future::ready(Ok(())),
+                confirm_no,
+            )
+            .expect("installed python"),
+            "3.12.0"
+        );
+        assert_eq!(
+            ensure_managed_runtime(
+                "Go",
+                "1.23.0",
+                Ok(vec![]),
+                std::future::ready(Ok(())),
+                confirm_yes,
+            )
+            .expect("confirmed go"),
+            "1.23.0"
+        );
+        assert!(
+            ensure_managed_runtime(
+                "Ruby",
+                "3.3.0",
+                Ok(vec![]),
+                std::future::ready(Ok(())),
+                confirm_no,
+            )
+            .expect_err("cancelled ruby")
+            .to_string()
+            .contains("Ruby setup cancelled")
+        );
 
-            // Node/Bun shared helper: system_ok, installed, fallback, confirm install, cancel.
-            assert_eq!(
-                js_runtime_ready_or_confirm("Bun", "1.2.0", true, &[], None, confirm_no)
-                    .expect("system bun"),
-                Some("1.2.0".into())
-            );
-            assert_eq!(
-                js_runtime_ready_or_confirm(
-                    "Bun",
-                    "1.2.0",
-                    false,
-                    &["1.2.0".into()],
-                    None,
-                    confirm_no
-                )
-                .expect("installed bun"),
-                Some("1.2.0".into())
-            );
-            assert_eq!(
-                js_runtime_ready_or_confirm(
-                    "Node.js",
-                    "20.0.0",
-                    false,
-                    &[],
-                    Some("20.0.0".into()),
-                    confirm_no
-                )
-                .expect("nvm fallback"),
-                Some("20.0.0".into())
-            );
-            assert_eq!(
-                js_runtime_ready_or_confirm("Node.js", "20.0.0", false, &[], None, confirm_yes)
-                    .expect("confirmed node"),
-                None
-            );
-            assert!(
-                js_runtime_ready_or_confirm("Bun", "1.2.0", false, &[], None, confirm_no)
-                    .expect_err("cancelled bun")
-                    .to_string()
-                    .contains("Bun setup cancelled")
-            );
+        // Java: installed, confirmed install, and cancelled.
+        assert_eq!(
+            ensure_java_runtime_with(
+                "21",
+                Ok(vec!["21".into()]),
+                std::future::ready(Ok(())),
+                confirm_no,
+            )
+            .expect("installed java"),
+            "21"
+        );
+        assert_eq!(
+            ensure_java_runtime_with("21", Ok(vec![]), std::future::ready(Ok(())), confirm_yes)
+                .expect("confirmed java"),
+            "21"
+        );
+        assert!(
+            ensure_java_runtime_with("21", Ok(vec![]), std::future::ready(Ok(())), confirm_no)
+                .expect_err("cancelled java")
+                .to_string()
+                .contains("Java setup cancelled")
+        );
 
-            assert!(
-                confirm_interactively_with("Install now?", true, &console::Term::buffered_stderr())
-                    .is_err()
-            );
+        // Node/Bun shared helper: system_ok, installed, fallback, confirm install, cancel.
+        assert_eq!(
+            ensure_js_runtime(
+                "1.2.0",
+                JsRuntimeHooks {
+                    display_name: "Bun",
+                    system_ok: true,
+                    manager: &(),
+                    list_installed: list_empty,
+                    fallback_version: fallback_none,
+                    resolve_alias: std::future::ready(Ok("1.2.0".to_string())),
+                    install: install_ok,
+                    confirm: confirm_no,
+                },
+            )
+            .expect("system bun"),
+            "1.2.0"
+        );
+        assert_eq!(
+            ensure_js_runtime(
+                "1.2.0",
+                JsRuntimeHooks {
+                    display_name: "Bun",
+                    system_ok: false,
+                    manager: &(),
+                    list_installed: |(): &()| Ok(vec!["1.2.0".into()]),
+                    fallback_version: fallback_none,
+                    resolve_alias: std::future::ready(Ok("1.2.0".to_string())),
+                    install: install_ok,
+                    confirm: confirm_no,
+                },
+            )
+            .expect("installed bun"),
+            "1.2.0"
+        );
+        assert_eq!(
+            ensure_js_runtime(
+                "20.0.0",
+                JsRuntimeHooks {
+                    display_name: "Node.js",
+                    system_ok: false,
+                    manager: &(),
+                    list_installed: list_empty,
+                    fallback_version: |_: &str| Ok(Some("20.0.0".into())),
+                    resolve_alias: std::future::ready(Ok("20.0.0".to_string())),
+                    install: install_ok,
+                    confirm: confirm_no,
+                },
+            )
+            .expect("nvm fallback"),
+            "20.0.0"
+        );
+        assert_eq!(
+            ensure_js_runtime(
+                "20.0.0",
+                JsRuntimeHooks {
+                    display_name: "Node.js",
+                    system_ok: false,
+                    manager: &(),
+                    list_installed: list_empty,
+                    fallback_version: fallback_none,
+                    resolve_alias: std::future::ready(Ok("20.0.0".to_string())),
+                    install: install_ok,
+                    confirm: confirm_yes,
+                },
+            )
+            .expect("confirmed node"),
+            "20.0.0"
+        );
+        assert!(
+            ensure_js_runtime(
+                "1.2.0",
+                JsRuntimeHooks {
+                    display_name: "Bun",
+                    system_ok: false,
+                    manager: &(),
+                    list_installed: list_empty,
+                    fallback_version: fallback_none,
+                    resolve_alias: std::future::ready(Ok("1.2.0".to_string())),
+                    install: install_ok,
+                    confirm: confirm_no,
+                },
+            )
+            .expect_err("cancelled bun")
+            .to_string()
+            .contains("Bun setup cancelled")
+        );
 
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt as _;
-                let sandbox = TempDir::new().expect("runtime sandbox");
-                let data = sandbox.path().join("data");
-                let config = sandbox.path().join("config");
-                fs::create_dir_all(&config).expect("config dir");
-                for (rt, ver, bin_name, script) in [
-                    ("python", "3.12.0", "python3", "#!/bin/sh\nexit 0\n"),
-                    ("go", "1.23.0", "go", "#!/bin/sh\nexit 0\n"),
-                    ("ruby", "3.3.0", "ruby", "#!/bin/sh\nexit 0\n"),
-                    ("java", "21", "java", "#!/bin/sh\nexit 0\n"),
-                    ("node", "20.0.0", "node", "#!/bin/sh\necho v20.0.0\n"),
-                    ("bun", "1.2.0", "bun", "#!/bin/sh\necho 1.2.0\n"),
-                ] {
-                    let bin_dir = data.join("versions").join(rt).join(ver).join("bin");
-                    fs::create_dir_all(&bin_dir).expect("rt bin dir");
-                    let exe = bin_dir.join(bin_name);
-                    fs::write(&exe, script).expect("write rt bin");
-                    fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).expect("chmod");
-                    if rt == "bun" {
-                        let top_bun = data.join("versions/bun").join(ver).join("bun");
-                        fs::write(&top_bun, script).expect("write top bun");
-                        fs::set_permissions(&top_bun, fs::Permissions::from_mode(0o755))
-                            .expect("chmod top bun");
-                    }
+        assert!(
+            confirm_interactively_with("Install now?", true, &console::Term::buffered_stderr())
+                .is_err()
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let sandbox = TempDir::new().expect("runtime sandbox");
+            let data = sandbox.path().join("data");
+            let config = sandbox.path().join("config");
+            fs::create_dir_all(&config).expect("config dir");
+            for (rt, ver, bin_name, script) in [
+                ("python", "3.12.0", "python3", "#!/bin/sh\nexit 0\n"),
+                ("go", "1.23.0", "go", "#!/bin/sh\nexit 0\n"),
+                ("ruby", "3.3.0", "ruby", "#!/bin/sh\nexit 0\n"),
+                ("java", "21", "java", "#!/bin/sh\nexit 0\n"),
+                ("node", "20.0.0", "node", "#!/bin/sh\necho v20.0.0\n"),
+                ("bun", "1.2.0", "bun", "#!/bin/sh\necho 1.2.0\n"),
+            ] {
+                let bin_dir = data.join("versions").join(rt).join(ver).join("bin");
+                fs::create_dir_all(&bin_dir).expect("rt bin dir");
+                let exe = bin_dir.join(bin_name);
+                fs::write(&exe, script).expect("write rt bin");
+                fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).expect("chmod");
+                if rt == "bun" {
+                    let top_bun = data.join("versions/bun").join(ver).join("bun");
+                    fs::write(&top_bun, script).expect("write top bun");
+                    fs::set_permissions(&top_bun, fs::Permissions::from_mode(0o755))
+                        .expect("chmod top bun");
                 }
-                temp_env::with_vars(
-                    [
-                        ("OMG_DATA_DIR", Some(data.as_os_str())),
-                        ("OMG_CONFIG_DIR", Some(config.as_os_str())),
-                        ("OMG_NATIVE_TEST_DATA_DIR", Some(OsStr::new("1"))),
-                        ("OMG_TEST_MODE", Some(OsStr::new("1"))),
-                    ],
-                    || {
-                        assert!(ensure_python_runtime("3.99.99").is_err());
-                        assert_eq!(
-                            ensure_node_runtime_with("20.0.0", true, None, confirm_no)
-                                .expect("system node"),
-                            "20.0.0"
-                        );
-                        assert_eq!(
-                            ensure_bun_runtime_with("1.2.0", true, None, confirm_no)
-                                .expect("system bun"),
-                            "1.2.0"
-                        );
-                        for (rt, ver) in [("java", "21"), ("node", "20.0.0"), ("bun", "1.2.0")] {
-                            let ver_dir = data.join("versions").join(rt).join(ver);
-                            drop(
-                                crate::runtimes::security::fixture_prepare(
-                                    rt, ver, &ver_dir, &ver_dir,
-                                )
-                                .expect("fixture prepare"),
-                            );
-                        }
-                        // Already-installed fast paths hit Ok(normalized) / Ok(feature).
-                        assert_eq!(
-                            ensure_python_runtime_with("3.12.0", confirm_no).expect("python ok"),
-                            "3.12.0"
-                        );
-                        assert_eq!(
-                            ensure_go_runtime_with("1.23.0", confirm_no).expect("go ok"),
-                            "1.23.0"
-                        );
-                        assert_eq!(
-                            ensure_ruby_runtime_with("3.3.0", confirm_no).expect("ruby ok"),
-                            "3.3.0"
-                        );
-                        assert_eq!(
-                            ensure_java_runtime_with("21", Some(&["21".into()]), confirm_no)
-                                .expect("java already installed"),
-                            "21"
-                        );
-                        assert_eq!(
-                            ensure_java_runtime_with("21", Some(&[]), confirm_yes)
-                                .expect("java ok"),
-                            "21"
-                        );
-                        assert_eq!(
-                            ensure_node_runtime_with("20.0.0", false, Some(&[]), confirm_yes)
-                                .expect("node ok"),
-                            "20.0.0"
-                        );
-                        assert_eq!(
-                            ensure_bun_runtime_with("1.2.0", false, Some(&[]), confirm_yes)
-                                .expect("bun ok"),
-                            "1.2.0"
-                        );
-                        // Offline install rejection paths (invalid version fails before network).
-                        assert!(ensure_python_runtime_with("bad;ver", confirm_yes).is_err());
-                        assert!(ensure_go_runtime_with("bad;ver", confirm_yes).is_err());
-                        assert!(ensure_ruby_runtime_with("bad;ver", confirm_yes).is_err());
-                    },
-                );
             }
-
-            // nvm_resolve_version_in(None, ...) returns Ok(None) deterministically.
-            assert!(
-                nvm_resolve_version_in(None, "20")
-                    .expect("no nvm dir")
-                    .is_none()
+            temp_env::with_vars(
+                [
+                    ("OMG_DATA_DIR", Some(data.as_os_str())),
+                    ("OMG_CONFIG_DIR", Some(config.as_os_str())),
+                    ("OMG_NATIVE_TEST_DATA_DIR", Some(OsStr::new("1"))),
+                    ("OMG_TEST_MODE", Some(OsStr::new("1"))),
+                ],
+                || {
+                    assert!(ensure_python_runtime("3.99.99").is_err());
+                    assert_eq!(
+                        ensure_python_runtime("3.12.0").expect("python ok"),
+                        "3.12.0"
+                    );
+                    assert_eq!(ensure_go_runtime("1.23.0").expect("go ok"), "1.23.0");
+                    assert_eq!(ensure_ruby_runtime("3.3.0").expect("ruby ok"), "3.3.0");
+                    assert_eq!(ensure_java_runtime("21").expect("java ok"), "21");
+                    assert_eq!(ensure_node_runtime("20.0.0").expect("node ok"), "20.0.0");
+                    assert_eq!(ensure_bun_runtime("1.2.0").expect("bun ok"), "1.2.0");
+                },
             );
+        }
+
+        temp_env::with_var("OMG_TEST_MODE", Some("1"), || {
+            assert!(install_node_version(&NodeManager::new(), "../invalid").is_err());
+            assert!(install_bun_version(&BunManager::new(), "../invalid").is_err());
         });
     }
 }

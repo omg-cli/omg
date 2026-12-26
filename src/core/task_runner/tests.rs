@@ -462,6 +462,7 @@ pathlib.Path({}).write_text(sys.prefix + '|' + omg_local_venv_probe.VALUE)
                     &command,
                     &[("python".into(), bin.clone())],
                     Some(&venv),
+                    None,
                 )
                 .unwrap()
                 .unwrap();
@@ -879,7 +880,7 @@ fn task_executes_only_the_reviewed_virtualenv_base_with_or_without_a_project_pin
                 } else {
                     vec![]
                 };
-                let error = admitted_runtime_for_command(&command, &selected, Some(&venv))
+                let error = admitted_runtime_for_command(&command, &selected, Some(&venv), None)
                     .expect_err("same-byte external base alias cannot become a pinned kernel");
                 assert!(
                     format!("{error:#}").contains("escapes its reviewed runtime"),

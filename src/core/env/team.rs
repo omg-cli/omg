@@ -8,18 +8,25 @@ use std::path::{Path, PathBuf};
 use super::files::{self, Symlinks};
 use super::fingerprint::EnvironmentState;
 
-/// Check whether a team remote URL is an HTTPS gist.github.com URL.
+/// Check whether a team remote URL is an HTTPS gist.github.com URL with a Gist ID.
 ///
 /// Matches the strict validation in `src/cli/team.rs::validate_team_remote`:
-/// the URL must parse cleanly and its host must be exactly
-/// `gist.github.com` (https scheme). Substring checks would accept
-/// attacker-controlled URLs like `https://evil.com/gist.github.com`, and
-/// this remote becomes the trust source for team sync.
+/// the URL must parse cleanly, its host must be exactly `gist.github.com`
+/// (https scheme), and its path must include a non-empty Gist ID segment.
+/// Substring checks would accept attacker-controlled URLs like
+/// `https://evil.com/gist.github.com`, and this remote becomes the trust
+/// source for team sync.
 fn is_gist_remote(remote_url: &str) -> bool {
     let Ok(url) = reqwest::Url::parse(remote_url) else {
         return false;
     };
-    url.scheme() == "https" && url.host_str() == Some("gist.github.com")
+    url.scheme() == "https"
+        && url.host_str() == Some("gist.github.com")
+        && url
+            .path_segments()
+            .into_iter()
+            .flatten()
+            .any(|segment| !segment.is_empty())
 }
 
 /// Team configuration stored in `.omg/team.toml`
@@ -173,10 +180,14 @@ impl TeamWorkspace {
     }
 
     fn ensure_config_dir(&self) -> Result<()> {
-        Self::validate_config_dir(&self.root)?;
-        std::fs::create_dir_all(self.config_dir())
+        Self::ensure_config_dir_at(&self.root)
+    }
+
+    fn ensure_config_dir_at(root: &Path) -> Result<()> {
+        Self::validate_config_dir(root)?;
+        std::fs::create_dir_all(root.join(".omg"))
             .context("Failed to create team config directory")?;
-        Self::validate_config_dir(&self.root)
+        Self::validate_config_dir(root)
     }
 
     /// Get the team config directory
@@ -352,17 +363,31 @@ impl TeamWorkspace {
     /// Update local member status
     pub async fn update_status(&self) -> Result<TeamStatus> {
         let current_env = EnvironmentState::capture().await?;
-        self.persist_status(&current_env, LockUpdate::Keep)
+        let root = self.root.clone();
+        tokio::task::spawn_blocking(move || {
+            Self::persist_status_at(&root, &current_env, LockUpdate::Keep)
+        })
+        .await
+        .context("Team status persistence task failed")?
     }
 
+    #[cfg(test)]
     fn persist_status(
         &self,
         current_env: &EnvironmentState,
         lock_update: LockUpdate,
     ) -> Result<TeamStatus> {
+        Self::persist_status_at(&self.root, current_env, lock_update)
+    }
+
+    fn persist_status_at(
+        root: &Path,
+        current_env: &EnvironmentState,
+        lock_update: LockUpdate,
+    ) -> Result<TeamStatus> {
         // Serialize local lockfile publication and member updates. Read the
         // existing status before publishing either file.
-        let status_path = self.status_path();
+        let status_path = root.join(".omg").join("team-status.json");
         let status_lock_path = status_path.with_extension("lock");
         let mut options = std::fs::OpenOptions::new();
         options.create(true).read(true).write(true).truncate(false);
@@ -379,8 +404,8 @@ impl TeamWorkspace {
         })?;
         lock.lock().context("Failed to acquire team status lock")?;
 
-        let mut status = self.load_status()?;
-        let lock_path = self.root.join("omg.lock");
+        let mut status = Self::load_status_at(root)?;
+        let lock_path = root.join("omg.lock");
         let lock_hash = match lock_update {
             LockUpdate::Replace => current_env.hash.clone(),
             LockUpdate::Keep => current_lock_hash(&lock_path)?,
@@ -417,7 +442,7 @@ impl TeamWorkspace {
         status.lock_hash = lock_hash;
         status.updated_at = now;
 
-        self.ensure_config_dir()?;
+        Self::ensure_config_dir_at(root)?;
         let status_json = serde_json::to_vec_pretty(&status)?;
         files::ensure_size(status_json.len() as u64, "Team status", &status_path)?;
         if matches!(lock_update, LockUpdate::Replace) {
@@ -431,8 +456,12 @@ impl TeamWorkspace {
     /// Load member status and project the authoritative configuration from team.toml.
     /// Reading does not rewrite the persisted snapshot or change its update timestamp.
     pub fn load_status(&self) -> Result<TeamStatus> {
-        Self::validate_config_dir(&self.root)?;
-        let path = self.status_path();
+        Self::load_status_at(&self.root)
+    }
+
+    fn load_status_at(root: &Path) -> Result<TeamStatus> {
+        Self::validate_config_dir(root)?;
+        let path = root.join(".omg").join("team-status.json");
         let content = files::read_utf8(&path, "Team status", Symlinks::Refuse)?;
         let mut status: TeamStatus =
             serde_json::from_str(&content).context("Failed to parse team status")?;
@@ -443,7 +472,7 @@ impl TeamWorkspace {
                 status.format_version
             );
         }
-        let config = Self::load_config(&self.root)?;
+        let config = Self::load_config(root)?;
         anyhow::ensure!(
             status.config.team_id == config.team_id,
             "Team status belongs to a different team; refusing to reinterpret its member records"
@@ -456,13 +485,16 @@ impl TeamWorkspace {
     pub async fn push(&self) -> Result<()> {
         self.config.as_ref().context("Not a team workspace")?;
         let state = EnvironmentState::capture().await?;
-        let status = self.persist_status(&state, LockUpdate::Replace)?;
-
-        if status.config.auto_push && self.is_git_repo() {
-            self.git_commit_lock("Update omg.lock via team push")?;
-        }
-
-        Ok(())
+        let root = self.root.clone();
+        tokio::task::spawn_blocking(move || {
+            let status = Self::persist_status_at(&root, &state, LockUpdate::Replace)?;
+            if status.config.auto_push && root.join(".git").exists() {
+                Self::git_commit_lock_at(&root, "Update omg.lock via team push")?;
+            }
+            Ok(())
+        })
+        .await
+        .context("Team push task failed")?
     }
 
     /// Pull team lock and check for drift
@@ -498,6 +530,7 @@ impl TeamWorkspace {
     }
 
     /// Check if we're in a git repository
+    #[cfg(test)]
     fn is_git_repo(&self) -> bool {
         self.root.join(".git").exists()
     }
@@ -609,10 +642,15 @@ fi
     }
 
     /// Commit omg.lock to git
+    #[cfg(test)]
     fn git_commit_lock(&self, message: &str) -> Result<()> {
+        Self::git_commit_lock_at(&self.root, message)
+    }
+
+    fn git_commit_lock_at(root: &Path, message: &str) -> Result<()> {
         use std::process::Command;
 
-        let lock_path = self.root.join("omg.lock");
+        let lock_path = root.join("omg.lock");
         if !lock_path.exists() {
             return Ok(());
         }
@@ -632,7 +670,7 @@ fi
                 "-c",
                 "protocol.ext.allow=never",
             ])
-            .current_dir(&self.root);
+            .current_dir(root);
             Ok(cmd)
         };
 
@@ -1202,7 +1240,9 @@ mod tests {
     #[test]
     fn gist_remote_accepts_https_gist_host() {
         assert!(is_gist_remote("https://gist.github.com/user/abc123"));
-        assert!(is_gist_remote("https://gist.github.com/"));
+        assert!(is_gist_remote("https://gist.github.com/abc123"));
+        assert!(!is_gist_remote("https://gist.github.com/"));
+        assert!(!is_gist_remote("https://gist.github.com"));
     }
 
     #[test]

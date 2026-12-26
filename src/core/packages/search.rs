@@ -58,7 +58,7 @@ pub(crate) enum MatchTier {
 /// Language packs flood generic queries (`firefox` matches hundreds of
 /// `firefox-*-i18n-*`). They sort after real packages in every tier and
 /// collapse into one group row unless the query names them directly.
-fn is_langpack_lower(lower: &str) -> bool {
+pub(crate) fn is_langpack_lower(lower: &str) -> bool {
     lower.contains("-i18n-")
         || lower.ends_with("-i18n")
         || lower.ends_with("-l10n")
@@ -66,7 +66,7 @@ fn is_langpack_lower(lower: &str) -> bool {
         || lower.ends_with("-locale")
 }
 
-fn match_tier(query: &str, name: &str) -> MatchTier {
+pub(crate) fn match_tier(query: &str, name: &str) -> MatchTier {
     if name == query {
         return MatchTier::Exact;
     }

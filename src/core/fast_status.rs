@@ -4,7 +4,7 @@
 //! bypassing socket connection and IPC serialization overhead.
 
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::Path;
 
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
@@ -71,41 +71,30 @@ impl FastStatus {
         }
     }
 
-    /// Write status to file (atomic via temp file + rename)
+    /// Write status to file (atomic via temp file + rename, owner-only mode)
     pub fn write_to_file(&self, path: &Path) -> std::io::Result<()> {
-        // A unique temporary file per writer avoids two processes writing
-        // through a shared fixed ".tmp" name and renaming interleaved bytes.
-        let parent = path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
-
-        // Safe serialization using zerocopy - no unsafe needed
-        temporary.as_file_mut().write_all(self.as_bytes())?;
-        temporary.as_file_mut().sync_all()?;
-
-        // Atomic rename; keep the io::ErrorKind so callers matching on
-        // NotFound vs PermissionDenied still work, but name the target path
-        // in the message instead of silently pointing at the vanished temp
-        // file. https://docs.rs/tempfile/latest/tempfile/struct.NamedTempFile.html#method.persist
-        temporary.persist(path).map_err(|error| {
-            std::io::Error::new(
-                error.error.kind(),
-                format!(
-                    "failed to persist fast status to {}: {}",
-                    path.display(),
-                    error.error
-                ),
-            )
-        })?;
-        crate::core::safe_ops::sync_parent_directory_sync(path).map_err(|error| {
-            std::io::Error::other(format!(
-                "failed to sync fast status parent directory for {}: {error:#}",
-                path.display()
-            ))
-        })?;
-        Ok(())
+        crate::core::safe_ops::atomic_write_file_sync_private(path, self.as_bytes()).map_err(
+            |error| {
+                // Preserve the underlying io::ErrorKind so callers matching on
+                // NotFound vs PermissionDenied still work, while naming the
+                // target path in the message.
+                let kind = error
+                    .chain()
+                    .find_map(|cause| {
+                        cause
+                            .downcast_ref::<std::io::Error>()
+                            .map(std::io::Error::kind)
+                    })
+                    .unwrap_or(std::io::ErrorKind::Other);
+                std::io::Error::new(
+                    kind,
+                    format!(
+                        "failed to write fast status to {}: {error:#}",
+                        path.display()
+                    ),
+                )
+            },
+        )
     }
 
     /// Read status from file (sub-millisecond)
@@ -200,6 +189,29 @@ mod tests {
         assert_eq!(read.updates_available, 5);
         assert_eq!(read.magic, MAGIC);
         assert_eq!(read.version, VERSION);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_to_file_enforces_private_mode_and_preserves_error_kind() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("status.bin");
+        std::fs::write(&path, b"stale").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        FastStatus::new(10, 5, 0, 1).write_to_file(&path).unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o7777,
+            0o600
+        );
+
+        let err = FastStatus::new(10, 5, 0, 1)
+            .write_to_file(Path::new(""))
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::Other);
+        assert!(err.to_string().contains("failed to write fast status"));
     }
 
     #[test]

@@ -168,30 +168,35 @@ pub(crate) fn resolve_invoking_user<'a>(
 /// account database gives ownership checks and audit records one consistent
 /// identity source.
 pub fn invoking_uid() -> anyhow::Result<u32> {
-    use anyhow::Context;
+    #[cfg(unix)]
+    {
+        use anyhow::Context;
 
-    let effective_uid = rustix::process::geteuid().as_raw();
-    if effective_uid != 0 {
-        return Ok(effective_uid);
-    }
-    let read_env = |name: &str| -> anyhow::Result<Option<String>> {
-        match std::env::var_os(name) {
-            None => Ok(None),
-            Some(value) => value
-                .into_string()
-                .map(Some)
-                .map_err(|_| anyhow::anyhow!("{name} is not valid UTF-8")),
+        let effective_uid = rustix::process::geteuid().as_raw();
+        if effective_uid != 0 {
+            return Ok(effective_uid);
         }
-    };
-    let sudo_user = read_env("SUDO_USER")?;
-    let doas_user = read_env("DOAS_USER")?;
-    let Some(user) = resolve_invoking_user(sudo_user.as_deref(), doas_user.as_deref())? else {
-        return Ok(0);
-    };
-    let account = nix::unistd::User::from_name(user)
-        .with_context(|| format!("Failed to resolve invoking account '{user}'"))?
-        .with_context(|| format!("Invoking account '{user}' does not exist"))?;
-    Ok(account.uid.as_raw())
+        let read_env = |name: &str| -> anyhow::Result<Option<String>> {
+            match std::env::var_os(name) {
+                None => Ok(None),
+                Some(value) => value
+                    .into_string()
+                    .map(Some)
+                    .map_err(|_| anyhow::anyhow!("{name} is not valid UTF-8")),
+            }
+        };
+        let sudo_user = read_env("SUDO_USER")?;
+        let doas_user = read_env("DOAS_USER")?;
+        let Some(user) = resolve_invoking_user(sudo_user.as_deref(), doas_user.as_deref())? else {
+            return Ok(0);
+        };
+        let account = nix::unistd::User::from_name(user)
+            .with_context(|| format!("Failed to resolve invoking account '{user}'"))?
+            .with_context(|| format!("Invoking account '{user}' does not exist"))?;
+        Ok(account.uid.as_raw())
+    }
+    #[cfg(not(unix))]
+    anyhow::bail!("Privilege elevation is unsupported on this platform")
 }
 
 #[cfg(target_os = "linux")]
@@ -278,9 +283,19 @@ pub(super) fn elevation_executable() -> anyhow::Result<PathBuf> {
     trusted_executable_path(&std::env::current_exe()?)
 }
 
-pub(super) fn reject_privileged_program_in_dev_mode(
+const NON_INTERACTIVE_PASSWORD_ERROR: &str = "\
+Privilege elevation requires a password but no interactive terminal is available.\n\
+\n\
+Run 'omg doctor --turbo' interactively to prime sudo credentials,\n\
+and use your administrator-approved sudo policy for automation.";
+
+fn is_dev_mode() -> bool {
+    crate::core::paths::test_mode() || std::env::var("CARGO_PRIMARY_PACKAGE").is_ok()
+}
+
+pub(super) fn reject_in_dev_mode(
     dev_mode: bool,
-    program: &str,
+    program: impl std::fmt::Display,
     args: &[&str],
 ) -> anyhow::Result<()> {
     anyhow::ensure!(
@@ -294,7 +309,7 @@ pub(super) fn reject_privileged_program_in_dev_mode(
     Ok(())
 }
 
-fn sudo_preflight_timeout_error() -> std::io::Error {
+pub(super) fn sudo_preflight_timeout_error() -> std::io::Error {
     std::io::Error::new(
         std::io::ErrorKind::TimedOut,
         "sudo preflight timed out after 10s",
@@ -316,39 +331,53 @@ async fn sudo_preflight_status(sudo_program: &Path) -> std::io::Result<std::proc
         .map_err(|_| sudo_preflight_timeout_error())?
 }
 
+async fn preflight_sudo(sudo_program: &Path) -> anyhow::Result<bool> {
+    match sudo_preflight_status(sudo_program).await {
+        Ok(status) if status.success() => Ok(true),
+        Ok(_) => Ok(false),
+        Err(e) => Err(anyhow::anyhow!(
+            "Failed to run sudo for privilege elevation: {e}\n\
+             \n\
+             Run 'omg doctor --turbo' interactively to prime sudo credentials,\n\
+             and use your administrator-approved sudo policy for automation."
+        )),
+    }
+}
+
+pub(super) fn strip_dnf_comment_prefix<'s, 'a>(args: &'s [&'a str]) -> &'s [&'a str] {
+    match args {
+        [comment, rest @ ..] if comment.starts_with("--comment=omg-") => rest,
+        _ => args,
+    }
+}
+
 // Direct sudo has no prepared transaction to review. Admit only the maintenance
 // forms emitted by our adapters, even when no explicit policy is configured.
 pub(super) fn validate_native_maintenance(program: &str, args: &[&str]) -> anyhow::Result<()> {
     let allowed = match (program, args) {
         ("apt-get", ["update"]) => true,
-        ("dnf", args) => {
-            let args = match args {
-                [comment, rest @ ..] if comment.starts_with("--comment=omg-") => rest,
-                _ => args,
-            };
-            match args {
-                ["remove", "-y", packages @ ..] => {
-                    !packages.is_empty()
-                        && packages
-                            .iter()
-                            .all(|name| !name.is_empty() && !name.starts_with('-'))
-                }
-                ["clean", "packages"]
-                | [
-                    "--refresh",
-                    "--setopt=*.skip_if_unavailable=false",
-                    "makecache",
-                    "-y",
-                ]
-                | ["autoremove", "--assumeyes"]
-                | [
-                    "autoremove",
-                    "--setopt=assumeyes=false",
-                    "--setopt=defaultyes=false",
-                ] => true,
-                _ => false,
+        ("dnf", args) => match strip_dnf_comment_prefix(args) {
+            ["remove", "-y", packages @ ..] => {
+                !packages.is_empty()
+                    && packages
+                        .iter()
+                        .all(|name| !name.is_empty() && !name.starts_with('-'))
             }
-        }
+            ["clean", "packages"]
+            | [
+                "--refresh",
+                "--setopt=*.skip_if_unavailable=false",
+                "makecache",
+                "-y",
+            ]
+            | ["autoremove", "--assumeyes"]
+            | [
+                "autoremove",
+                "--setopt=assumeyes=false",
+                "--setopt=defaultyes=false",
+            ] => true,
+            _ => false,
+        },
         _ => false,
     };
     anyhow::ensure!(
@@ -371,7 +400,7 @@ pub(super) fn validate_native_maintenance(program: &str, args: &[&str]) -> anyho
 /// non-interactive session, or a nonzero child status, is returned as an error.
 pub async fn run_privileged_program(program: &str, args: &[&str]) -> anyhow::Result<()> {
     run_privileged_program_with(
-        crate::core::paths::test_mode() || std::env::var("CARGO_PRIMARY_PACKAGE").is_ok(),
+        is_dev_mode(),
         program,
         args,
         root_controlled_program_path,
@@ -380,7 +409,7 @@ pub async fn run_privileged_program(program: &str, args: &[&str]) -> anyhow::Res
     .await
 }
 
-async fn run_privileged_program_with(
+pub(super) async fn run_privileged_program_with(
     dev_mode: bool,
     program: &str,
     args: &[&str],
@@ -388,7 +417,7 @@ async fn run_privileged_program_with(
     attended: bool,
 ) -> anyhow::Result<()> {
     // Detect dev/test mode — identical contract to run_self_sudo.
-    reject_privileged_program_in_dev_mode(dev_mode, program, args)?;
+    reject_in_dev_mode(dev_mode, program, args)?;
 
     validate_native_maintenance(program, args)?;
     let program_path = resolve(program)?;
@@ -405,27 +434,11 @@ pub(super) async fn run_privileged_program_in(
 ) -> anyhow::Result<()> {
     // Pre-flight: validate/refresh credentials WITHOUT running the payload,
     // so a password requirement is detected before any partial work.
-    let authenticated = match sudo_preflight_status(sudo_program).await {
-        Ok(status) if status.success() => true,
-        Ok(_) => false,
-        Err(e) => {
-            return Err(anyhow::anyhow!(
-                "Failed to run sudo for privilege elevation: {e}\n\
-                 \n\
-                 Run 'omg doctor --turbo' interactively to prime sudo credentials,\n\
-                 and use your administrator-approved sudo policy for automation."
-            ));
-        }
-    };
+    let authenticated = preflight_sudo(sudo_program).await?;
 
     if !authenticated {
         if get_yes_flag() || !attended {
-            anyhow::bail!(
-                "Privilege elevation requires a password but no interactive terminal is available.\n\
-                 \n\
-                 Run 'omg doctor --turbo' interactively to prime sudo credentials,\n\
-                 and use your administrator-approved sudo policy for automation."
-            );
+            anyhow::bail!("{NON_INTERACTIVE_PASSWORD_ERROR}");
         }
         // One interactive authentication prompt with inherited stdio.
         let mut auth_cmd = tokio::process::Command::new(sudo_program);
@@ -459,7 +472,7 @@ pub(super) async fn run_privileged_program_in(
         .stderr(std::process::Stdio::inherit());
     #[cfg(feature = "fedora")]
     let status = if program == "dnf" {
-        let cache_cleanup = args == ["clean", "packages"];
+        let cache_cleanup = strip_dnf_comment_prefix(args) == ["clean", "packages"];
         tokio::task::spawn_blocking(move || {
             crate::package_managers::DnfPackageManager::run_native_command(
                 elevated.into_std(),
@@ -484,7 +497,7 @@ pub(super) async fn run_privileged_program_in(
     combine_privileged_program_result(program, status, audit_result)
 }
 
-fn combine_privileged_program_result(
+pub(super) fn combine_privileged_program_result(
     program: &str,
     status: std::io::Result<std::process::ExitStatus>,
     audit_result: anyhow::Result<()>,
@@ -546,13 +559,8 @@ fn strip_parent_records_marker<T: AsRef<str>>(args: &[T]) -> (&[T], bool) {
 /// Build a scrubbed sudo command that re-executes the current binary.
 /// Authenticated elevation and history ownership travel as positional markers.
 ///
-/// CRITICAL: Remove CARGO_* environment variables to prevent the elevated
-/// process from writing to the user's target directory as root (causing
-/// permission errors).
-///
-/// SECURITY: Also remove dangerous environment variables that could be used
-/// to hijack library loading or script execution in an elevated context.
-/// Askpass variables are removed to force the terminal-based prompt.
+/// The child environment is reset via [`scrub_std_env`]'s strict minimal
+/// allowlist (`PATH`, plus validated `TERM`, `LANG`, and `LC_ALL`).
 pub(super) fn payload_command(
     sudo_program: &Path,
     exe: &Path,
@@ -565,12 +573,6 @@ pub(super) fn payload_command(
         // -n fails immediately if a password would be required
         command.arg("-n");
     }
-    command
-        // Elevation is transmitted via an ARGV MARKER, not the environment:
-        // sudo's default env_reset strips OMG_ELEVATED from the child, which
-        // made every fast-elevated path dead code. The child strips this
-        // marker and sets OMG_ELEVATED itself before any dispatch.
-        .env("OMG_ELEVATED", "1");
     scrub_privileged_env(&mut command);
     command
         .stdin(std::process::Stdio::inherit())
@@ -632,14 +634,19 @@ pub(crate) fn native_omarchy_command(
 /// step still runs. Only whole-process re-exec points should use
 /// [`run_self_sudo`], which exits to mimic exec() semantics.
 pub(super) async fn sudo_payload_status(args: &[&str]) -> anyhow::Result<std::process::ExitStatus> {
-    let exe = elevation_executable()?;
+    let policy = crate::core::security::policy::policy_handoff()?;
+    let dev_mode = is_dev_mode();
+    if dev_mode {
+        let mut dev_args = args.to_vec();
+        if let Some(policy) = &policy {
+            dev_args.insert(0, policy);
+        }
+        reject_in_dev_mode(true, "omg", &dev_args)?;
+    }
 
-    // Detect if we're running in development/test mode.
-    let is_test_mode =
-        crate::core::paths::test_mode() || std::env::var("CARGO_PRIMARY_PACKAGE").is_ok();
+    let exe = elevation_executable()?;
     let owned_args = args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
     let pinned = snapshot_install_inputs(&owned_args)?;
-    let policy = crate::core::security::policy::policy_handoff()?;
     let mut args: Vec<_> = pinned
         .as_ref()
         .map_or(owned_args.as_slice(), |inputs| inputs.targets.as_slice())
@@ -652,8 +659,9 @@ pub(super) async fn sudo_payload_status(args: &[&str]) -> anyhow::Result<std::pr
     sudo_payload_status_in(
         &root_controlled_program_path("sudo")?,
         exe,
-        is_test_mode,
+        dev_mode,
         &args,
+        console::user_attended(),
     )
     .await
 }
@@ -706,18 +714,9 @@ pub(super) async fn sudo_payload_status_in(
     exe: PathBuf,
     dev_mode: bool,
     args: &[&str],
+    attended: bool,
 ) -> anyhow::Result<std::process::ExitStatus> {
-    if dev_mode {
-        anyhow::bail!(
-            "Privilege elevation not supported in development mode.\n\
-             \n\
-             Options:\n\
-             • Prime sudo credentials: omg doctor --turbo\n\
-             • Run directly with sudo: sudo {} {:?}",
-            exe.display(),
-            args
-        );
-    }
+    reject_in_dev_mode(dev_mode, exe.display(), args)?;
 
     // Check if --yes flag is set for non-interactive mode
     let yes_flag = get_yes_flag();
@@ -728,18 +727,7 @@ pub(super) async fn sudo_payload_status_in(
     // required" and the entire privileged operation was silently re-executed,
     // repeating its side effects. The validation only refreshes the sudo
     // timestamp; it never runs the payload.
-    let authenticated = match sudo_preflight_status(sudo_program).await {
-        Ok(status) if status.success() => true,
-        Ok(_) => false,
-        Err(e) => {
-            return Err(anyhow::anyhow!(
-                "Failed to run sudo for privilege elevation: {e}\n\
-                 \n\
-                 Run 'omg doctor --turbo' interactively to prime sudo credentials,\n\
-                 and use your administrator-approved sudo policy for automation."
-            ));
-        }
-    };
+    let authenticated = preflight_sudo(sudo_program).await?;
 
     if !authenticated {
         // sudo cannot authenticate non-interactively: a password is needed.
@@ -755,6 +743,9 @@ pub(super) async fn sudo_payload_status_in(
                 user = whoami::username().unwrap_or_else(|_| "username".to_string()),
                 exe = exe.display()
             ));
+        }
+        if !attended {
+            anyhow::bail!("{NON_INTERACTIVE_PASSWORD_ERROR}");
         }
 
         // Interactive sudo WITHOUT timeout. IMPORTANT: stdin/stdout/stderr are
@@ -831,84 +822,4 @@ pub(crate) async fn run_privileged_dnf(args: &[String]) -> anyhow::Result<()> {
     payload.extend(args.iter().map(String::as_str));
     payload.push(FLOW_PARENT_RECORDS);
     run_privileged_child(&payload).await
-}
-
-#[cfg(all(test, unix))]
-mod elevation_coverage_tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn run_privileged_program_with_and_combine_result_cover_error_branches() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let fake_sudo = dir.path().join("fake-sudo");
-        std::fs::write(&fake_sudo, "#!/bin/sh\nexit 1\n").expect("write fake sudo");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            std::fs::set_permissions(&fake_sudo, std::fs::Permissions::from_mode(0o755))
-                .expect("chmod fake sudo");
-        }
-        let fake_prog = dir.path().join("fake-apt");
-        let err = run_privileged_program_with(
-            false,
-            "apt-get",
-            &["update"],
-            |name| {
-                if name == "sudo" {
-                    Ok(fake_sudo.clone())
-                } else {
-                    Ok(fake_prog.clone())
-                }
-            },
-            false,
-        )
-        .await
-        .expect_err("unattended failing preflight must error");
-        assert!(err.to_string().contains("no interactive terminal"));
-
-        let ok_status = std::process::Command::new("/bin/sh")
-            .args(["-c", "exit 0"])
-            .status()
-            .expect("ok status");
-        let err_status = std::process::Command::new("/bin/sh")
-            .args(["-c", "exit 2"])
-            .status()
-            .expect("err status");
-
-        combine_privileged_program_result("apt-get", Ok(ok_status), Ok(())).expect("ok");
-        assert!(
-            combine_privileged_program_result(
-                "apt-get",
-                Ok(ok_status),
-                Err(anyhow::anyhow!("audit fail")),
-            )
-            .expect_err("audit failure on ok cmd")
-            .to_string()
-            .contains("audit persistence failed")
-        );
-        assert!(
-            combine_privileged_program_result(
-                "apt-get",
-                Ok(err_status),
-                Err(anyhow::anyhow!("audit fail")),
-            )
-            .expect_err("both cmd and audit failure")
-            .to_string()
-            .contains("audit persistence also failed")
-        );
-        assert!(
-            combine_privileged_program_result(
-                "apt-get",
-                Err(std::io::Error::other("spawn boom")),
-                Ok(()),
-            )
-            .expect_err("spawn error")
-            .to_string()
-            .contains("Failed to run apt-get under sudo")
-        );
-        assert_eq!(
-            sudo_preflight_timeout_error().kind(),
-            std::io::ErrorKind::TimedOut
-        );
-    }
 }
