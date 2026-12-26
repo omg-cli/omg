@@ -100,14 +100,16 @@ fn verify_policy_metadata_for_root(
 ) -> io::Result<()> {
     use std::os::unix::fs::MetadataExt as _;
 
-    let perm_denied = |msg: String| io::Error::new(io::ErrorKind::PermissionDenied, msg);
     if !is_trusted_policy_owner_and_mode(file_metadata.uid(), file_metadata.mode(), expected_uid) {
-        return Err(perm_denied(format!(
-            "Security policy has untrusted ownership or permissions: {}",
-            path.display()
-        )));
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "Security policy has untrusted ownership or permissions: {}",
+                path.display()
+            ),
+        ));
     }
-    verify_policy_ancestors_for_root(path, expected_uid)
+    Ok(())
 }
 
 fn read_policy_file_with(
@@ -203,8 +205,6 @@ pub enum PolicyError {
         name: String,
         minimum: SecurityGrade,
     },
-    #[error("Package '{name}' has unknown advisory coverage: {reason}")]
-    UnknownCoverage { name: String, reason: String },
     #[error("FreshSnapshot requires the private native prepared admission owner")]
     PreparedAdmissionRequired,
 }
@@ -324,22 +324,15 @@ fn decode_inherited_policy(argument: &str) -> anyhow::Result<SecurityPolicy> {
     Ok(policy)
 }
 
-fn inherit_policy_into(
-    slot: &std::sync::OnceLock<SecurityPolicy>,
-    argument: &str,
-) -> anyhow::Result<()> {
-    let policy = decode_inherited_policy(argument)?;
-    slot.set(policy)
-        .map_err(|_| anyhow::anyhow!("Duplicate inherited policy"))
-}
-
 fn inherit_policy_with(
     is_root: bool,
     slot: &std::sync::OnceLock<SecurityPolicy>,
     argument: &str,
 ) -> anyhow::Result<()> {
     anyhow::ensure!(is_root, "Only an elevated child can inherit policy");
-    inherit_policy_into(slot, argument)
+    let policy = decode_inherited_policy(argument)?;
+    slot.set(policy)
+        .map_err(|_| anyhow::anyhow!("Duplicate inherited policy"))
 }
 
 pub fn inherit_policy(argument: &str) -> anyhow::Result<()> {
@@ -389,12 +382,8 @@ fn explicit_policy_exists_in(
     )
 }
 
-fn explicit_policy_exists_with(slot: &std::sync::OnceLock<SecurityPolicy>) -> bool {
-    explicit_policy_exists_in(slot, paths::trusted_config_dir())
-}
-
 pub fn explicit_policy_exists() -> bool {
-    explicit_policy_exists_with(&INHERITED_POLICY)
+    explicit_policy_exists_in(&INHERITED_POLICY, paths::trusted_config_dir())
 }
 
 pub fn policy_handoff() -> anyhow::Result<Option<String>> {
@@ -459,7 +448,7 @@ impl SecurityPolicy {
     /// Load from default location (~/.config/omg/policy.toml).
     /// A missing file uses the built-in default; a corrupt or unreadable file fails closed.
     pub fn load_default() -> Result<Self, PolicyError> {
-        Self::load_default_with(&INHERITED_POLICY)
+        Self::load_default_in(&INHERITED_POLICY, paths::trusted_config_dir())
     }
 
     fn load_default_in(
@@ -474,10 +463,6 @@ impl SecurityPolicy {
             source: io::Error::new(io::ErrorKind::PermissionDenied, err.to_string()),
         })?;
         Self::load_optional(config_dir.join("policy.toml"))
-    }
-
-    fn load_default_with(slot: &std::sync::OnceLock<Self>) -> Result<Self, PolicyError> {
-        Self::load_default_in(slot, paths::trusted_config_dir())
     }
 
     pub(crate) fn load_current() -> anyhow::Result<Self> {
@@ -727,9 +712,13 @@ mod mod_coverage_tests {
         assert!(inherit_policy_with(false, &slot, &encoded).is_err());
         inherit_policy_with(true, &slot, &encoded).expect("first inherit succeeds");
         assert!(inherit_policy_with(true, &slot, &encoded).is_err());
-        assert!(explicit_policy_exists_with(&slot));
+        assert!(explicit_policy_exists_in(
+            &slot,
+            paths::trusted_config_dir()
+        ));
         assert_eq!(
-            SecurityPolicy::load_default_with(&slot).expect("load inherited"),
+            SecurityPolicy::load_default_in(&slot, paths::trusted_config_dir())
+                .expect("load inherited"),
             trusted
         );
 
@@ -793,22 +782,20 @@ mod mod_coverage_tests {
 
         // World-writable parent directory fails.
         fs::set_permissions(&sub, fs::Permissions::from_mode(0o777)).expect("chmod dir 777");
-        let ok_meta = fs::metadata(&policy_path).expect("ok meta");
-        assert!(verify_policy_metadata_for_root(&policy_path, &ok_meta, owner_uid).is_err());
+        assert!(verify_policy_ancestors_for_root(&policy_path, owner_uid).is_err());
         fs::set_permissions(&sub, fs::Permissions::from_mode(0o700)).expect("restore dir 700");
 
         // Symlink ancestor directory fails.
         let link_dir = dir.path().join("link-cfg");
         std::os::unix::fs::symlink(&sub, &link_dir).expect("symlink dir");
         assert!(
-            verify_policy_metadata_for_root(&link_dir.join("policy.toml"), &ok_meta, owner_uid)
-                .is_err()
+            verify_policy_ancestors_for_root(&link_dir.join("policy.toml"), owner_uid).is_err()
         );
 
         // Root-owned mode checks, relative-path parent termination, and root read wrapper.
         assert!(is_trusted_policy_owner_and_mode(0, 0o644, 1000));
         assert!(!is_trusted_policy_owner_and_mode(0, 0o664, 1000));
-        verify_policy_metadata_for_root(Path::new("policy.toml"), &ok_meta, owner_uid)
+        verify_policy_ancestors_for_root(Path::new("policy.toml"), owner_uid)
             .expect("relative path stops at empty parent");
         assert!(read_policy_file_with(&policy_path, true, || Ok(owner_uid)).is_ok());
         assert!(

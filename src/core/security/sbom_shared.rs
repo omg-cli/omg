@@ -26,11 +26,7 @@ pub(super) async fn generate(include_vulns: bool) -> Result<Sbom, SbomError> {
             .sbom_inventory()
             .await
             .context("Failed to list packages")?;
-        let mut after = manager
-            .sbom_inventory()
-            .await
-            .context("Failed to list packages")?;
-        verify_inventory(&mut installed, &mut after)?;
+        installed.sort_unstable_by(compare_sbom_packages);
         compose(&installed, None, crate::core::env::distro::detect_distro())
     }
     .await;
@@ -44,8 +40,12 @@ pub(super) async fn generate_with_audit() -> Result<(Sbom, SecurityAuditResult),
             .sbom_inventory()
             .await
             .context("Failed to list packages")?;
-        let audit = super::scan::scan_installed(
+        let audit = super::scan::scan_installed_with_inventory(
             manager.as_ref(),
+            installed
+                .iter()
+                .map(|record| record.package.clone())
+                .collect(),
             &super::vulnerability::VulnerabilityScanner::new(),
         )
         .await?;
@@ -184,16 +184,47 @@ fn classify_license(raw: &str) -> SbomLicense {
 /// Map a native advisory's published severity string to the CycloneDX 1.5/1.6
 /// `vulnerability.ratings[].severity` enum (CISA 2025 SBOM / CycloneDX 1.6).
 fn normalize_cyclonedx_severity(raw: &str) -> Option<&'static str> {
+    if let Some(label) =
+        super::scan::parse_qualitative_severity(raw).and_then(AdvisorySeverity::cyclonedx_label)
+    {
+        return Some(label);
+    }
     match raw.trim().to_ascii_lowercase().as_str() {
-        "critical" => Some("critical"),
-        "important" | "high" => Some("high"),
-        "moderate" | "medium" => Some("medium"),
-        "low" => Some("low"),
         "info" | "informational" => Some("info"),
         "none" => Some("none"),
         "unknown" => Some("unknown"),
         _ => None,
     }
+}
+
+fn sbom_package_key(record: &SbomPackage) -> impl Ord + '_ {
+    let SbomPackage {
+        package:
+            crate::package_managers::types::SecurityPackage {
+                origin,
+                name,
+                version,
+                advisory_source,
+                architecture,
+                description,
+                licenses,
+            },
+        rpm_vendor,
+    } = record;
+    (
+        name,
+        version,
+        architecture,
+        advisory_source,
+        description,
+        licenses,
+        rpm_vendor,
+        security_origin_key(origin),
+    )
+}
+
+fn compare_sbom_packages(left: &SbomPackage, right: &SbomPackage) -> std::cmp::Ordering {
+    sbom_package_key(left).cmp(&sbom_package_key(right))
 }
 
 /// Sort both inventory snapshots by the full `SbomPackage` equality key so
@@ -202,31 +233,8 @@ fn verify_inventory(
     installed: &mut [SbomPackage],
     after: &mut [SbomPackage],
 ) -> anyhow::Result<()> {
-    let compare = |left: &SbomPackage, right: &SbomPackage| {
-        let (lp, rp) = (&left.package, &right.package);
-        (
-            &lp.name,
-            &lp.version,
-            &lp.architecture,
-            &lp.advisory_source,
-            &lp.description,
-            &lp.licenses,
-            &left.rpm_vendor,
-            security_origin_key(&lp.origin),
-        )
-            .cmp(&(
-                &rp.name,
-                &rp.version,
-                &rp.architecture,
-                &rp.advisory_source,
-                &rp.description,
-                &rp.licenses,
-                &right.rpm_vendor,
-                security_origin_key(&rp.origin),
-            ))
-    };
-    installed.sort_unstable_by(compare);
-    after.sort_unstable_by(compare);
+    installed.sort_unstable_by(compare_sbom_packages);
+    after.sort_unstable_by(compare_sbom_packages);
     anyhow::ensure!(
         installed == after,
         "Installed inventory changed during SBOM generation"
@@ -427,7 +435,6 @@ fn compose(
         }
         components.push(SbomComponent {
             component_type: "library".into(),
-            mime_type: None,
             bom_ref: Some(reference.clone()),
             name: package.name.clone(),
             version: package.version.clone(),
@@ -439,8 +446,6 @@ fn compose(
                 .filter(|license| !license.trim().is_empty())
                 .map(|license| classify_license(license))
                 .collect(),
-            hashes: vec![],
-            external_references: vec![],
             properties: Some(properties),
         });
     }
@@ -477,17 +482,14 @@ fn compose(
                     .score
                     .as_deref()
                     .and_then(super::vulnerability::parse_severity_score);
-                let severity = match finding.advisory_severity {
-                    Some(AdvisorySeverity::Critical) => Some("critical"),
-                    Some(AdvisorySeverity::Important) => Some("high"),
-                    Some(AdvisorySeverity::Moderate) => Some("medium"),
-                    Some(AdvisorySeverity::Low) => Some("low"),
-                    Some(AdvisorySeverity::Unspecified) | None => {
+                let severity = finding
+                    .advisory_severity
+                    .and_then(AdvisorySeverity::cyclonedx_label)
+                    .or_else(|| {
                         finding.native_advisory.as_ref().and_then(|native| {
                             normalize_cyclonedx_severity(&native.published_severity)
                         })
-                    }
-                };
+                    });
                 let (method, vector) = if score.is_some() {
                     rating_method_and_vector(finding.score.as_deref())
                 } else {
@@ -622,7 +624,6 @@ fn compose(
             }],
             component: Some(SbomComponent {
                 component_type: "operating-system".into(),
-                mime_type: None,
                 bom_ref: Some("omg:system".into()),
                 name: os_name.into(),
                 version: if distro == Distro::Arch {
@@ -633,8 +634,6 @@ fn compose(
                 description: None,
                 purl: None,
                 licenses: vec![],
-                hashes: vec![],
-                external_references: vec![],
                 properties: Some(match audit.map(|audit| &audit.coverage) {
                     Some(AuditCoverage::Reported {
                         assessed,
@@ -668,11 +667,8 @@ fn compose(
                     }],
                 }),
             }),
-            manufacture: None,
-            supplier: None,
         },
         components,
-        dependencies: vec![],
         vulnerabilities,
     })
 }
@@ -967,7 +963,6 @@ mod tests {
                     .id
                     .is_none()
             );
-            assert!(report.dependencies.is_empty());
         }
         let mut sourced = package.clone();
         sourced.advisory_source = Some(("different-source".into(), "1.0".into()));

@@ -376,3 +376,12 @@ function _omg_hook --on-variable PWD --on-event fish_prompt
   command omg hook-env -s fish | source
 end
 "#;
+
+pub(super) fn render_hook(shell: super::HookShell, status_path: &str) -> String {
+    let (script, quoted_status_path) = match shell {
+        super::HookShell::Zsh => (ZSH_HOOK, posix_single_quoted(status_path)),
+        super::HookShell::Bash => (BASH_HOOK, posix_single_quoted(status_path)),
+        super::HookShell::Fish => (FISH_HOOK, fish_single_quoted(status_path)),
+    };
+    script.replace("__OMG_STATUS_FILE__", &quoted_status_path)
+}

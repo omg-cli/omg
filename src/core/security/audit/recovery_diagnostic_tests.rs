@@ -217,7 +217,11 @@ fn recovery_marker_failure_keeps_original_history() -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn isolated_child(name: &str, marker: &str, value: &std::ffi::OsStr) -> anyhow::Result<()> {
+pub(super) async fn isolated_child(
+    name: &str,
+    marker: &str,
+    value: &std::ffi::OsStr,
+) -> anyhow::Result<()> {
     isolated_child_with_environment(name, marker, value, &[]).await
 }
 
@@ -325,7 +329,7 @@ async fn native_unlock_failure_preserves_append_and_operation_error() -> anyhow:
             )
             .expect_err("native unlock must fail");
         assert!(matches!(error, AuditError::Unlock { ref path, ref source }
-            if path == &log_path.display().to_string() && source.raw_os_error() == Some(nix::libc::EIO)));
+            if path == &log_path.with_extension("lock").display().to_string() && source.raw_os_error() == Some(nix::libc::EIO)));
         assert_eq!(
             std::fs::read(&marker)?,
             b"1",
@@ -504,7 +508,14 @@ async fn queue_loss_plaintext_escapes_resource_and_marks_gap() -> anyhow::Result
             "lost-full",
         );
     });
-    assert!(ensure_complete_collection(&path.with_file_name("incomplete")).is_err());
+    // Non-blocking queue overflow offloads marker persistence via spawn_blocking
+    // inside a Tokio runtime; wait briefly for the offloaded marker to land.
+    let marker_path = path.with_file_name("incomplete");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while ensure_complete_collection(&marker_path).is_ok() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(ensure_complete_collection(&marker_path).is_err());
     drop(receiver);
     output.capture(|| {
         enqueue_audit_event(

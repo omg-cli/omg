@@ -194,7 +194,6 @@ pub(crate) async fn review_async(
         })
         .await
         .context("Package security terminal owner failed")??;
-        risk.accept(&format!("accept {}", risk.id()))?;
     }
     let review = PackageReview {
         inventory: inventory.to_vec(),
@@ -214,22 +213,31 @@ pub(crate) async fn review_async(
     Ok(review)
 }
 
-pub(crate) fn review(
-    inventory: &[SecurityPackage],
-    context: &str,
-    gaps: &[String],
-    source: &dyn VulnerabilitySource,
-) -> Result<PackageReview> {
+fn run_blocking_future<T: Send, F: std::future::Future<Output = Result<T>>>(
+    panic_message: &str,
+    make_future: impl FnOnce() -> F + Send,
+) -> Result<T> {
     std::thread::scope(|scope| {
         scope
             .spawn(|| {
                 tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()?
-                    .block_on(review_async(inventory, context, gaps, source))
+                    .block_on(make_future())
             })
             .join()
-            .map_err(|_| anyhow::anyhow!("Package admission worker failed"))?
+            .map_err(|_| anyhow::anyhow!("{panic_message}"))?
+    })
+}
+
+pub(crate) fn review(
+    inventory: &[SecurityPackage],
+    context: &str,
+    gaps: &[String],
+    source: &dyn VulnerabilitySource,
+) -> Result<PackageReview> {
+    run_blocking_future("Package admission worker failed", || {
+        review_async(inventory, context, gaps, source)
     })
 }
 
@@ -269,16 +277,8 @@ impl PackageReview {
     }
 
     pub(crate) fn verify(&self, source: &dyn VulnerabilitySource) -> Result<()> {
-        std::thread::scope(|scope| {
-            scope
-                .spawn(|| {
-                    tokio::runtime::Builder::new_current_thread()
-                        .enable_all()
-                        .build()?
-                        .block_on(self.verify_async(source))
-                })
-                .join()
-                .map_err(|_| anyhow::anyhow!("Package admission verification worker failed"))?
+        run_blocking_future("Package admission verification worker failed", || {
+            self.verify_async(source)
         })
     }
 }
