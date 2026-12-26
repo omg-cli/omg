@@ -1650,6 +1650,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn select_build_config_with_renders_recommendations_for_arch_and_skips_other_distros() {
         let mut stdout = io::stdout();
         let skipped = select_build_config_with(

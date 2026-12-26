@@ -172,6 +172,18 @@ pub(crate) async fn fedora_status_with_daemon() -> (bool, Result<StatusResult>) 
 }
 
 async fn status_fallback(fast: bool) -> Result<()> {
+    #[cfg(unix)]
+    let daemon_status = query_daemon_status().await;
+    #[cfg(not(unix))]
+    let daemon_status: Option<()> = None;
+    status_fallback_with(fast, daemon_status).await
+}
+
+async fn status_fallback_with(
+    fast: bool,
+    #[cfg(unix)] daemon_status: Option<StatusResult>,
+    #[cfg(not(unix))] _daemon_status: Option<()>,
+) -> Result<()> {
     let start = std::time::Instant::now();
 
     #[cfg(all(unix, feature = "fedora"))]
@@ -196,7 +208,7 @@ async fn status_fallback(fast: bool) -> Result<()> {
     }
 
     #[cfg(unix)]
-    if let Some(status) = query_daemon_status().await {
+    if let Some(status) = daemon_status {
         display_status_report(
             status.total_packages,
             status.explicit_packages,
@@ -284,5 +296,25 @@ mod tests {
                 rt.block_on(status(true)).expect("fast status succeeds");
             },
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn fast_status_uses_daemon_response_when_socket_serves_status() {
+        status_fallback_with(
+            true,
+            Some(StatusResult {
+                total_packages: 42,
+                explicit_packages: 12,
+                orphan_packages: 0,
+                updates_available: 1,
+                security_vulnerabilities: 0,
+                vulnerabilities_scanned: true,
+                security_unknown_packages: Some(0),
+                runtime_versions: Vec::new(),
+            }),
+        )
+        .await
+        .expect("fast status via daemon succeeds");
     }
 }
