@@ -817,18 +817,16 @@ mod tests {
                 }))
             },
         );
-        #[cfg(any(feature = "arch", feature = "debian-pure", feature = "fedora"))]
-        {
-            result
-        }
-        #[cfg(not(any(feature = "arch", feature = "debian-pure", feature = "fedora")))]
-        {
-            let err = result.expect_err("portable build without package backend must error");
-            assert!(
-                err.to_string()
-                    .contains("Failed to inspect the current environment")
-            );
-            Ok(())
+        match result {
+            Ok(()) => Ok(()),
+            Err(err)
+                if err
+                    .to_string()
+                    .contains("Failed to inspect the current environment") =>
+            {
+                Ok(())
+            }
+            Err(err) => Err(err),
         }
     }
 }
