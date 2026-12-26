@@ -362,41 +362,6 @@ fn query_sync_pkg_info(name: &str, usage: alpm::Usage) -> Result<Option<PackageI
     Ok(package)
 }
 
-#[derive(Clone, PartialEq, Eq)]
-struct VerifiedSyncSignatureKey {
-    sync_dir: std::path::PathBuf,
-    repo_name: String,
-    sync_epoch: super::pacman_db::SyncDbEpoch,
-    siglevel: alpm::SigLevel,
-    gpgdir: Option<std::path::PathBuf>,
-    gpgdir_epoch: Option<super::pacman_db::SyncDbEpoch>,
-}
-
-#[derive(Default)]
-struct ScopedSyncLookupCache {
-    verified_signatures: Vec<VerifiedSyncSignatureKey>,
-}
-
-impl ScopedSyncLookupCache {
-    const MAX_SIGNATURES: usize = 64;
-
-    fn has_verified_signature(&self, key: &VerifiedSyncSignatureKey) -> bool {
-        self.verified_signatures.iter().any(|entry| entry == key)
-    }
-
-    fn record_verified_signature(&mut self, key: VerifiedSyncSignatureKey) {
-        if !self.has_verified_signature(&key) {
-            if self.verified_signatures.len() >= Self::MAX_SIGNATURES {
-                self.verified_signatures.remove(0);
-            }
-            self.verified_signatures.push(key);
-        }
-    }
-}
-
-static SCOPED_SYNC_CACHE: std::sync::LazyLock<Mutex<ScopedSyncLookupCache>> =
-    std::sync::LazyLock::new(|| Mutex::new(ScopedSyncLookupCache::default()));
-
 /// Read Rust metadata within a caller-supplied native handle's repository scope.
 pub fn get_pkg_info_from_db(alpm: &alpm::Alpm, name: &str) -> Result<Option<PackageInfo>> {
     get_pkg_info_in_scope(alpm, name, alpm::Usage::SEARCH)
@@ -410,14 +375,14 @@ fn get_pkg_info_in_scope(
     let (repository, name) = split_repo_target(name);
     let sync_dir = std::path::Path::new(alpm.dbpath()).join("sync");
     let epoch = super::pacman_db::SyncDbEpoch::from_sync_dir(&sync_dir)?;
-    let gpgdir = alpm.gpgdir().map(std::path::PathBuf::from);
-    let gpgdir_epoch = gpgdir
-        .as_deref()
-        .map(super::pacman_db::SyncDbEpoch::from_sync_dir)
-        .transpose()?;
-    // A fresh verifier is created lazily only when a repository's current
-    // (sync_epoch, gpgdir_epoch, siglevel) is not already verified.
-    let mut verifier: Option<alpm::Alpm> = None;
+    // A fresh verifier binds current source reads to current signature checks,
+    // rather than trusting package/validation caches in the caller's handle.
+    let mut verifier = alpm::Alpm::new(alpm.root(), alpm.dbpath())
+        .context("Failed to initialize scoped repository signature verification")?;
+    verifier.set_default_siglevel(alpm.default_siglevel())?;
+    if let Some(gpgdir) = alpm.gpgdir() {
+        verifier.set_gpgdir(gpgdir)?;
+    }
     let mut selected = None;
     for db in alpm.syncdbs() {
         if !db.usage()?.contains(usage)
@@ -425,32 +390,8 @@ fn get_pkg_info_in_scope(
         {
             continue;
         }
-        let sig_key = VerifiedSyncSignatureKey {
-            sync_dir: sync_dir.clone(),
-            repo_name: db.name().to_owned(),
-            sync_epoch: epoch,
-            siglevel: db.siglevel(),
-            gpgdir: gpgdir.clone(),
-            gpgdir_epoch,
-        };
-        let already_verified = lock_unpoisoned(&SCOPED_SYNC_CACHE).has_verified_signature(&sig_key);
-        if !already_verified {
-            if verifier.is_none() {
-                let mut created = alpm::Alpm::new(alpm.root(), alpm.dbpath())
-                    .context("Failed to initialize scoped repository signature verification")?;
-                created.set_default_siglevel(alpm.default_siglevel())?;
-                if let Some(gpgdir) = alpm.gpgdir() {
-                    created.set_gpgdir(gpgdir)?;
-                }
-                verifier = Some(created);
-            }
-            let verifier = verifier
-                .as_ref()
-                .expect("verifier initialized before signature validation");
-            let verified = verifier.register_syncdb(db.name(), db.siglevel())?;
-            validate_sync_signature(verifier, verified)?;
-            lock_unpoisoned(&SCOPED_SYNC_CACHE).record_verified_signature(sig_key);
-        }
+        let verified = verifier.register_syncdb(db.name(), db.siglevel())?;
+        validate_sync_signature(&verifier, verified)?;
         let db_path = sync_dir.join(format!("{}.db", db.name()));
         let package = super::pacman_db::parse_sync_db_package(&db_path, db.name(), name)
             .with_context(|| {
@@ -481,12 +422,7 @@ fn get_pkg_info_in_scope(
         }
     }
     anyhow::ensure!(
-        epoch == super::pacman_db::SyncDbEpoch::from_sync_dir(&sync_dir)?
-            && gpgdir_epoch
-                == gpgdir
-                    .as_deref()
-                    .map(super::pacman_db::SyncDbEpoch::from_sync_dir)
-                    .transpose()?,
+        epoch == super::pacman_db::SyncDbEpoch::from_sync_dir(&sync_dir)?,
         "Repository sources changed while querying; retry the operation"
     );
     Ok(selected)
