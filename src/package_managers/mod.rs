@@ -205,41 +205,6 @@ const fn source_repo_name(source: crate::core::PackageSource) -> &'static str {
     }
 }
 
-fn package_to_sync_package(pkg: crate::core::Package) -> SyncPackage {
-    SyncPackage {
-        name: pkg.name,
-        version: pkg.version,
-        description: pkg.description,
-        repo: source_repo_name(pkg.source).to_string(),
-        download_size: 0,
-        installed: pkg.installed,
-    }
-}
-
-pub fn search_sync(query: &str) -> anyhow::Result<Vec<SyncPackage>> {
-    search_sync_for(resolve_backend()?, query)
-}
-
-fn search_sync_for(backend: Backend, query: &str) -> anyhow::Result<Vec<SyncPackage>> {
-    match backend {
-        Backend::Mock | Backend::Fedora | Backend::MacOS => {
-            let manager = manager_for(backend)?;
-            let results = run_manager_future(backend, manager.search(query))?;
-            Ok(results.into_iter().map(package_to_sync_package).collect())
-        }
-        Backend::Debian => dispatch_feature!(
-            feature = "debian",
-            apt::search_sync(query),
-            "Debian live APT backend is not enabled in this build"
-        ),
-        Backend::Arch => dispatch_feature!(
-            feature = "arch",
-            alpm_direct::search_sync(query),
-            "Arch package backend is not enabled in this build"
-        ),
-    }
-}
-
 pub fn list_explicit_fast() -> anyhow::Result<Vec<String>> {
     list_explicit_fast_for(resolve_backend()?)
 }
@@ -384,34 +349,6 @@ fn get_package_info_for(
             feature = "arch",
             alpm_direct::get_package_info(name),
             "Arch package backend is not enabled to query {name}"
-        ),
-    }
-}
-
-pub fn list_orphans_fast() -> anyhow::Result<Vec<String>> {
-    list_orphans_fast_for(resolve_backend()?)
-}
-
-fn list_orphans_fast_for(backend: Backend) -> anyhow::Result<Vec<String>> {
-    match backend {
-        Backend::Mock => Ok(Vec::new()),
-        Backend::Fedora => dispatch_feature!(
-            feature = "fedora",
-            block_on_live(dnf::DnfPackageManager::orphan_packages()),
-            "Fedora package backend is not enabled in this build"
-        ),
-        Backend::MacOS => {
-            anyhow::bail!("Homebrew does not expose an orphan package listing")
-        }
-        Backend::Debian => dispatch_feature!(
-            feature = "debian",
-            debian_db::list_orphans_fast(),
-            "Debian live APT backend is not enabled in this build"
-        ),
-        Backend::Arch => dispatch_feature!(
-            feature = "arch",
-            alpm_direct::list_orphans_fast(),
-            "Arch package backend is not enabled in this build"
         ),
     }
 }
@@ -647,20 +584,7 @@ pub use apt::{
     AptPackageManager, get_sync_pkg_info as apt_get_sync_pkg_info,
     get_system_status as apt_get_system_status,
     list_all_package_names as apt_list_all_package_names,
-    list_installed_fast as apt_list_installed_fast, list_updates as apt_list_updates,
-    remove_orphans as apt_remove_orphans,
 };
-#[cfg(any(feature = "debian", feature = "debian-pure"))]
-pub use debian_db::{
-    get_counts_fast as apt_get_counts_fast, get_info_fast as apt_get_info_fast,
-    list_explicit_fast as apt_list_explicit_fast, search_fast as apt_search_fast,
-};
-
-#[cfg(all(
-    any(feature = "debian", feature = "debian-pure"),
-    not(feature = "debian")
-))]
-pub use debian_db::list_installed_fast as apt_list_installed_fast;
 
 #[cfg(any(feature = "macos", target_os = "macos"))]
 pub use homebrew::HomebrewPackageManager;
@@ -930,8 +854,6 @@ mod backend_selection_tests {
                 ),
             ],
             || {
-                let matches = super::search_sync("git").expect("mock search_sync");
-                assert!(matches.iter().any(|pkg| pkg.name == "git"));
                 assert!(super::list_explicit_fast().is_ok());
                 assert!(super::list_installed_fast().is_ok());
                 assert!(super::is_installed_fast("pacman").is_ok());
@@ -939,34 +861,23 @@ mod backend_selection_tests {
                     .expect("mock package info")
                     .expect("git exists in mock db");
                 assert_eq!(info.repo, "official");
-                assert!(super::list_orphans_fast().expect("mock orphans").is_empty());
                 let _ = super::get_counts().expect("mock counts");
                 let _ = super::get_system_status().expect("mock system status");
             },
         );
 
-        assert!(super::list_orphans_fast_for(Backend::MacOS).is_err());
-
         #[cfg(not(feature = "debian"))]
         {
-            assert!(super::search_sync_for(Backend::Debian, "git").is_err());
             assert!(super::list_explicit_fast_for(Backend::Debian).is_err());
             assert!(super::list_installed_fast_for(Backend::Debian).is_err());
             assert!(super::is_installed_fast_for(Backend::Debian, "git").is_err());
             assert!(super::get_package_info_for(Backend::Debian, "git").is_err());
-            assert!(super::list_orphans_fast_for(Backend::Debian).is_err());
             assert!(super::get_counts_for(Backend::Debian).is_err());
             assert!(super::get_system_status_for(Backend::Debian).is_err());
         }
 
-        #[cfg(not(feature = "arch"))]
-        assert!(super::search_sync_for(Backend::Arch, "git").is_err());
-
         #[cfg(not(feature = "fedora"))]
-        {
-            assert!(super::is_installed_fast_for(Backend::Fedora, "git").is_err());
-            assert!(super::list_orphans_fast_for(Backend::Fedora).is_err());
-        }
+        assert!(super::is_installed_fast_for(Backend::Fedora, "git").is_err());
 
         #[cfg(not(any(feature = "macos", target_os = "macos")))]
         assert!(super::get_counts_for(Backend::MacOS).is_err());
@@ -998,16 +909,10 @@ mod backend_selection_tests {
                     ("OMG_CONFIG_DIR", Some(dir.path().as_os_str())),
                 ],
                 || {
-                    let _ = super::search_sync_for(Backend::Arch, "pacman");
                     let installed =
                         super::list_installed_fast_for(Backend::Arch).expect("arch installed");
                     assert_eq!(installed.len(), 1);
                     assert_eq!(installed[0].name, "pacman");
-                    assert!(
-                        super::list_orphans_fast_for(Backend::Arch)
-                            .expect("arch orphans")
-                            .is_empty()
-                    );
                 },
             );
             crate::core::paths::reset_test_overrides();
@@ -1032,32 +937,6 @@ mod backend_selection_tests {
         let nested =
             rt.block_on(async { super::block_on_live(async { Ok::<_, anyhow::Error>(9) }) });
         assert_eq!(nested.expect("nested block_on_live"), 9);
-    }
-
-    #[test]
-    fn package_to_sync_package_preserves_package_source_repo() {
-        let aur_pkg = crate::core::Package {
-            name: "yay".to_string(),
-            version: super::parse_version_or_zero("12.0"),
-            description: "AUR helper".to_string(),
-            source: crate::core::PackageSource::Aur,
-            installed: true,
-        };
-        let sync_pkg = super::package_to_sync_package(aur_pkg);
-        assert_eq!(sync_pkg.repo, "aur");
-        assert!(sync_pkg.installed);
-
-        let official_pkg = crate::core::Package {
-            name: "git".to_string(),
-            version: super::parse_version_or_zero("2.45"),
-            description: "VCS".to_string(),
-            source: crate::core::PackageSource::Official,
-            installed: false,
-        };
-        assert_eq!(
-            super::package_to_sync_package(official_pkg).repo,
-            "official"
-        );
     }
 
     #[test]

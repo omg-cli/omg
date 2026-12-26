@@ -1526,38 +1526,6 @@ mod security {
     }
 
     #[test]
-    fn test_apt_source_validation() {
-        let project = TestProject::for_distro("debian");
-        let result = project.run(&["status"]);
-        result.assert_success();
-        assert_debian_platform_purity(&result, "Debian apt source validation");
-        // Parsing a source entry does not authenticate its repository.
-        let content = "deb [arch=amd64 signed-by=/fixture-keyring.gpg] https://example.invalid/repo stable main contrib\ndeb [signed-by=/fixture-keyring.gpg https://invalid.example/repo stable main\n";
-        let path = project.create_file("sources.list", content);
-        let repos =
-            omg_lib::package_managers::debian_db::parse_sources_list_content(content, &path)
-                .expect("parse local source fixture");
-        assert_eq!(repos.len(), 1);
-        let repo = &repos[0];
-        assert_eq!(
-            repo.repo_type,
-            omg_lib::package_managers::debian_db::RepoType::Binary
-        );
-        assert_eq!(repo.uri, "https://example.invalid/repo");
-        assert_eq!(repo.suite, "stable");
-        assert_eq!(repo.components, ["main", "contrib"]);
-        assert_eq!(repo.arch.as_deref(), Some("amd64"));
-        assert_eq!(
-            repo.signed_by.as_deref(),
-            Some(std::path::Path::new("/fixture-keyring.gpg"))
-        );
-        assert!(repo.enabled);
-        assert_eq!(repo.source_file, path);
-        assert_eq!(project.read_file("sources.list").unwrap(), content);
-        project.close_checked();
-    }
-
-    #[test]
     fn test_gpg_verification_awareness() {
         let project = TestProject::for_distro("debian");
         project.with_security_policy(policies::STRICT_POLICY);

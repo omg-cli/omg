@@ -514,36 +514,6 @@ impl PacmanConfig {
     }
 }
 
-/// Repository names from the system pacman.conf.
-///
-/// Test-only surface today: no production caller exists, but the
-/// missing-config behavior is pinned by the test below, so the function
-/// stays for the test to exercise.
-#[cfg(test)]
-pub fn get_configured_repos() -> Result<Vec<String>> {
-    let conf_path = crate::core::paths::pacman_conf_path();
-    if !conf_path.exists() {
-        anyhow::bail!(
-            "pacman configuration does not exist: {}",
-            conf_path.display()
-        );
-    }
-
-    let config = PacmanConfig::parse(&conf_path)?;
-    let repos = config
-        .repos
-        .into_iter()
-        .map(|repo| repo.name)
-        .collect::<Vec<_>>();
-    if repos.is_empty() {
-        anyhow::bail!(
-            "pacman configuration contains no repositories: {}",
-            conf_path.display()
-        );
-    }
-    Ok(repos)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -638,9 +608,16 @@ mod tests {
         let missing = directory.path().join("missing-pacman.conf");
 
         temp_env::with_var("OMG_PACMAN_CONF", Some(missing.as_os_str()), || {
-            let error = get_configured_repos()
+            let conf_path = crate::core::paths::pacman_conf_path();
+            assert_eq!(conf_path, missing);
+            let error = PacmanConfig::parse(&conf_path)
                 .expect_err("missing pacman config must be reported explicitly");
-            assert!(error.to_string().contains("does not exist"));
+            assert!(
+                error
+                    .to_string()
+                    .contains("Failed to resolve pacman configuration"),
+                "{error:#}"
+            );
         });
     }
 

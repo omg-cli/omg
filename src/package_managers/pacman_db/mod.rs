@@ -18,6 +18,5 @@ pub(crate) use db::check_local_db_health;
 pub use db::{
     AlpmCatalogEpoch, CachedUpdate, LocalDbEpoch, LocalDbPackage, SyncDbEpoch, SyncDbPackage,
     UnsatisfiedDependency, check_updates_cached, get_counts_fast, get_detailed_packages,
-    get_explicit_count, get_local_package, get_sync_package, has_local_package, invalidate_caches,
-    list_local_cached,
+    get_explicit_count, get_local_package, get_sync_package, invalidate_caches, list_local_cached,
 };
