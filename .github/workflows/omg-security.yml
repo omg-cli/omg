@@ -16,9 +16,7 @@ on:
         options: ['true', 'false']
 
 permissions:
-  contents: write
-  pull-requests: write
-  security-events: write
+  contents: read
 
 concurrency:
   group: omg-security-${{ github.ref }}
@@ -27,12 +25,18 @@ concurrency:
 jobs:
   omg-security:
     name: OMG Security Audit & Gate
+    if: ${{ github.event_name != 'schedule' && !(github.event_name == 'workflow_dispatch' && inputs.auto_pr == 'true') }}
     runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: write
+      security-events: write
     steps:
       - uses: useblacksmith/checkout@75c49b6ed30ce59336e9252425796cfcfac155f8 # v1.8.3
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Run OMG Security Gate & Auto-Remediation
         uses: ./.github/actions/omg-security
@@ -40,7 +44,33 @@ jobs:
           manifests: auto
           upload-sarif: 'true'
           comment-on-pr: 'true'
-          auto-pr: ${{ github.event_name == 'schedule' || inputs.auto_pr == 'true' }}
+          auto-pr: 'false'
+          commit-prefix: 'fix(security)'
+          base-branch: main
+          fail-on-findings: 'true'
+
+  omg-security-remediate:
+    name: OMG Security Audit & Auto-Remediation
+    if: ${{ github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.auto_pr == 'true') }}
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+      security-events: write
+    steps:
+      - uses: useblacksmith/checkout@75c49b6ed30ce59336e9252425796cfcfac155f8 # v1.8.3
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Run OMG Security Gate & Auto-Remediation
+        uses: ./.github/actions/omg-security
+        with:
+          manifests: auto
+          upload-sarif: 'true'
+          comment-on-pr: 'true'
+          auto-pr: 'true'
           commit-prefix: 'fix(security)'
           base-branch: main
           fail-on-findings: 'true'

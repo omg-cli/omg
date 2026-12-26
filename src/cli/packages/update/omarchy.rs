@@ -7104,6 +7104,7 @@ omarchy-state set reboot-required
     }
 
     #[test]
+    #[serial_test::serial]
     fn build_program_command_scrubs_dangerous_env_vars() {
         let owner = private_directory();
         let runtime = OmarchyRuntime {
@@ -7250,6 +7251,7 @@ omarchy-state set reboot-required
     }
 
     #[test]
+    #[serial_test::serial]
     fn native_preflight_free_space_covers_statvfs_and_force_paths() {
         assert_eq!(statvfs_unit_size(4096, 512), 4096);
         assert_eq!(statvfs_unit_size(0, 4096), 4096);

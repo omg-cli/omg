@@ -792,6 +792,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn elevated_state_ignores_caller_data_and_cache_paths() {
         temp_env::with_vars(
             [
@@ -912,6 +913,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn native_test_data_dir_keeps_the_real_package_backend() {
         temp_env::with_vars(
             [
@@ -1292,6 +1294,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn socket_path_names_the_socket_file() {
         temp_env::with_var_unset("OMG_SOCKET_PATH", || {
             let path = socket_path();
@@ -1345,6 +1348,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn fast_status_path_sits_next_to_the_socket() {
         temp_env::with_var_unset("OMG_SOCKET_PATH", || {
             let status = fast_status_path();

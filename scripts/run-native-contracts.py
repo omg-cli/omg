@@ -362,7 +362,7 @@ def fedora_source_tests():
     for index, module in enumerate(modules):
         section = source[module.end():modules[index + 1].start() if index + 1 < len(modules) else len(source)]
         for attributes, name in re.findall(pattern, section):
-            require(all(re.fullmatch(r'    #\[(?:ignore = "[^"]+"|serial_test::serial\(history_ownership\))\]', line)
+            require(all(re.fullmatch(r'    #\[(?:ignore = "[^"]+"|serial_test::serial\((?:history_ownership|daemon_socket)\))\]', line)
                         for line in attributes.splitlines()), 'unreviewed Fedora test attributes')
             identity = module[1] + '::' + name
             require(identity not in declared, 'duplicate Fedora source test')

@@ -385,6 +385,7 @@ impl TeamWorkspace {
         current_env: &EnvironmentState,
         lock_update: LockUpdate,
     ) -> Result<TeamStatus> {
+        Self::validate_config_dir(root)?;
         // Serialize local lockfile publication and member updates. Read the
         // existing status before publishing either file.
         let status_path = root.join(".omg").join("team-status.json");
@@ -1466,5 +1467,29 @@ mod tests {
             .find(|m| m.id == "remote-member")
             .expect("remote member kept");
         assert_eq!(remote.drift_summary.as_deref(), Some("preserved"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn persist_status_at_rejects_symlinked_config_dir_before_creating_lockfile() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let outside = tempfile::tempdir().expect("outside dir");
+        std::os::unix::fs::symlink(outside.path(), directory.path().join(".omg"))
+            .expect("symlink .omg");
+        let state = EnvironmentState {
+            schema_version: EnvironmentState::SCHEMA_VERSION,
+            runtimes: std::collections::BTreeMap::new(),
+            packages: Vec::new(),
+            timestamp: 0,
+            hash: "test-hash".to_owned(),
+        };
+
+        let error = TeamWorkspace::persist_status_at(directory.path(), &state, LockUpdate::Keep)
+            .expect_err("symlinked .omg must fail before creating lockfile");
+        assert!(error.to_string().contains("must be a real directory"));
+        assert!(
+            !outside.path().join("team-status.lock").exists(),
+            "lockfile must not be created through symlinked .omg"
+        );
     }
 }

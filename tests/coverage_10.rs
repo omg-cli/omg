@@ -565,6 +565,7 @@ fn timer_reports_at_least_the_slept_duration_in_milliseconds() {
 }
 
 #[test]
+#[serial_test::serial]
 fn telemetry_fixture_isolation_preserves_parent_test_mode() {
     common::init_test_env();
     assert!(omg_lib::core::paths::test_mode());

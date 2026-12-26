@@ -172,6 +172,18 @@ pub(crate) async fn fedora_status_with_daemon() -> (bool, Result<StatusResult>) 
 }
 
 async fn status_fallback(fast: bool) -> Result<()> {
+    #[cfg(unix)]
+    let daemon_status = query_daemon_status().await;
+    #[cfg(not(unix))]
+    let daemon_status: Option<()> = None;
+    status_fallback_with(fast, daemon_status).await
+}
+
+async fn status_fallback_with(
+    fast: bool,
+    #[cfg(unix)] daemon_status: Option<StatusResult>,
+    #[cfg(not(unix))] _daemon_status: Option<()>,
+) -> Result<()> {
     let start = std::time::Instant::now();
 
     #[cfg(all(unix, feature = "fedora"))]
@@ -196,7 +208,7 @@ async fn status_fallback(fast: bool) -> Result<()> {
     }
 
     #[cfg(unix)]
-    if let Some(status) = query_daemon_status().await {
+    if let Some(status) = daemon_status {
         display_status_report(
             status.total_packages,
             status.explicit_packages,
@@ -249,4 +261,60 @@ fn write_status_report(report: &StatusData) -> Result<()> {
 
     stdout.flush()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[serial_test::serial]
+    fn fast_status_fallback_renders_report_via_mock_backend() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let missing_socket = tempfile::tempdir().expect("tempdir");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(
+                missing_socket.path(),
+                std::fs::Permissions::from_mode(0o700),
+            )
+            .expect("private tempdir");
+        }
+        let sock = missing_socket.path().join("absent.sock");
+        temp_env::with_vars(
+            [
+                ("OMG_TEST_MODE", Some("1")),
+                ("OMG_TEST_BACKEND", Some("mock")),
+                ("OMG_DATA_DIR", missing_socket.path().to_str()),
+                ("OMG_SOCKET_PATH", sock.to_str()),
+            ],
+            || {
+                rt.block_on(status(true)).expect("fast status succeeds");
+            },
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn fast_status_uses_daemon_response_when_socket_serves_status() {
+        status_fallback_with(
+            true,
+            Some(StatusResult {
+                total_packages: 42,
+                explicit_packages: 12,
+                orphan_packages: 0,
+                updates_available: 1,
+                security_vulnerabilities: 0,
+                vulnerabilities_scanned: true,
+                security_unknown_packages: Some(0),
+                runtime_versions: Vec::new(),
+            }),
+        )
+        .await
+        .expect("fast status via daemon succeeds");
+    }
 }
