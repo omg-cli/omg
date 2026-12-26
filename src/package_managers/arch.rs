@@ -873,6 +873,10 @@ pub(super) mod tests {
     #[test]
     #[serial_test::serial]
     fn arch_manager_queries_alpm_directly_even_when_test_mode_is_enabled() {
+        const NAME: &str = "package_managers::arch::tests::arch_manager_queries_alpm_directly_even_when_test_mode_is_enabled";
+        if crate::config::Settings::rerun_test_unprivileged(NAME) {
+            return;
+        }
         let dir = tempfile::tempdir().expect("temp arch fixture");
         let root = dir.path().join("root");
         let db = root.join("var/lib/pacman");

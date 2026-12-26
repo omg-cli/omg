@@ -110,12 +110,12 @@ pub(super) fn decode_complete_lz4(bytes: &[u8], limit: u64) -> Result<Vec<u8>> {
     Ok(output)
 }
 
-#[cfg(any(feature = "debian", test))]
+#[cfg(test)]
 pub(super) fn read_packages_file_content(path: &Path) -> Result<String> {
     read_packages_file_content_with_limit(path, MAX_INDEX_SNAPSHOT_BYTES)
 }
 
-#[cfg(any(feature = "debian", test))]
+#[cfg(test)]
 pub(super) fn read_packages_file_content_with_limit(path: &Path, limit: u64) -> Result<String> {
     read_packages_file_snapshot(path, limit, limit).map(|(content, _)| content)
 }
