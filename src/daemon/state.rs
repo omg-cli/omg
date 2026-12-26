@@ -171,7 +171,11 @@ impl SystemBackendAccess {
             alpm_worker: Some(alpm_worker),
         } = self
         {
-            retire_alpm_worker(alpm_worker, pause_native_retirement);
+            let mut backoff = std::time::Duration::from_millis(1);
+            retire_alpm_worker(alpm_worker, || {
+                std::thread::sleep(backoff);
+                backoff = (backoff * 2).min(std::time::Duration::from_millis(50));
+            });
         }
         #[cfg(not(feature = "arch"))]
         let _ = self;
@@ -189,20 +193,43 @@ impl SystemBackendAccess {
 }
 
 #[cfg(feature = "arch")]
+const NATIVE_RETIREMENT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(25);
+
+#[cfg(all(test, feature = "arch"))]
 pub(super) fn pause_native_retirement() {
     std::thread::sleep(std::time::Duration::from_millis(1));
 }
 
 #[cfg(feature = "arch")]
-pub(super) fn retire_alpm_worker(alpm_worker: Arc<AlpmWorker>, mut wait_for_lease: impl FnMut()) {
+pub(super) fn retire_alpm_worker(alpm_worker: Arc<AlpmWorker>, wait_for_lease: impl FnMut()) {
+    let _ =
+        retire_alpm_worker_with_deadline(alpm_worker, NATIVE_RETIREMENT_TIMEOUT, wait_for_lease);
+}
+
+#[cfg(feature = "arch")]
+fn retire_alpm_worker_with_deadline(
+    alpm_worker: Arc<AlpmWorker>,
+    timeout: std::time::Duration,
+    mut wait_for_lease: impl FnMut(),
+) -> bool {
+    let started = std::time::Instant::now();
     let mut retained = alpm_worker;
     loop {
         match Arc::try_unwrap(retained) {
             Ok(worker) => {
                 drop(worker);
-                break;
+                return true;
             }
             Err(shared) => {
+                if started.elapsed() >= timeout {
+                    tracing::warn!(
+                        remaining_leases = Arc::strong_count(&shared).saturating_sub(1),
+                        timeout_secs = timeout.as_secs(),
+                        "Timed out waiting for ALPM worker leases to release; detaching retirement"
+                    );
+                    drop(shared);
+                    return false;
+                }
                 // Retain the final owner so an async request releasing its
                 // lease cannot inherit the native thread's blocking join.
                 retained = shared;
@@ -256,6 +283,12 @@ pub struct DaemonState {
     pub(super) rate_limiter: Arc<RateLimiter<NotKeyed, InMemoryState, DefaultClock>>,
     pub(super) start_time: std::time::Instant,
     background_worker_failures: AtomicU64,
+}
+
+fn log_disk_cache_invalidation_outcome(outcome: Result<(), tokio::task::JoinError>) {
+    if let Err(error) = outcome {
+        tracing::warn!("Disk cache invalidation task failed: {error}");
+    }
 }
 
 impl DaemonState {
@@ -369,12 +402,6 @@ impl DaemonState {
             &self.persistent,
             self.fast_status_path.get().map(PathBuf::as_path),
         );
-    }
-
-    fn log_disk_cache_invalidation_join(outcome: Result<(), tokio::task::JoinError>) {
-        if let Err(error) = outcome {
-            tracing::warn!("Disk cache invalidation task failed: {error}");
-        }
     }
 
     /// Clear in-memory caches and invalidate persisted status snapshots on disk.
@@ -750,7 +777,7 @@ impl DaemonState {
         let disk_cache_lock = Arc::clone(&self.disk_cache_lock);
         let persistent = self.persistent.clone();
         let fast_status_path = self.fast_status_path.get().cloned();
-        Self::log_disk_cache_invalidation_join(
+        log_disk_cache_invalidation_outcome(
             tokio::task::spawn_blocking(move || {
                 Self::clear_disk_caches_locked(
                     &disk_cache_lock,
@@ -783,55 +810,41 @@ impl DaemonState {
         }
     }
 
-    pub(super) async fn heal_rpm_index_if_changed(&self) -> anyhow::Result<()> {
-        self.heal_rpm_index_if_changed_with(self.uses_rpm_catalog())
-            .await
-    }
-
-    async fn heal_rpm_index_if_changed_with(&self, uses_rpm: bool) -> anyhow::Result<()> {
-        self.heal_rpm_index_with_probe(uses_rpm, || self.installed_catalog_needs_heal())
-            .await
-    }
-
-    async fn heal_rpm_index_with_probe<F, Fut>(
+    async fn heal_index_if_needed<F, Fut>(
         &self,
-        uses_rpm: bool,
+        enabled: bool,
         mut needs_heal: F,
     ) -> anyhow::Result<()>
     where
         F: FnMut() -> Fut,
         Fut: std::future::Future<Output = anyhow::Result<bool>>,
     {
-        if !uses_rpm {
+        if !enabled || !needs_heal().await? {
             return Ok(());
         }
+        let refresh_guard = Arc::clone(&self.refresh_lock).lock_owned().await;
         if !needs_heal().await? {
             return Ok(());
         }
-        let guard = Arc::clone(&self.refresh_lock).lock_owned().await;
-        if !needs_heal().await? {
-            return Ok(());
-        }
-        self.rebuild_production_index(guard).await?;
+        self.rebuild_production_index(refresh_guard).await?;
         Ok(())
+    }
+
+    pub(super) async fn heal_rpm_index_if_changed(&self) -> anyhow::Result<()> {
+        self.heal_index_if_needed(self.uses_rpm_catalog(), || {
+            self.installed_catalog_needs_heal()
+        })
+        .await
     }
 
     /// Rebuild catalog state when the observed sync/local identity differs
     /// from the loaded index. Isolated daemons are a no-op.
     #[cfg(feature = "arch")]
     pub(super) async fn heal_index_if_catalog_changed(&self) -> anyhow::Result<()> {
-        if !self.uses_production_backends() {
-            return Ok(());
-        }
-        if !self.catalog_needs_heal().await? {
-            return Ok(());
-        }
-        let refresh_guard = Arc::clone(&self.refresh_lock).lock_owned().await;
-        if !self.catalog_needs_heal().await? {
-            return Ok(());
-        }
-        self.rebuild_production_index(refresh_guard).await?;
-        Ok(())
+        self.heal_index_if_needed(self.uses_production_backends(), || {
+            self.catalog_needs_heal()
+        })
+        .await
     }
 
     #[cfg(feature = "arch")]
@@ -1078,29 +1091,13 @@ impl DaemonState {
 // NOTE: DaemonState does not implement Default because initialization can fail.
 // Use DaemonState::new() which returns Result<Self, anyhow::Error> to handle errors properly.
 
-fn join_catalog_init_worker<T>(
-    handle: std::thread::JoinHandle<anyhow::Result<T>>,
-) -> anyhow::Result<T> {
-    handle
-        .join()
-        .map_err(|_| anyhow::anyhow!("Package catalog initialization worker panicked"))?
-}
-
 fn load_dnf_catalog_blocking(
     manager: Arc<dyn PackageManager>,
 ) -> anyhow::Result<(PackageIndex, Option<Arc<dyn InstalledCatalogObservation>>)> {
-    let handle = std::thread::Builder::new()
-        .name("omg-catalog-init".into())
-        .spawn(move || {
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()?;
-            runtime.block_on(load_observed_index(
-                manager,
-                Arc::new(tokio::sync::Semaphore::new(1)),
-            ))
-        })?;
-    join_catalog_init_worker(handle)
+    super::index::run_blocking_init_task(
+        "omg-catalog-init",
+        load_observed_index(manager, Arc::new(tokio::sync::Semaphore::new(1))),
+    )
 }
 
 #[cfg(test)]
@@ -1164,13 +1161,6 @@ mod tests {
             .await
             .expect("ok none");
         drop(guard);
-
-        // log_disk_cache_invalidation_join on panic
-        DaemonState::log_disk_cache_invalidation_join(Ok(()));
-        let panic_err = tokio::task::spawn_blocking(|| panic!("disk invalidation boom"))
-            .await
-            .expect_err("panic");
-        DaemonState::log_disk_cache_invalidation_join(Err(panic_err));
 
         // commit_system_backends when native_tasks is closed
         let guard = Arc::clone(&state.refresh_lock).lock_owned().await;
@@ -1272,6 +1262,38 @@ mod tests {
             .expect("drain live ALPM worker");
     }
 
+    #[cfg(feature = "arch")]
+    #[test]
+    fn retire_alpm_worker_detaches_when_lease_exceeds_deadline() {
+        let (started_tx, _started_rx) = std::sync::mpsc::channel();
+        let shutdown_started = Arc::new(tokio::sync::Notify::new());
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let worker = Arc::new(
+            crate::package_managers::alpm_worker::worker_with_shutdown_gate(
+                started_tx,
+                shutdown_started,
+                release_rx,
+            ),
+        );
+        let held_lease = Arc::clone(&worker);
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_test_writer()
+            .finish();
+        let retired = tracing::subscriber::with_default(subscriber, || {
+            retire_alpm_worker_with_deadline(worker, std::time::Duration::from_millis(5), || {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            })
+        });
+        assert!(
+            !retired,
+            "retirement must detach cleanly once deadline expires with held lease"
+        );
+        // Release shutdown gate and drop held lease so the mock worker thread exits cleanly.
+        let _ = release_tx.send(());
+        drop(held_lease);
+    }
+
     #[tokio::test]
     async fn dnf_catalog_helpers_and_rpm_heal_no_op_are_covered() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1282,12 +1304,6 @@ mod tests {
             load_dnf_catalog_blocking(Arc::clone(&manager)).expect("load mock dnf catalog");
         assert!(observation.is_none());
 
-        let panicked = std::thread::spawn(|| -> anyhow::Result<()> {
-            panic!("simulated catalog worker panic");
-        });
-        let err = join_catalog_init_worker(panicked).expect_err("panic must map to error");
-        assert!(err.to_string().contains("worker panicked"));
-
         let state =
             DaemonState::new_isolated(dir.path(), index, manager).expect("isolated fedora state");
         state
@@ -1295,12 +1311,12 @@ mod tests {
             .await
             .expect("non-production state skips rpm heal");
         state
-            .heal_rpm_index_if_changed_with(true)
+            .heal_index_if_needed(true, || state.installed_catalog_needs_heal())
             .await
             .expect("unchanged rpm catalog returns early");
         let mut probe_calls = 0usize;
         state
-            .heal_rpm_index_with_probe(true, || {
+            .heal_index_if_needed(true, || {
                 probe_calls += 1;
                 let changed = probe_calls == 1;
                 async move { Ok(changed) }
@@ -1332,5 +1348,20 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn disk_cache_invalidation_outcome_logs_join_error() {
+        let panic_err = tokio::task::spawn_blocking(|| -> () { panic!("disk cache boom") })
+            .await
+            .expect_err("panicking task must return JoinError");
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_test_writer()
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            log_disk_cache_invalidation_outcome(Ok(()));
+            log_disk_cache_invalidation_outcome(Err(panic_err));
+        });
     }
 }

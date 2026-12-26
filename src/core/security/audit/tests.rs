@@ -1064,24 +1064,14 @@ fn global_writer_lazy_initializes_and_persists_events() {
     // The writer must initialize lazily so daemon events do not degrade to
     // tracing warnings when startup has not opened the log yet.
     let temp = tempfile::TempDir::new().unwrap();
-    // SAFETY: test-only environment override, serialized via #[serial]
-    #[expect(unsafe_code)]
-    unsafe {
-        std::env::set_var("OMG_DATA_DIR", temp.path());
-    }
-
-    record_global(
-        AuditEventType::PolicyViolation,
-        AuditSeverity::Warning,
-        "daemon_handler",
-        "lazy-init regression event",
-    );
-
-    // SAFETY: test cleanup, serialized
-    #[expect(unsafe_code)]
-    unsafe {
-        std::env::remove_var("OMG_DATA_DIR");
-    }
+    temp_env::with_var("OMG_DATA_DIR", Some(temp.path()), || {
+        record_global(
+            AuditEventType::PolicyViolation,
+            AuditSeverity::Warning,
+            "daemon_handler",
+            "lazy-init regression event",
+        );
+    });
 
     let log_path = temp.path().join("audit/audit.jsonl");
     let report = AuditLogger::new_in(&log_path)

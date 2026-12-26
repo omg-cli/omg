@@ -22,9 +22,10 @@ pub(super) const MAX_AUDIT_ENTRY_BYTES: usize = 128 * 1024;
 /// tracing message.
 ///
 /// The on-disk JSONL path is escaped by `serde_json`, but a plaintext tracing
-/// subscriber writes the message verbatim, so a newline, carriage return, or
-/// ANSI escape in a caller-supplied description would let that caller forge
-/// additional log records or repaint the operator's terminal.
+/// subscriber writes the message verbatim, so a newline, carriage return, ANSI
+/// escape, or Unicode bidi/invisible spoofing character in a caller-supplied
+/// description would let that caller forge additional log records or spoof the
+/// operator's terminal.
 pub(super) fn tracing_safe_audit_text(value: &str) -> String {
     let mut escaped = String::with_capacity(value.len());
     for character in value.chars() {
@@ -32,7 +33,7 @@ pub(super) fn tracing_safe_audit_text(value: &str) -> String {
             '\n' => escaped.push_str("\\n"),
             '\r' => escaped.push_str("\\r"),
             '\t' => escaped.push_str("\\t"),
-            c if c.is_control() => {
+            c if !crate::cli::style::terminal_character_allowed(c) => {
                 // Fully qualified so this stays unambiguous next to `std::io::Write`.
                 let _ =
                     std::fmt::Write::write_fmt(&mut escaped, format_args!("\\u{{{:x}}}", c as u32));
@@ -392,6 +393,11 @@ mod storage_coverage_tests {
             "read",
         );
         assert!(err.is_err());
+
+        assert_eq!(
+            tracing_safe_audit_text("ok\u{202e}spoof\u{2066}\u{200b}"),
+            "ok\\u{202e}spoof\\u{2066}\\u{200b}"
+        );
 
         #[cfg(unix)]
         {

@@ -101,9 +101,10 @@ impl StringPool {
 
 /// Trigram index mapping 3-byte substrings to package indices.
 ///
-/// At build time, extracts all trigrams from each lowercased package name.
-/// At search time, intersects the posting lists of query trigrams to produce
-/// a small candidate set, turning O(n) linear scan into O(k) where k << n.
+/// At build time, extracts all trigrams from each lowercased package name and
+/// description. At search time, intersects the posting lists of query trigrams
+/// to produce a small candidate set, turning O(n) linear scan into O(k) where
+/// k << n.
 struct TrigramIndex {
     postings: AHashMap<[u8; 3], Vec<u32>>,
 }
@@ -193,7 +194,7 @@ pub struct PackageIndex {
     pool: StringPool,
     name_to_idx: AHashMap<Arc<str>, usize>,
     bloom: PackageBloomFilter,
-    trigrams: Option<TrigramIndex>,
+    trigrams: TrigramIndex,
     rpm_summary_aliases: AHashMap<usize, Vec<u32>>,
 }
 
@@ -246,10 +247,10 @@ impl PackageIndex {
             pool: StringPool::default(),
             name_to_idx: AHashMap::with_capacity(capacity),
             bloom: PackageBloomFilter::new(capacity),
-            // Enable trigrams for both Literal and RpmIdentity so Fedora queries
-            // >= 3 bytes prefilter candidates instead of linearly scanning ~70k rows
-            // (Rust Performance Book: Cache Locality / avoiding O(n) scans).
-            trigrams: Some(TrigramIndex::new(capacity)),
+            // Enable trigrams for both Literal and RpmIdentity so queries
+            // >= 3 bytes prefilter candidates instead of linearly scanning the
+            // full catalog (Rust Performance Book: Cache Locality / avoiding O(n) scans).
+            trigrams: TrigramIndex::new(capacity),
             rpm_summary_aliases: AHashMap::new(),
         }
     }
@@ -292,12 +293,8 @@ impl PackageIndex {
             licenses: licenses.to_vec(),
             source: WirePackageSource::Official,
         });
-        if let Some(trigrams) = &mut self.trigrams {
-            trigrams.insert(&name_lower, idx as u32);
-            if self.name_kind == SearchNameKind::RpmIdentity {
-                trigrams.insert(&description_lower, idx as u32);
-            }
-        }
+        self.trigrams.insert(&name_lower, idx as u32);
+        self.trigrams.insert(&description_lower, idx as u32);
         let name_arc = self.pool.get_arc(name_offset);
         self.names.push(Arc::clone(&name_arc));
         self.name_to_idx.entry(name_arc).or_insert(idx);
@@ -346,25 +343,32 @@ impl PackageIndex {
     ) -> Self {
         let mut index = Self::with_capacity(packages.len(), name_kind);
         if name_kind == SearchNameKind::RpmIdentity {
-            packages.sort_by(|a, b| a.name.cmp(&b.name));
-            let mut idx = 0;
-            packages.dedup_by(|next, first| {
-                if next.name != first.name
-                    || next.source != crate::core::PackageSource::Official
-                    || first.source != crate::core::PackageSource::Official
-                {
-                    idx += 1;
-                    return false;
-                }
-                if next.description != first.description {
-                    let offset = index.pool.intern(&next.description.to_lowercase());
-                    let aliases = index.rpm_summary_aliases.entry(idx).or_default();
-                    if !aliases.contains(&offset) {
-                        aliases.push(offset);
-                    }
-                }
-                true
+            packages.sort_by(|a, b| {
+                a.name.cmp(&b.name).then_with(|| {
+                    (a.source != crate::core::PackageSource::Official)
+                        .cmp(&(b.source != crate::core::PackageSource::Official))
+                })
             });
+            let mut deduped: Vec<crate::core::Package> = Vec::with_capacity(packages.len());
+            for package in packages {
+                if let Some(last) = deduped.last()
+                    && last.name == package.name
+                    && last.source == crate::core::PackageSource::Official
+                    && package.source == crate::core::PackageSource::Official
+                {
+                    if package.description != last.description {
+                        let offset = index.pool.intern(&package.description.to_lowercase());
+                        let target_idx = deduped.len() - 1;
+                        let aliases = index.rpm_summary_aliases.entry(target_idx).or_default();
+                        if !aliases.contains(&offset) {
+                            aliases.push(offset);
+                        }
+                    }
+                    continue;
+                }
+                deduped.push(package);
+            }
+            packages = deduped;
         }
         for package in packages {
             let idx = index.items.len();
@@ -383,11 +387,9 @@ impl PackageIndex {
             index.items[idx].rpm_eligible = package.source == crate::core::PackageSource::Official;
             // Index deduplicated RPM summary aliases while `idx` is monotonic so
             // every trigram posting list stays strictly sorted with unique IDs.
-            if let Some(trigrams) = &mut index.trigrams
-                && let Some(aliases) = index.rpm_summary_aliases.get(&idx)
-            {
+            if let Some(aliases) = index.rpm_summary_aliases.get(&idx) {
                 for &offset in aliases {
-                    trigrams.insert(index.pool.get(offset), idx as u32);
+                    index.trigrams.insert(index.pool.get(offset), idx as u32);
                 }
             }
         }
@@ -405,16 +407,7 @@ impl PackageIndex {
             return Self::native_index(Some(package_manager.name()));
         }
 
-        std::thread::Builder::new()
-            .name("omg-index-init".to_string())
-            .spawn(move || {
-                let runtime = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()?;
-                runtime.block_on(Self::for_package_manager(package_manager))
-            })?
-            .join()
-            .map_err(|_| anyhow::anyhow!("package index initialization worker panicked"))?
+        run_blocking_init_task("omg-index-init", Self::for_package_manager(package_manager))
     }
 
     pub async fn for_package_manager(package_manager: Arc<dyn PackageManager>) -> Result<Self> {
@@ -557,44 +550,35 @@ impl PackageIndex {
             Vec::with_capacity(limit.saturating_mul(2).min(self.items.len()));
 
         // Use trigram index for queries >= 3 chars to narrow candidates
-        if let Some(candidates) = self
-            .trigrams
-            .as_ref()
-            .and_then(|index| index.candidates(&query_lower))
-        {
+        // across both names and descriptions without an O(N) fallback scan.
+        let mut name_match_count = 0;
+        if let Some(candidates) = self.trigrams.candidates(&query_lower) {
             for &idx in &candidates {
-                let item = &self.items[idx as usize];
+                let idx_usize = idx as usize;
+                let item = &self.items[idx_usize];
                 let name_lower = self.pool.get(item.name_lower_offset);
 
                 if let Some(score) =
-                    Self::score_name_match(&query_lower, &desc_finder, name_lower, idx as usize)
+                    Self::score_name_match(&query_lower, &desc_finder, name_lower, idx_usize)
                 {
                     scored_matches.push((score, idx));
-                }
-            }
-
-            // A shorter name can outrank any earlier description hit.
-            if scored_matches.len() < limit {
-                for (idx, item) in self.items.iter().enumerate() {
+                    name_match_count += 1;
+                } else if name_match_count < limit {
                     let desc_lower = self.pool.get(item.description_lower_offset);
                     if desc_finder.find(desc_lower.as_bytes()).is_some() {
-                        let name_lower = self.pool.get(item.name_lower_offset);
-                        if desc_finder.find(name_lower.as_bytes()).is_none() {
-                            scored_matches.push((
-                                RelevanceScore::new(
-                                    RelevanceScore::DESCRIPTION_ONLY,
-                                    name_lower.len(),
-                                    idx,
-                                ),
-                                idx as u32,
-                            ));
-                        }
+                        scored_matches.push((
+                            RelevanceScore::new(
+                                RelevanceScore::DESCRIPTION_ONLY,
+                                name_lower.len(),
+                                idx_usize,
+                            ),
+                            idx,
+                        ));
                     }
                 }
             }
         } else {
             // Short queries (< 3 chars): full scan (trigrams need 3+ chars)
-            let mut name_match_count = 0;
             for (idx, item) in self.items.iter().enumerate() {
                 let name_lower = self.pool.get(item.name_lower_offset);
 
@@ -709,11 +693,7 @@ impl PackageIndex {
         // Prefilter via `TrigramIndex` for queries >= 3 bytes (`memchr::memmem`
         // still verifies exact substring match on each candidate); fall back to
         // linear scan only for 1-2 byte queries.
-        if let Some(candidates) = self
-            .trigrams
-            .as_ref()
-            .and_then(|index| index.candidates(&query_lower))
-        {
+        if let Some(candidates) = self.trigrams.candidates(&query_lower) {
             for idx in candidates {
                 classify_candidate(idx as usize);
             }
@@ -854,6 +834,23 @@ impl PackageIndex {
             .map(|index| self.names[index].to_string())
             .collect()
     }
+}
+
+pub(super) fn run_blocking_init_task<T, F>(thread_name: &str, fut: F) -> Result<T>
+where
+    T: Send + 'static,
+    F: std::future::Future<Output = Result<T>> + Send + 'static,
+{
+    std::thread::Builder::new()
+        .name(thread_name.to_string())
+        .spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            runtime.block_on(fut)
+        })?
+        .join()
+        .map_err(|_| anyhow::anyhow!("{thread_name} worker panicked"))?
 }
 
 #[cfg(test)]
@@ -1873,11 +1870,67 @@ mod tests {
         assert!(index.get("firefox").is_some());
         let candidates = index
             .trigrams
-            .as_ref()
-            .expect("literal index builds trigrams")
             .candidates("firefox")
             .expect("query >= 3 bytes uses trigrams");
         assert_eq!(candidates, vec![0, 1]);
+    }
+
+    #[test]
+    fn rpm_dedup_merges_non_adjacent_official_entries_around_aur() {
+        use crate::core::Package;
+        use crate::core::PackageSource::{Aur, Official};
+        use crate::package_managers::parse_version_or_zero;
+
+        let packages = [
+            ("mixed.x86_64", "1", "Primary summary", Official),
+            ("mixed.x86_64", "2", "AUR package", Aur),
+            ("mixed.x86_64", "3", "Alternate official summary", Official),
+        ]
+        .map(|(name, version, description, source)| Package {
+            name: name.to_owned(),
+            version: parse_version_or_zero(version),
+            description: description.to_owned(),
+            source,
+            installed: false,
+        });
+        let index = PackageIndex::from_packages(Vec::from(packages), SearchNameKind::RpmIdentity);
+        assert_eq!(index.len(), 2);
+        let alt_hits = index.search("alternate official", 10);
+        assert_eq!(alt_hits.len(), 1);
+        assert_eq!(alt_hits[0].name, "mixed.x86_64");
+        assert_eq!(alt_hits[0].version, "1");
+        assert_eq!(alt_hits[0].description, "Primary summary");
+    }
+
+    #[test]
+    fn literal_trigrams_index_descriptions_and_respect_name_match_limit() {
+        let index = PackageIndex::from_records(&[
+            ("alpha-tool", "1", "name hit 1"),
+            ("beta-tool", "1", "name hit 2"),
+            ("unrelated", "1", "mentions tool in description"),
+        ]);
+        let candidates = index
+            .trigrams
+            .candidates("tool")
+            .expect("4-byte query uses trigrams");
+        assert_eq!(candidates, vec![0, 1, 2]);
+        assert_eq!(index.search("tool", 2).len(), 2);
+        let all = index.search("tool", 10);
+        assert_eq!(all.len(), 3);
+        assert_eq!(all[2].name, "unrelated");
+    }
+
+    #[test]
+    fn run_blocking_init_task_returns_value_and_maps_panics() {
+        let value = run_blocking_init_task("test-ok", async { Ok(42usize) })
+            .expect("blocking init task succeeds");
+        assert_eq!(value, 42);
+
+        let err = run_blocking_init_task::<(), _>("test-panic", async {
+            panic!("simulated init panic");
+        })
+        .expect_err("panicking worker must map to error");
+        assert!(err.to_string().contains("test-panic worker panicked"));
     }
 
     #[test]
@@ -1900,8 +1953,6 @@ mod tests {
         // and excludes unrelated rows before SearchRanker scoring.
         let candidates = index
             .trigrams
-            .as_ref()
-            .expect("RPM index must build trigrams")
             .candidates("tree")
             .expect("4-byte query must use trigrams");
         assert!(candidates.contains(&0));
@@ -1962,12 +2013,7 @@ mod tests {
 
         let disjoint =
             PackageIndex::from_records(&[("abc", "1", ""), ("bcd", "1", ""), ("cde", "1", "")]);
-        let candidates = disjoint
-            .trigrams
-            .as_ref()
-            .expect("trigrams")
-            .candidates("abcde")
-            .expect("5-byte query");
+        let candidates = disjoint.trigrams.candidates("abcde").expect("5-byte query");
         assert!(candidates.is_empty());
 
         let literal = fixture_index();

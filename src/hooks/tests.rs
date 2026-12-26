@@ -4,6 +4,10 @@ use std::collections::HashMap;
 use std::fs;
 use tempfile::tempdir;
 
+fn read_pin_file(path: &Path) -> Result<Option<String>> {
+    read_pin_file_checked(path, false, crate::config::mise_config::current_euid())
+}
+
 /// Resolution fixtures establish explicit authority before exercising PATH
 /// formatting. The unreviewed-selection regression calls the production
 /// function directly and does not use this fixture owner.
@@ -115,7 +119,7 @@ async fn fish_hook_roundtrips_backslashes_and_apostrophes_in_runtime_paths() -> 
                     version_root,
                 )
                 .expect("prepare reviewed Python path fixture");
-                hook_env_output("fish", &project)
+                hook_env_output(HookShell::Fish, &project)
             },
         )
         .expect("render the reviewed Python Fish hook");
@@ -228,10 +232,10 @@ path = "hostile"
 "#,
     )
     .unwrap();
-    for shell in ["bash", "zsh", "fish"] {
+    for shell in [HookShell::Bash, HookShell::Zsh, HookShell::Fish] {
         assert!(hook_env_output(shell, &child).unwrap().is_empty());
     }
-    let output = hook_env_output("bash", &child).unwrap();
+    let output = hook_env_output(HookShell::Bash, &child).unwrap();
     let script = format!("{output}\nprintf '%s' preserved");
     let result = std::process::Command::new("bash")
         .args(["--noprofile", "--norc", "-c", &script])
@@ -251,7 +255,7 @@ path = "hostile"
         "[env._]\nfile = 'hostile.env'\n",
     )
     .unwrap();
-    for shell in ["bash", "zsh", "fish"] {
+    for shell in [HookShell::Bash, HookShell::Zsh, HookShell::Fish] {
         assert!(hook_env_output(shell, &child).unwrap().is_empty());
     }
 }
@@ -296,7 +300,10 @@ fn hook_uninstall_preserves_symlink_managed_rc_files() {
             ("fish", ".config/fish/config.fish"),
         ] {
             let target = home.path().join(format!("managed-{shell}"));
-            let content = format!("# OMG Package Manager\n{}\n", hook_line(shell));
+            let content = format!(
+                "# OMG Package Manager\n{}\n",
+                hook_line(shell.parse().unwrap())
+            );
             fs::write(&target, &content).unwrap();
             let rc = home.path().join(relative);
             fs::create_dir_all(rc.parent().unwrap()).unwrap();
@@ -435,7 +442,7 @@ fn pyproject_requires_python_is_detected_with_raw_specifier() {
     let dir = tempdir().unwrap();
     fs::write(
         dir.path().join("pyproject.toml"),
-        "[project]\nname = \"x\"\nrequires-python = \">=3.12\"\n\n[tool.poetry]\nname = \"y\"\n",
+        "[project]\nname = \"x\"\nrequires-python = \"  >=3.12  \"\n\n[tool.poetry]\nname = \"y\"\n",
     )
     .unwrap();
 
@@ -444,7 +451,7 @@ fn pyproject_requires_python_is_detected_with_raw_specifier() {
     assert_eq!(
         versions.get("python"),
         Some(&">=3.12".to_string()),
-        "requires-python specifier must be preserved raw"
+        "requires-python specifier must be trimmed and preserved raw"
     );
 }
 
@@ -586,8 +593,8 @@ fn deno_two_component_request_selects_newest_installed_patch() {
 fn uninstall_preserves_unrelated_legacy_headers() {
     let keep = "# OMG Package Manager\r\nalias packages=omg\r\n# OMG Package Manager\r\neval \"$(omg hook zsh)\"\r\n";
     let input = format!("{keep}# OMG Package Manager\r\neval \"$(omg hook bash)\"");
-    assert_eq!(without_hook(&input, "bash"), keep);
-    assert_eq!(without_hook(keep, "bash"), keep);
+    assert_eq!(without_hook(&input, HookShell::Bash), keep);
+    assert_eq!(without_hook(keep, HookShell::Bash), keep);
 }
 
 #[test]
@@ -597,11 +604,14 @@ fn uninstall_removes_init_block_and_preserves_manual_daemon_command() {
         "{manual}# OMG shell integration\n# Start OMG daemon if not running (for 22x faster searches)\nomg daemon >/dev/null 2>&1 &\neval \"$(omg hook bash)\"\nalias ll=ls"
     );
     assert_eq!(
-        without_hook(&config, "bash"),
+        without_hook(&config, HookShell::Bash),
         format!("{manual}alias ll=ls")
     );
     assert_eq!(
-        without_hook("# OMG shell integration\nomg hook fish | source\n", "fish"),
+        without_hook(
+            "# OMG shell integration\nomg hook fish | source\n",
+            HookShell::Fish
+        ),
         ""
     );
 }
@@ -749,8 +759,9 @@ fn bash_hook_preserves_array_prompt_commands() {
         .stdout(Stdio::piped())
         .spawn()
         .expect("launch bash");
+    let bash_hook = render_hook(HookShell::Bash, "/tmp/omg.status");
     let script =
-        format!("PROMPT_COMMAND=(\"first\" \"second\")\n{BASH_HOOK}\ndeclare -p PROMPT_COMMAND\n");
+        format!("PROMPT_COMMAND=(\"first\" \"second\")\n{bash_hook}\ndeclare -p PROMPT_COMMAND\n");
     child
         .stdin
         .as_mut()
@@ -876,11 +887,10 @@ fn test_package_json_engines_and_volta() {
 #[test]
 fn runtime_path_builders_reject_parent_directory_versions() {
     let dir = tempdir().unwrap();
-    let versions_dir = dir.path().join("versions/node");
     fs::create_dir_all(dir.path().join("versions/bin")).unwrap();
 
-    assert!(node_version_bin_path(&versions_dir, "..").is_none());
-    assert!(flat_version_bin_path(&versions_dir, "..").is_none());
+    assert!(validated_runtime_bin_dir(dir.path(), "node", "..").is_none());
+    assert!(validated_runtime_bin_dir(dir.path(), "bun", "..").is_none());
 }
 
 #[test]
@@ -941,13 +951,15 @@ fn semver_range_skips_completed_versions_without_a_semver_name() {
 #[test]
 fn dotnet_exact_path_requires_a_completed_version() {
     let dir = tempdir().unwrap();
-    let versions = dir.path().join("dotnet");
-    let version = versions.join("9.0.100");
+    let version = dir.path().join("versions/dotnet/9.0.100");
     fs::create_dir_all(&version).unwrap();
-    assert!(flat_version_bin_path(&versions, "9.0.100").is_none());
+    assert!(validated_runtime_bin_dir(dir.path(), "dotnet", "9.0.100").is_none());
 
     mark_test_runtime_complete(&version).unwrap();
-    assert_eq!(flat_version_bin_path(&versions, "9.0.100"), Some(version));
+    assert_eq!(
+        validated_runtime_bin_dir(dir.path(), "dotnet", "9.0.100"),
+        Some(version)
+    );
 }
 
 #[test]
@@ -1120,8 +1132,10 @@ fn fish_hook_uses_command_guard() {
 
 #[test]
 fn zsh_and_bash_hooks_keep_command_guard() {
-    assert!(ZSH_HOOK.contains("\\command omg hook-env -s zsh"));
-    assert!(BASH_HOOK.contains("\\command omg hook-env -s bash"));
+    let zsh_hook = render_hook(HookShell::Zsh, "/tmp/omg.status");
+    let bash_hook = render_hook(HookShell::Bash, "/tmp/omg.status");
+    assert!(zsh_hook.contains("\\command omg hook-env -s zsh"));
+    assert!(bash_hook.contains("\\command omg hook-env -s bash"));
 
     for shell in ["zsh", "bash"] {
         let Some(output) =
@@ -1153,10 +1167,11 @@ fn printed_hooks_use_only_the_generated_environment_restore() {
 
 #[test]
 fn zsh_hook_registers_completions_on_load() {
-    assert!(ZSH_HOOK.contains("fpath=(\"$HOME/.oh-my-zsh/completions\" \"$HOME/.zfunc\" $fpath)"));
-    assert!(ZSH_HOOK.contains("autoload -Uz _omg"));
-    assert!(ZSH_HOOK.contains("compdef _omg omg"));
-    let registration = ZSH_HOOK
+    let zsh_hook = render_hook(HookShell::Zsh, "/tmp/omg.status");
+    assert!(zsh_hook.contains("fpath=(\"$HOME/.oh-my-zsh/completions\" \"$HOME/.zfunc\" $fpath)"));
+    assert!(zsh_hook.contains("autoload -Uz _omg"));
+    assert!(zsh_hook.contains("compdef _omg omg"));
+    let registration = zsh_hook
         .split("# ~/.zfunc is not on a default omz fpath")
         .nth(1)
         .expect("completion registration block");
@@ -1202,8 +1217,8 @@ fn malformed_cwd_pin_degrades_to_empty_versions() {
 fn malformed_cwd_pin_hook_env_succeeds_with_no_path_output() -> Result<()> {
     let dir = tempdir()?;
     fs::write(dir.path().join("package.json"), "not json")?;
-    for shell in ["fish", "bash", "zsh"] {
-        assert_eq!(hook_env_output(shell, dir.path())?, "", "{shell}");
+    for shell in [HookShell::Fish, HookShell::Bash, HookShell::Zsh] {
+        assert_eq!(hook_env_output(shell, dir.path())?, "", "{shell:?}");
     }
     Ok(())
 }
@@ -1453,14 +1468,14 @@ fn malformed_ancestor_mise_configuration_does_not_discard_child_pins() {
 
 #[test]
 fn global_json_sdk_version_pins_dotnet() {
-    let dir = tempdir().unwrap();
-    fs::write(
-        dir.path().join("global.json"),
+    let path = Path::new("global.json");
+    let mut versions = HashMap::new();
+    parse_global_json_content(
+        path,
         "{ \"sdk\": { \"version\": \"9.0.100\", \"rollForward\": \"latestMajor\" } }",
+        &mut versions,
     )
     .unwrap();
-    let mut versions = HashMap::new();
-    parse_global_json_file(&dir.path().join("global.json"), &mut versions).unwrap();
     assert_eq!(versions.get("dotnet").map(String::as_str), Some("9.0.100"));
 
     // Missing or version-less SDK tables are a no-op, not an error.
@@ -1469,10 +1484,8 @@ fn global_json_sdk_version_pins_dotnet() {
         "{ \"sdk\": {} }",
         "{ \"sdk\": { \"version\": \"\" } }",
     ] {
-        let bare = tempdir().unwrap();
-        fs::write(bare.path().join("global.json"), content).unwrap();
         let mut empty = HashMap::new();
-        parse_global_json_file(&bare.path().join("global.json"), &mut empty).unwrap();
+        parse_global_json_content(path, content, &mut empty).unwrap();
         assert!(empty.is_empty(), "content {content:?} must yield no pins");
     }
 }
@@ -1487,18 +1500,17 @@ fn mise_toml_end_to_end_detection() {
 
 #[test]
 fn tool_versions_and_go_mod_ignore_comments_and_tabs() {
-    let dir = tempdir().unwrap();
-    let tv = dir.path().join(".tool-versions");
-    fs::write(&tv, "# node 18.0.0\nnodejs 22.1.0 # lts\n").unwrap();
     let mut versions = HashMap::new();
-    parse_tool_versions_file(&tv, &mut versions).unwrap();
+    parse_tool_versions_content("# node 18.0.0\nnodejs 22.1.0 # lts\n", &mut versions);
     assert_eq!(versions.get("node").map(String::as_str), Some("22.1.0"));
     assert!(!versions.contains_key("#"));
 
-    let gomod = dir.path().join("go.mod");
-    fs::write(&gomod, "module example.com/app\n\ngo\t1.23.4 // pinned\n").unwrap();
     let mut go_versions = HashMap::new();
-    parse_go_mod_file(&gomod, "go", &mut go_versions).unwrap();
+    parse_go_mod_content(
+        "module example.com/app\n\ngo\t1.23.4 // pinned\n",
+        "go",
+        &mut go_versions,
+    );
     assert_eq!(go_versions.get("go").map(String::as_str), Some("1.23.4"));
 }
 
@@ -1553,16 +1565,19 @@ fn selected_runtime_paths_are_deterministically_sorted() -> Result<()> {
 
 #[test]
 fn zsh_hook_preserves_previous_exit_status() {
-    assert!(ZSH_HOOK.contains("local previous_exit_status=$?"));
-    assert!(ZSH_HOOK.contains("return $previous_exit_status"));
+    let zsh_hook = render_hook(HookShell::Zsh, "/tmp/omg.status");
+    assert!(zsh_hook.contains("local previous_exit_status=$?"));
+    assert!(zsh_hook.contains("return $previous_exit_status"));
 }
 
 #[test]
 fn hook_and_completion_scripts_bypass_aliases_and_functions() {
-    assert!(ZSH_HOOK.contains(r"\command omg explicit --count"));
-    assert!(BASH_HOOK.contains(r"\command omg explicit --count"));
-    assert!(!ZSH_HOOK.contains("{ command omg "));
-    assert!(!BASH_HOOK.contains("{ command omg "));
+    let zsh_hook = render_hook(HookShell::Zsh, "/tmp/omg.status");
+    let bash_hook = render_hook(HookShell::Bash, "/tmp/omg.status");
+    assert!(zsh_hook.contains(r"\command omg explicit --count"));
+    assert!(bash_hook.contains(r"\command omg explicit --count"));
+    assert!(!zsh_hook.contains("{ command omg "));
+    assert!(!bash_hook.contains("{ command omg "));
 
     let bash_comp = include_str!("completions/bash.sh");
     let zsh_comp = include_str!("completions/zsh.zsh");
@@ -1584,8 +1599,9 @@ fn bash_reset_path_filters_exact_segments_without_globbing() {
         .stdout(Stdio::piped())
         .spawn()
         .expect("launch bash");
+    let bash_hook = render_hook(HookShell::Bash, "/tmp/omg.status");
     let script = format!(
-        r#"{BASH_HOOK}
+        r#"{bash_hook}
 PATH="/venv/bin:/tmp/a[1]/bin:/tmp/a1/bin:/tmp/a[1]/bin:/usr/bin"
 VIRTUAL_ENV="/venv"
 _OLD_VIRTUAL_PATH="/tmp/a[1]/bin:/usr/bin"
