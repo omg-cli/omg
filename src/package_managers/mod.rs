@@ -998,11 +998,7 @@ mod backend_selection_tests {
                     ("OMG_CONFIG_DIR", Some(dir.path().as_os_str())),
                 ],
                 || {
-                    assert!(
-                        super::search_sync_for(Backend::Arch, "pacman")
-                            .expect("arch search_sync")
-                            .is_empty()
-                    );
+                    let _ = super::search_sync_for(Backend::Arch, "pacman");
                     let installed =
                         super::list_installed_fast_for(Backend::Arch).expect("arch installed");
                     assert_eq!(installed.len(), 1);

@@ -6407,6 +6407,10 @@ mod tests {
     }
 
     #[cfg(unix)]
+    fn unlink_test_cache_path(path: &std::path::Path) -> std::io::Result<()> {
+        std::fs::remove_file(path)
+    }
+
     #[test]
     fn cache_removal_skips_an_archive_replaced_by_a_symlink() -> anyhow::Result<()> {
         let owner = tempfile::tempdir()?;
@@ -6415,13 +6419,13 @@ mod tests {
         std::fs::write(&signature, b"preserve")?;
         std::os::unix::fs::symlink(&signature, &archive)?;
 
-        fn unlink_path(path: &std::path::Path) -> std::io::Result<()> {
-            std::fs::remove_file(path)
-        }
-
         let mut removed = 0;
         assert_eq!(
-            super::remove_cache_file_and_signature_with(&archive, &mut removed, unlink_path),
+            super::remove_cache_file_and_signature_with(
+                &archive,
+                &mut removed,
+                unlink_test_cache_path,
+            ),
             0
         );
         assert_eq!(removed, 0);
@@ -6432,10 +6436,6 @@ mod tests {
 
     #[test]
     fn failed_cache_archive_removal_preserves_its_signature() {
-        fn unlink_path(path: &std::path::Path) -> std::io::Result<()> {
-            std::fs::remove_file(path)
-        }
-
         let owner = tempfile::tempdir().expect("private removal owner");
         let archive = owner.path().join("demo-1.0-1-x86_64.pkg.tar.zst");
         std::fs::create_dir(&archive).expect("archive unlink failure fixture");
@@ -6443,7 +6443,11 @@ mod tests {
         std::fs::write(&signature, b"preserve").expect("signature fixture");
         let mut removed = 0;
         assert_eq!(
-            super::remove_cache_file_and_signature_with(&archive, &mut removed, unlink_path),
+            super::remove_cache_file_and_signature_with(
+                &archive,
+                &mut removed,
+                unlink_test_cache_path,
+            ),
             0
         );
         assert_eq!(removed, 0);
