@@ -1037,7 +1037,6 @@ mod tests {
                 ("OMG_TEST_MODE", Some(std::ffi::OsStr::new("1"))),
                 ("OMG_TEST_DISTRO", Some(std::ffi::OsStr::new("arch"))),
                 ("OMG_DATA_DIR", Some(data_dir.path().as_os_str())),
-                ("OMG_PACMAN_CONF", Some(pacman_conf.as_os_str())),
                 ("OMG_NATIVE_TEST_DATA_DIR", Some(std::ffi::OsStr::new("1"))),
             ],
             || super::display_detailed_info(&info, crate::package_managers::Backend::Arch),
