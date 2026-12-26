@@ -9,11 +9,46 @@ use std::path::{Path, PathBuf};
 
 use crate::cli::{Cli, style};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CompletionShell {
+    Bash,
+    Zsh,
+    Fish,
+    PowerShell,
+    Pwsh,
+    Elvish,
+}
+
+impl std::str::FromStr for CompletionShell {
+    type Err = anyhow::Error;
+
+    fn from_str(shell: &str) -> Result<Self> {
+        if shell.eq_ignore_ascii_case("bash") {
+            Ok(Self::Bash)
+        } else if shell.eq_ignore_ascii_case("zsh") {
+            Ok(Self::Zsh)
+        } else if shell.eq_ignore_ascii_case("fish") {
+            Ok(Self::Fish)
+        } else if shell.eq_ignore_ascii_case("powershell") {
+            Ok(Self::PowerShell)
+        } else if shell.eq_ignore_ascii_case("pwsh") {
+            Ok(Self::Pwsh)
+        } else if shell.eq_ignore_ascii_case("elvish") {
+            Ok(Self::Elvish)
+        } else {
+            anyhow::bail!(
+                "Unsupported shell: {shell}. Supported: bash, zsh, fish, powershell, elvish"
+            )
+        }
+    }
+}
+
 /// Generate and optionally install shell completions
 pub fn generate_completions(shell: &str, to_stdout: bool) -> Result<()> {
+    let shell: CompletionShell = shell.parse()?;
     if to_stdout {
         // Just print to stdout
-        print_completions(shell)?;
+        print_completions(shell);
     } else {
         // Install to appropriate location
         install_completions(shell)?;
@@ -22,32 +57,26 @@ pub fn generate_completions(shell: &str, to_stdout: bool) -> Result<()> {
 }
 
 /// Print completions to stdout
-fn print_completions(shell: &str) -> Result<()> {
-    match shell.to_lowercase().as_str() {
-        "bash" => {
+fn print_completions(shell: CompletionShell) {
+    match shell {
+        CompletionShell::Bash => {
             println!("{}", include_str!("completions/bash.sh"));
         }
-        "zsh" => {
+        CompletionShell::Zsh => {
             println!("{}", include_str!("completions/zsh.zsh"));
         }
-        "fish" => {
+        CompletionShell::Fish => {
             println!("{}", include_str!("completions/fish.fish"));
         }
-        "powershell" | "pwsh" => {
+        CompletionShell::PowerShell | CompletionShell::Pwsh => {
             let mut cmd = Cli::command();
             generate(Shell::PowerShell, &mut cmd, "omg", &mut io::stdout());
         }
-        "elvish" => {
+        CompletionShell::Elvish => {
             let mut cmd = Cli::command();
             generate(Shell::Elvish, &mut cmd, "omg", &mut io::stdout());
         }
-        _ => {
-            anyhow::bail!(
-                "Unsupported shell: {shell}. Supported: bash, zsh, fish, powershell, elvish"
-            );
-        }
     }
-    Ok(())
 }
 
 fn write_completion_safely(path: &Path, content: &[u8]) -> Result<()> {
@@ -75,11 +104,11 @@ fn write_completion_safely(path: &Path, content: &[u8]) -> Result<()> {
 }
 
 /// Install completions to the appropriate location
-fn install_completions(shell: &str) -> Result<()> {
+fn install_completions(shell: CompletionShell) -> Result<()> {
     let home = dirs::home_dir().context("Could not find home directory")?;
 
-    match shell.to_lowercase().as_str() {
-        "bash" => {
+    match shell {
+        CompletionShell::Bash => {
             // Install to ~/.local/share/bash-completion/completions/
             let dir = home.join(".local/share/bash-completion/completions");
             fs::create_dir_all(&dir)?;
@@ -100,7 +129,7 @@ fn install_completions(shell: &str) -> Result<()> {
                 style::accent("source ~/.local/share/bash-completion/completions/omg")
             );
         }
-        "zsh" => {
+        CompletionShell::Zsh => {
             let zfunc_dir = home.join(".zfunc");
             fs::create_dir_all(&zfunc_dir)?;
             let zfunc_path = zfunc_dir.join("_omg");
@@ -132,7 +161,7 @@ fn install_completions(shell: &str) -> Result<()> {
             }
             println!("  {}", style::accent("autoload -Uz compinit && compinit"));
         }
-        "fish" => {
+        CompletionShell::Fish => {
             // Install to ~/.config/fish/completions/
             let dir = home.join(".config/fish/completions");
             fs::create_dir_all(&dir)?;
@@ -149,14 +178,14 @@ fn install_completions(shell: &str) -> Result<()> {
             println!();
             println!("  Restart your shell to enable completions.");
         }
-        "powershell" | "pwsh" => {
+        CompletionShell::PowerShell | CompletionShell::Pwsh => {
             // Print instructions - PowerShell is complex
             let mut content = Vec::new();
             let mut cmd = Cli::command();
             generate(Shell::PowerShell, &mut cmd, "omg", &mut content);
 
             #[cfg(windows)]
-            let profile_dir = if shell.eq_ignore_ascii_case("pwsh") {
+            let profile_dir = if shell == CompletionShell::Pwsh {
                 home.join("Documents/PowerShell")
             } else {
                 home.join("Documents/WindowsPowerShell")
@@ -177,7 +206,7 @@ fn install_completions(shell: &str) -> Result<()> {
             let escaped = path.display().to_string().replace('\'', "''");
             println!("  {}", style::accent(&format!(". '{escaped}'")));
         }
-        "elvish" => {
+        CompletionShell::Elvish => {
             let dir = home.join(".config/elvish/lib");
             fs::create_dir_all(&dir)?;
             let path = dir.join("omg.elv");
@@ -196,11 +225,6 @@ fn install_completions(shell: &str) -> Result<()> {
             println!("  Add this to your rc.elv:");
             println!("  {}", style::accent("use omg"));
         }
-        _ => {
-            anyhow::bail!(
-                "Unsupported shell: {shell}. Supported: bash, zsh, fish, powershell, elvish"
-            );
-        }
     }
 
     Ok(())
@@ -217,7 +241,14 @@ fn oh_my_zsh_completions_dir(home: &Path) -> Option<PathBuf> {
             known.then_some(fallback)
         })?;
     let completions = omz_root.join("completions");
-    fs::create_dir_all(&completions).ok()?;
+    if let Err(error) = fs::create_dir_all(&completions) {
+        tracing::warn!(
+            path = %completions.display(),
+            %error,
+            "Failed to create Oh My Zsh completions directory; falling back to ~/.zfunc"
+        );
+        return None;
+    }
     Some(completions)
 }
 
@@ -247,7 +278,7 @@ mod tests {
                 Some(home.path()),
                 "dirs::home_dir must honor HOME"
             );
-            install_completions("zsh").unwrap();
+            install_completions(CompletionShell::Zsh).unwrap();
             assert!(omz.join("_omg").is_file());
             assert!(home.path().join(".zfunc").join("_omg").is_file());
         });
@@ -264,7 +295,7 @@ mod tests {
         let vars: Vec<(&str, Option<&str>)> =
             vec![("HOME", Some(home_str.as_str())), ("ZSH", None)];
         temp_env::with_vars(&vars, || {
-            install_completions("zsh").unwrap();
+            install_completions(CompletionShell::Zsh).unwrap();
             assert!(omz.join("completions").join("_omg").is_file());
         });
     }
@@ -277,7 +308,7 @@ mod tests {
         let vars: Vec<(&str, Option<&str>)> =
             vec![("HOME", Some(home_str.as_str())), ("ZSH", None)];
         temp_env::with_vars(&vars, || {
-            install_completions("zsh").unwrap();
+            install_completions(CompletionShell::Zsh).unwrap();
             assert!(home.path().join(".zfunc").join("_omg").is_file());
             assert!(
                 !home
@@ -288,6 +319,50 @@ mod tests {
                     .is_file()
             );
         });
+    }
+
+    #[serial_test::serial]
+    #[test]
+    fn oh_my_zsh_completions_dir_returns_none_when_creation_fails() {
+        let home = tempdir().unwrap();
+        let omz = home.path().join(".oh-my-zsh");
+        fs::create_dir_all(&omz).unwrap();
+        fs::write(omz.join("oh-my-zsh.sh"), "# stub\n").unwrap();
+        // Blocking regular file where the `completions` directory would be created.
+        fs::write(omz.join("completions"), "not a directory").unwrap();
+        temp_env::with_var("ZSH", None::<&str>, || {
+            assert!(oh_my_zsh_completions_dir(home.path()).is_none());
+        });
+    }
+
+    #[test]
+    fn completion_shell_parses_case_insensitively_and_rejects_unknown() {
+        assert_eq!(
+            "BASH".parse::<CompletionShell>().unwrap(),
+            CompletionShell::Bash
+        );
+        assert_eq!(
+            "Zsh".parse::<CompletionShell>().unwrap(),
+            CompletionShell::Zsh
+        );
+        assert_eq!(
+            "fish".parse::<CompletionShell>().unwrap(),
+            CompletionShell::Fish
+        );
+        assert_eq!(
+            "PowerShell".parse::<CompletionShell>().unwrap(),
+            CompletionShell::PowerShell
+        );
+        assert_eq!(
+            "PWSH".parse::<CompletionShell>().unwrap(),
+            CompletionShell::Pwsh
+        );
+        assert_eq!(
+            "Elvish".parse::<CompletionShell>().unwrap(),
+            CompletionShell::Elvish
+        );
+        assert!("tcsh".parse::<CompletionShell>().is_err());
+        assert!(generate_completions("tcsh", true).is_err());
     }
 
     #[test]
@@ -324,18 +399,18 @@ mod tests {
         let home = tempdir().unwrap();
         let home_str = home.path().to_string_lossy().into_owned();
         temp_env::with_var("HOME", Some(home_str.as_str()), || {
-            install_completions("fish").unwrap();
+            install_completions(CompletionShell::Fish).unwrap();
             assert!(
                 home.path()
                     .join(".config/fish/completions/omg.fish")
                     .is_file()
             );
 
-            install_completions("powershell").unwrap();
+            install_completions(CompletionShell::PowerShell).unwrap();
             #[cfg(not(windows))]
             assert!(home.path().join(".config/powershell/omg.ps1").is_file());
 
-            install_completions("elvish").unwrap();
+            install_completions(CompletionShell::Elvish).unwrap();
             assert!(home.path().join(".config/elvish/lib/omg.elv").is_file());
         });
     }

@@ -95,11 +95,6 @@ pub enum KeyserverError {
     },
     #[error("Timeout fetching key {key_id} from {keyserver}")]
     Timeout { key_id: String, keyserver: String },
-    #[error("Invalid key ID")]
-    InvalidLookupKeyId {
-        #[source]
-        source: SequoiaSource,
-    },
     #[error("Failed to run GnuPG while {operation}")]
     GnuPgLaunch {
         operation: &'static str,
@@ -172,19 +167,17 @@ fn validate_fetched_cert(
     Ok(())
 }
 
-/// Fetch a key from an explicit keyserver URL (`hkps://` or `https://`).
-///
-/// The response is bounded in size, matched against the requested key
-/// handle, validated against OpenPGP policy/liveness/revocation, and bounded
-/// by a hard timeout.
-async fn fetch_key_from(key_id: &str, keyserver_url: &str) -> Result<Cert, KeyserverError> {
+fn parse_lookup_key_handle(key_id: &str) -> Result<(KeyHandle, String), KeyserverError> {
     let safe_key_id = sanitize_field(key_id);
     let trimmed_key_id = key_id.trim();
     let normalized_hex = trimmed_key_id
         .strip_prefix("0x")
         .or_else(|| trimmed_key_id.strip_prefix("0X"))
         .unwrap_or(trimmed_key_id);
-    if normalized_hex.len() < 16 {
+    if !normalized_hex.is_empty()
+        && normalized_hex.len() < 16
+        && normalized_hex.bytes().all(|b| b.is_ascii_hexdigit())
+    {
         return Err(KeyserverError::CertificateUnusable {
             key_id: safe_key_id,
             reason: "short 32-bit OpenPGP key IDs are rejected; provide a 64-bit key ID or full fingerprint",
@@ -196,6 +189,16 @@ async fn fetch_key_from(key_id: &str, keyserver_url: &str) -> Result<Cert, Keyse
             key_id: safe_key_id.clone(),
             source: SequoiaSource(source),
         })?;
+    Ok((key_handle, safe_key_id))
+}
+
+/// Fetch a key from an explicit keyserver URL (`hkps://` or `https://`).
+///
+/// The response is bounded in size, matched against the requested key
+/// handle, validated against OpenPGP policy/liveness/revocation, and bounded
+/// by a hard timeout.
+async fn fetch_key_from(key_id: &str, keyserver_url: &str) -> Result<Cert, KeyserverError> {
+    let (key_handle, safe_key_id) = parse_lookup_key_handle(key_id)?;
     let (lookup_url, safe_keyserver) = keyserver_lookup_url(keyserver_url, &key_handle)?;
     fetch_key_from_url(
         &key_handle,
@@ -401,12 +404,7 @@ fn gnupg_command_with(
 
 /// Query GnuPG's native keybox instead of parsing `pubring.kbx` as OpenPGP packets.
 pub fn is_key_in_gnupg(key_id: &str, gnupg_home: &Path) -> Result<bool, KeyserverError> {
-    let handle =
-        key_id
-            .parse::<KeyHandle>()
-            .map_err(|source| KeyserverError::InvalidLookupKeyId {
-                source: SequoiaSource(source),
-            })?;
+    let (handle, _) = parse_lookup_key_handle(key_id)?;
     match validate_gnupg_home(gnupg_home) {
         Ok(()) => {}
         Err(KeyserverError::GnuPgLaunch { source, .. })
@@ -508,17 +506,6 @@ fn ensure_gnupg_home(gnupg_home: &Path) -> Result<(), KeyserverError> {
     }
 }
 
-fn staging_cert_error(source: io::Error) -> KeyserverError {
-    KeyserverError::GnuPgLaunch {
-        operation: "staging a certificate",
-        source,
-    }
-}
-
-fn finish_staged_certificate_flush(result: io::Result<()>) -> Result<(), KeyserverError> {
-    result.map_err(staging_cert_error)
-}
-
 /// Import a verified certificate through GnuPG so it updates `pubring.kbx`
 /// using the keybox format GnuPG owns.
 pub fn import_key_into_gnupg(cert: &Cert, gnupg_home: &Path) -> Result<(), KeyserverError> {
@@ -527,12 +514,12 @@ pub fn import_key_into_gnupg(cert: &Cert, gnupg_home: &Path) -> Result<(), Keyse
 
     ensure_gnupg_home(gnupg_home)?;
 
-    // Trust-on-first-use: this key has no fingerprint pinning. Say so on
-    // stderr so a silent import never surprises the operator.
-    eprintln!(
-        "Trust-on-first-use: importing PGP key {} into {}",
-        cert.fingerprint(),
-        sanitize_field(&gnupg_home.display().to_string())
+    // Trust-on-first-use: this key has no fingerprint pinning. Log a warning so
+    // a silent import never surprises the operator.
+    tracing::warn!(
+        fingerprint = %cert.fingerprint(),
+        gnupg_home = %sanitize_field(&gnupg_home.display().to_string()),
+        "Trust-on-first-use: importing PGP key into GnuPG keyring"
     );
     // Stage inside the validated 0o700 GnuPG home with 0o600 permissions
     // instead of shared /tmp (CWE-377 / CWE-295).
@@ -543,34 +530,49 @@ pub fn import_key_into_gnupg(cert: &Cert, gnupg_home: &Path) -> Result<(), Keyse
         use std::os::unix::fs::PermissionsExt as _;
         builder.permissions(std::fs::Permissions::from_mode(0o600));
     }
-    let mut certificate = builder
-        .tempfile_in(gnupg_home)
-        .map_err(staging_cert_error)?;
+    let mut certificate =
+        builder
+            .tempfile_in(gnupg_home)
+            .map_err(|source| KeyserverError::GnuPgLaunch {
+                operation: "staging a certificate",
+                source,
+            })?;
     cert.serialize(&mut certificate)
         .map_err(|source| KeyserverError::Serialize {
             source: SequoiaSource(source),
         })?;
-    let flushed = certificate
+    certificate
         .flush()
-        .and_then(|()| certificate.as_file().sync_all());
-    finish_staged_certificate_flush(flushed)?;
+        .and_then(|()| certificate.as_file().sync_all())
+        .map_err(|source| KeyserverError::GnuPgLaunch {
+            operation: "staging a certificate",
+            source,
+        })?;
 
-    let status = gnupg_command(gnupg_home)?
+    let output = gnupg_command(gnupg_home)?
         .arg("--import")
         .arg(certificate.path())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
+        .stderr(std::process::Stdio::piped())
+        .output()
         .map_err(|source| KeyserverError::GnuPgLaunch {
             operation: "importing a certificate",
             source,
         })?;
-    if status.success() {
+    if output.status.success() {
         Ok(())
     } else {
+        let stderr = sanitize_field(&String::from_utf8_lossy(&output.stderr));
+        if !stderr.trim().is_empty() {
+            tracing::warn!(
+                status = %output.status,
+                stderr = %stderr.trim(),
+                "GnuPG certificate import failed"
+            );
+        }
         Err(KeyserverError::GnuPgFailed {
             operation: "importing a certificate",
-            status,
+            status: output.status,
         })
     }
 }
@@ -896,11 +898,10 @@ mod tests {
             .expect_err("mismatched handle must fail");
         assert!(!err.to_string().is_empty());
 
-        assert!(
-            fetch_key_from("not-a-key-id", "hkps://keys.openpgp.org")
-                .await
-                .is_err()
-        );
+        assert!(matches!(
+            fetch_key_from("not-a-key-id", "hkps://keys.openpgp.org").await,
+            Err(KeyserverError::InvalidKeyId { .. })
+        ));
         assert!(fetch_key_from(&fp, "http://127.0.0.1:1").await.is_err());
     }
 
@@ -931,15 +932,15 @@ mod tests {
             Err(KeyserverError::CertificatePolicy { .. })
         ));
 
-        // 2. is_key_in_gnupg invalid key ID + flush_staged_certificate error
+        // 2. is_key_in_gnupg invalid and short 32-bit key IDs
         let dir = tempfile::tempdir().expect("tempdir");
         assert!(matches!(
             is_key_in_gnupg("not-a-valid-key-id", dir.path()),
-            Err(KeyserverError::InvalidLookupKeyId { .. })
+            Err(KeyserverError::InvalidKeyId { .. })
         ));
         assert!(matches!(
-            finish_staged_certificate_flush(Err(io::Error::other("flush failed"))),
-            Err(KeyserverError::GnuPgLaunch { .. })
+            is_key_in_gnupg("0xDEADBEEF", dir.path()),
+            Err(KeyserverError::CertificateUnusable { .. })
         ));
 
         // 3. Closed loopback port -> Fetch error
@@ -1191,10 +1192,6 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let blocker = dir.path().join("blocker");
         std::fs::write(&blocker, b"x").expect("write blocker");
-        assert!(matches!(
-            staging_cert_error(io::Error::other("io")),
-            KeyserverError::GnuPgLaunch { .. }
-        ));
         assert!(import_key_into_gnupg(&public_cert, &blocker).is_err());
     }
 }

@@ -98,6 +98,8 @@ pub enum SlsaError {
     },
     #[error("Invalid Sigstore bundle: {reason}")]
     BundleInvalid { reason: String },
+    #[error("Pinned Fulcio trust anchor is malformed (build-time misconfiguration)")]
+    FulcioTrustRootMalformed,
 }
 
 /// SLSA Level definitions per SLSA v1.0 specification
@@ -134,61 +136,31 @@ pub struct RekorEntry {
     pub body: String,
 }
 
-/// SLSA provenance attestation
-#[derive(Debug, Serialize, Deserialize, Clone)]
-#[serde(rename_all = "camelCase")]
-pub struct SlsaProvenance {
-    pub build_type: String,
-    pub builder: SlsaBuilder,
-    pub invocation: Option<SlsaInvocation>,
-    pub build_config: Option<serde_json::Value>,
-    pub metadata: Option<SlsaMetadata>,
-    pub materials: Vec<SlsaMaterial>,
-}
-
-#[derive(Debug, Serialize, Deserialize, Clone)]
-pub struct SlsaBuilder {
-    pub id: String,
-}
-
-#[derive(Debug, Serialize, Deserialize, Clone)]
-#[serde(rename_all = "camelCase")]
-pub struct SlsaInvocation {
-    pub config_source: Option<ConfigSource>,
-}
-
-#[derive(Debug, Serialize, Deserialize, Clone)]
-pub struct ConfigSource {
-    pub uri: String,
-    pub digest: Option<std::collections::HashMap<String, String>>,
-}
-
-#[derive(Debug, Serialize, Deserialize, Clone)]
-#[serde(rename_all = "camelCase")]
-pub struct SlsaMetadata {
-    pub build_invocation_id: Option<String>,
-    pub build_started_on: Option<String>,
-    pub build_finished_on: Option<String>,
-    pub completeness: Option<SlsaCompleteness>,
-    pub reproducible: Option<bool>,
-}
-
-#[derive(Debug, Serialize, Deserialize, Clone)]
-pub struct SlsaCompleteness {
-    pub parameters: bool,
-    pub environment: bool,
-    pub materials: bool,
-}
-
-#[derive(Debug, Serialize, Deserialize, Clone)]
-pub struct SlsaMaterial {
-    pub uri: String,
-    pub digest: std::collections::HashMap<String, String>,
+/// Validate that local provenance text is a JSON object with the required
+/// SLSA provenance shape (`buildType`, `builder.id`, `materials`).
+fn validate_local_provenance_json(content: &str) -> Result<(), SlsaError> {
+    #[derive(Deserialize)]
+    struct BuilderCheck {
+        #[serde(rename = "id")]
+        _id: String,
+    }
+    #[derive(Deserialize)]
+    struct ProvenanceCheck {
+        #[serde(rename = "buildType")]
+        _build_type: String,
+        #[serde(rename = "builder")]
+        _builder: BuilderCheck,
+        #[serde(rename = "materials")]
+        _materials: Vec<Value>,
+    }
+    let _: ProvenanceCheck =
+        serde_json::from_str(content).map_err(|source| SlsaError::ProvenanceParse { source })?;
+    Ok(())
 }
 
 /// Verification result with detailed information.
 #[derive(Debug, Clone)]
-pub struct VerificationResult {
+pub struct SlsaVerificationResult {
     /// True only after cryptographic verification succeeded: a Rekor
     /// hashedrekord entry whose embedded signature over the artifact digest
     /// verifies against its embedded public key.
@@ -204,9 +176,6 @@ pub struct VerificationResult {
     /// Human-readable reason the artifact is not verified.
     pub error: Option<String>,
 }
-
-/// Alias retained for callers referencing the verification result by SLSA name.
-pub type SlsaVerificationResult = VerificationResult;
 
 /// SLSA verification engine using Sigstore
 #[derive(Debug, Clone)]
@@ -224,7 +193,7 @@ impl Default for SlsaVerifier {
 /// Evidence available to [`classify_slsa_evidence`]. None of these are a
 /// completed in-toto/SLSA verification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SlsaEvidence {
+enum SlsaEvidence {
     None,
     /// Local JSON parsed as provenance, with no signature check.
     UnsignedLocalJson,
@@ -235,7 +204,7 @@ pub enum SlsaEvidence {
 /// Map raw evidence to a result. A Rekor UUID or unsigned JSON file is not
 /// SLSA L1/L2 and must not be reported as verified.
 #[must_use]
-pub fn classify_slsa_evidence(evidence: SlsaEvidence) -> VerificationResult {
+fn classify_slsa_evidence(evidence: SlsaEvidence) -> SlsaVerificationResult {
     match evidence {
         SlsaEvidence::None => slsa_unverified("No verified SLSA provenance"),
         SlsaEvidence::UnsignedLocalJson => {
@@ -247,8 +216,8 @@ pub fn classify_slsa_evidence(evidence: SlsaEvidence) -> VerificationResult {
     }
 }
 
-fn slsa_unverified(error: &str) -> VerificationResult {
-    VerificationResult {
+fn slsa_unverified(error: &str) -> SlsaVerificationResult {
+    SlsaVerificationResult {
         verified: false,
         slsa_level: SlsaLevel::None,
         transparency_log_entry: None,
@@ -256,6 +225,26 @@ fn slsa_unverified(error: &str) -> VerificationResult {
         build_timestamp: None,
         error: Some(error.to_string()),
     }
+}
+
+fn verified_rekor_entry_result(uuid: String, signer: String) -> SlsaVerificationResult {
+    SlsaVerificationResult {
+        verified: true,
+        // A hashedrekord plus a valid SET proves the artifact signature and
+        // signed entry data, but this path does not verify a Merkle inclusion
+        // proof or build provenance.
+        slsa_level: SlsaLevel::None,
+        transparency_log_entry: Some(uuid),
+        builder_id: Some(signer),
+        build_timestamp: None,
+        error: None,
+    }
+}
+
+fn rekor_index_hit_result(uuid: String) -> SlsaVerificationResult {
+    let mut result = classify_slsa_evidence(SlsaEvidence::RekorIndexHit);
+    result.transparency_log_entry = Some(uuid);
+    result
 }
 
 fn rekor_http_must_succeed(status: reqwest::StatusCode) -> Result<(), RekorError> {
@@ -281,20 +270,46 @@ fn required_u64(value: &Value, uuid: &str, field: &'static str) -> Result<u64, R
     }
 }
 
-/// Verify an entry's SignedEntryTimestamp (SET) against the pinned Rekor
-/// public key before its contents (body, integratedTime) may be trusted.
-/// The Fulcio chain-time check in `verify_rekor_entry` relies on
-/// `integrated_time`, so an unauthenticated timestamp would let a TLS-level
-/// attacker forge certificate validity windows.
-#[cfg(test)]
-fn parse_rekor_entry(
-    requested_uuid: &str,
-    entry_map: HashMap<String, Value>,
-) -> Result<RekorEntry, RekorError> {
-    let key = rekor_verifying_key()?;
-    parse_rekor_entry_with_key(requested_uuid, entry_map, key)
+/// Decode and verify a Rekor SignedEntryTimestamp (SET) against `key`.
+///
+/// The entry's `integrated_time` feeds the Fulcio certificate-validity
+/// decision, so it must be authenticated by the log itself, not by the TLS
+/// channel alone.
+fn verify_rekor_set(
+    uuid: &str,
+    log_id_hex: &str,
+    log_index: u64,
+    integrated_time: u64,
+    body: &str,
+    set_b64: &str,
+    key: &p256::ecdsa::VerifyingKey,
+) -> Result<(), RekorError> {
+    use base64::Engine as _;
+
+    let set_bytes = base64::engine::general_purpose::STANDARD
+        .decode(set_b64.trim())
+        .map_err(|_| RekorError::EntrySetMalformed {
+            uuid: uuid.to_string(),
+        })?;
+    // Reconstructing the signed bytes interpolates `log_id_hex` and `body` raw
+    // into the JSON template, so a value containing `"` or `\` would splice
+    // attacker-chosen JSON into the payload the SET is checked against. The
+    // canonicalizer refuses such values; treat that as a malformed entry
+    // rather than verifying over reconstructed bytes.
+    let canonical = canonical_set_payload(log_id_hex, log_index, integrated_time, body)
+        .ok_or_else(|| RekorError::EntrySetMalformed {
+            uuid: uuid.to_string(),
+        })?;
+    if !verify_set_signature(canonical.as_bytes(), &set_bytes, key) {
+        return Err(RekorError::EntrySetVerificationFailed {
+            uuid: uuid.to_string(),
+        });
+    }
+    Ok(())
 }
 
+/// Verify an entry's SignedEntryTimestamp (SET) against `key` before its
+/// contents (`body`, `integratedTime`) may be trusted.
 fn parse_rekor_entry_with_key(
     requested_uuid: &str,
     mut entry_map: HashMap<String, Value>,
@@ -334,33 +349,15 @@ fn parse_rekor_entry_with_key(
             field: "verification.signedEntryTimestamp",
         })?;
 
-    // Refuse entries whose SET cannot be verified: the entry's integrated
-    // time feeds the Fulcio certificate-validity decision, so it must be
-    // authenticated by the log itself, not by the TLS channel alone.
-    let set_bytes = {
-        use base64::Engine as _;
-        base64::engine::general_purpose::STANDARD
-            .decode(set_b64.trim())
-            .map_err(|_| RekorError::EntrySetMalformed {
-                uuid: requested_uuid.to_string(),
-            })?
-    };
-    // Reconstructing the signed bytes interpolates `log_id` and `body` raw
-    // into the JSON template, so a value containing `"` or `\` would splice
-    // attacker-chosen JSON into the payload the SET is checked against. The
-    // canonicalizer refuses such values; treat that as a malformed entry
-    // rather than verifying over reconstructed bytes.
-    let canonical =
-        canonical_set_payload(&log_id, log_index, integrated_time, &body).ok_or_else(|| {
-            RekorError::EntrySetMalformed {
-                uuid: requested_uuid.to_string(),
-            }
-        })?;
-    if !verify_set_signature(canonical.as_bytes(), &set_bytes, key) {
-        return Err(RekorError::EntrySetVerificationFailed {
-            uuid: requested_uuid.to_string(),
-        });
-    }
+    verify_rekor_set(
+        requested_uuid,
+        &log_id,
+        log_index,
+        integrated_time,
+        &body,
+        set_b64,
+        key,
+    )?;
 
     if let Some(proof) = value
         .pointer("/verification/inclusionProof")
@@ -396,23 +393,6 @@ fn merkle_interior_hash(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
 
 /// Verify an RFC 6962 Merkle tree inclusion proof over a base64-encoded Rekor
 /// entry body (`0x00` leaf domain separation, `0x01` interior domain separation).
-pub fn verify_merkle_inclusion_proof(
-    leaf_body_b64: &str,
-    log_index: u64,
-    tree_size: u64,
-    hashes: &[String],
-    expected_root_hex: &str,
-) -> Result<(), RekorError> {
-    verify_merkle_inclusion_proof_for(
-        "<entry>",
-        leaf_body_b64,
-        log_index,
-        tree_size,
-        hashes,
-        expected_root_hex,
-    )
-}
-
 fn verify_merkle_inclusion_proof_for(
     uuid: &str,
     leaf_body_b64: &str,
@@ -881,28 +861,51 @@ static REKOR_VERIFYING_KEY: LazyLock<Result<p256::ecdsa::VerifyingKey, ()>> = La
     p256::ecdsa::VerifyingKey::from_public_key_pem(REKOR_PUBLIC_KEY_PEM).map_err(|_| ())
 });
 
-static FULCIO_ROOT_DER: LazyLock<Vec<u8>> =
-    LazyLock::new(|| decode_pem_body(FULCIO_ROOT_PEM, "CERTIFICATE").unwrap_or_default());
+static FULCIO_ROOT_DER: LazyLock<Result<Vec<u8>, ()>> =
+    LazyLock::new(|| decode_pem_body(FULCIO_ROOT_PEM, "CERTIFICATE").map_err(|_| ()));
 
-static FULCIO_INTERMEDIATE_DER: LazyLock<Vec<u8>> =
-    LazyLock::new(|| decode_pem_body(FULCIO_INTERMEDIATE_PEM, "CERTIFICATE").unwrap_or_default());
+static FULCIO_INTERMEDIATE_DER: LazyLock<Result<Vec<u8>, ()>> =
+    LazyLock::new(|| decode_pem_body(FULCIO_INTERMEDIATE_PEM, "CERTIFICATE").map_err(|_| ()));
 
-static FULCIO_ROOT_CERT: LazyLock<Option<x509_parser::certificate::X509Certificate<'static>>> =
+static FULCIO_ROOT_CERT: LazyLock<Result<x509_parser::certificate::X509Certificate<'static>, ()>> =
     LazyLock::new(|| {
         use x509_parser::prelude::FromDer as _;
-        x509_parser::certificate::X509Certificate::from_der(&FULCIO_ROOT_DER)
-            .ok()
+        let der = FULCIO_ROOT_DER.as_ref().ok().ok_or(())?;
+        x509_parser::certificate::X509Certificate::from_der(der)
             .map(|(_, cert)| cert)
+            .map_err(|_| ())
     });
 
 static FULCIO_INTERMEDIATE_CERT: LazyLock<
-    Option<x509_parser::certificate::X509Certificate<'static>>,
+    Result<x509_parser::certificate::X509Certificate<'static>, ()>,
 > = LazyLock::new(|| {
     use x509_parser::prelude::FromDer as _;
-    x509_parser::certificate::X509Certificate::from_der(&FULCIO_INTERMEDIATE_DER)
-        .ok()
+    let der = FULCIO_INTERMEDIATE_DER.as_ref().ok().ok_or(())?;
+    x509_parser::certificate::X509Certificate::from_der(der)
         .map(|(_, cert)| cert)
+        .map_err(|_| ())
 });
+
+fn resolve_pinned_fulcio_cert<'a>(
+    cert: &'a Result<x509_parser::certificate::X509Certificate<'static>, ()>,
+) -> Result<&'a x509_parser::certificate::X509Certificate<'static>, SlsaError> {
+    cert.as_ref()
+        .map_err(|()| SlsaError::FulcioTrustRootMalformed)
+}
+
+/// Return the cached pinned Fulcio `(root, intermediate)` trust anchors.
+fn pinned_fulcio_anchors() -> Result<
+    (
+        &'static x509_parser::certificate::X509Certificate<'static>,
+        &'static x509_parser::certificate::X509Certificate<'static>,
+    ),
+    SlsaError,
+> {
+    Ok((
+        resolve_pinned_fulcio_cert(&FULCIO_ROOT_CERT)?,
+        resolve_pinned_fulcio_cert(&FULCIO_INTERMEDIATE_CERT)?,
+    ))
+}
 
 /// Return the cached pinned Rekor log public key (ECDSA P-256, SPKI PEM).
 fn rekor_verifying_key() -> Result<&'static p256::ecdsa::VerifyingKey, RekorError> {
@@ -913,6 +916,10 @@ fn rekor_verifying_key() -> Result<&'static p256::ecdsa::VerifyingKey, RekorErro
 
 fn is_valid_sha256_hex(hash: &str) -> bool {
     hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn decode_sha256_digest(hash_hex: &str) -> Option<[u8; 32]> {
+    <[u8; 32] as hex::FromHex>::from_hex(hash_hex).ok()
 }
 
 fn is_valid_rekor_uuid(uuid: &str) -> bool {
@@ -1136,10 +1143,10 @@ fn fulcio_extensions_permit_role(
 /// Bind a Fulcio leaf certificate to a signer identity by validating its
 /// chain against the embedded Sigstore trust roots.
 ///
-/// Returns `Some(identity)` when: the leaf chains to an embedded root
-/// (directly or through the embedded intermediate), every link's signature
-/// verifies, every validity window covers `integrated_time`, and the leaf
-/// carries an RFC822/URI Subject Alternative Name identifying the signer.
+/// Returns `Some((identity, issuer, spki_der))` when: the leaf chains to an
+/// embedded root (directly or through the embedded intermediate), every link's
+/// signature verifies, every validity window covers `integrated_time`, and the
+/// leaf carries an RFC822/URI Subject Alternative Name identifying the signer.
 /// The selected chain must also pass the narrow role/critical-extension policy
 /// in `fulcio_extensions_permit_role`; this is not full PKI validation.
 fn verify_fulcio_chain_certs(
@@ -1147,7 +1154,7 @@ fn verify_fulcio_chain_certs(
     integrated_time: u64,
     roots: &[&x509_parser::certificate::X509Certificate<'_>],
     intermediate: Option<&x509_parser::certificate::X509Certificate<'_>>,
-) -> Option<String> {
+) -> Option<(String, Option<String>, Vec<u8>)> {
     use x509_parser::prelude::*;
 
     let (_, leaf) = X509Certificate::from_der(leaf_der).ok()?;
@@ -1238,41 +1245,34 @@ fn verify_fulcio_chain_certs(
         return None;
     }
 
-    fulcio_signer_identity(&leaf)
+    let signer = fulcio_signer_identity(&leaf)?;
+    let issuer = fulcio_oidc_issuer(&leaf).map(ToOwned::to_owned);
+    Some((signer, issuer, leaf.public_key().raw.to_vec()))
 }
 
-#[cfg(test)]
-fn verify_fulcio_chain(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FulcioLeafFailure {
+    ChainInvalid,
+    PolicyMismatch,
+}
+
+/// Validate a Fulcio leaf certificate chain at `integrated_time`, check the
+/// required OIDC identity and issuer on the same parsed `X509Certificate`,
+/// and return `(signer_identity, spki_der)` without parsing the DER twice.
+fn verify_fulcio_leaf_for_signer(
     leaf_der: &[u8],
     integrated_time: u64,
-    roots: &[&str],
-    intermediate_pem: &str,
-) -> Option<String> {
-    use x509_parser::prelude::FromDer as _;
-
-    let decode_pem_der = |pem: &str| decode_pem_body(pem, "CERTIFICATE").ok();
-    let inter_der = decode_pem_der(intermediate_pem).filter(|der| !der.is_empty());
-    let roots_owned: Vec<Vec<u8>> = roots.iter().filter_map(|pem| decode_pem_der(pem)).collect();
-    let parsed_roots: Vec<_> = roots_owned
-        .iter()
-        .filter_map(|der| {
-            x509_parser::certificate::X509Certificate::from_der(der)
-                .ok()
-                .map(|(_, cert)| cert)
-        })
-        .collect();
-    let root_refs: Vec<_> = parsed_roots.iter().collect();
-    let parsed_intermediate = inter_der.as_deref().and_then(|der| {
-        x509_parser::certificate::X509Certificate::from_der(der)
-            .ok()
-            .map(|(_, cert)| cert)
-    });
-    verify_fulcio_chain_certs(
-        leaf_der,
-        integrated_time,
-        &root_refs,
-        parsed_intermediate.as_ref(),
-    )
+    roots: &[&x509_parser::certificate::X509Certificate<'_>],
+    intermediate: Option<&x509_parser::certificate::X509Certificate<'_>>,
+    expected: ExpectedSigner<'_>,
+) -> Result<(String, Vec<u8>), FulcioLeafFailure> {
+    let (signer, issuer, spki_der) =
+        verify_fulcio_chain_certs(leaf_der, integrated_time, roots, intermediate)
+            .ok_or(FulcioLeafFailure::ChainInvalid)?;
+    if signer != expected.identity || issuer.as_deref() != Some(expected.issuer) {
+        return Err(FulcioLeafFailure::PolicyMismatch);
+    }
+    Ok((signer, spki_der))
 }
 
 /// The OIDC identity SAN on a Fulcio leaf.
@@ -1419,8 +1419,8 @@ impl SlsaVerifier {
     /// Get a specific Rekor entry by UUID.
     ///
     /// The entry's SignedEntryTimestamp is verified against the pinned Rekor
-    /// public key (see [`parse_rekor_entry`]) before the entry's contents are
-    /// returned; entries without a verifiable SET are refused.
+    /// public key (see [`parse_rekor_entry_with_key`]) before the entry's
+    /// contents are returned; entries without a verifiable SET are refused.
     async fn get_rekor_entry(&self, uuid: &str) -> Result<RekorEntry, SlsaError> {
         let key = rekor_verifying_key()?;
         self.get_rekor_entry_with_key(uuid, key).await
@@ -1540,28 +1540,18 @@ impl SlsaVerifier {
         // validating the leaf chain against the embedded Sigstore roots.
         if pem.contains("BEGIN CERTIFICATE") {
             let der = decode_pem_body(pem, "CERTIFICATE")?;
-            let Some(signer) = verify_fulcio_chain_certs(
+            let Ok((signer, spki_der)) = verify_fulcio_leaf_for_signer(
                 &der,
                 entry.integrated_time,
                 fulcio_roots,
                 fulcio_intermediate,
+                expected,
             ) else {
                 return Ok(None);
             };
-            use x509_parser::prelude::*;
-            let (_, certificate) =
-                X509Certificate::from_der(&der).map_err(|_| SlsaError::SignatureMalformed)?;
-            if signer != expected.identity
-                || fulcio_oidc_issuer(&certificate) != Some(expected.issuer)
-            {
-                return Ok(None);
-            }
-            return Ok(Self::verify_digest(
-                certificate.public_key().raw,
-                artifact_hash,
-                &signature,
-            )
-            .then_some(signer));
+            return Ok(decode_sha256_digest(artifact_hash)
+                .is_some_and(|digest| Self::verify_digest(&spki_der, &digest, &signature))
+                .then_some(signer));
         }
 
         // Plain public-key path: a self-consistent key+signature pair proves
@@ -1588,7 +1578,6 @@ impl SlsaVerifier {
         expected: ExpectedSigner<'_>,
     ) -> Result<Option<String>, SlsaError> {
         use base64::Engine as _;
-        use x509_parser::prelude::FromDer as _;
 
         let spec = body
             .get("spec")
@@ -1646,7 +1635,6 @@ impl SlsaVerifier {
         }
 
         let pae = dsse_pae(payload_type, &payload_bytes);
-        let pae_hash = hex::encode(Sha256::digest(&pae));
 
         // Gather (sig_b64, cert_pem_b64) pairs from intoto or dsse layout.
         let sig_entries = if kind == "intoto" {
@@ -1684,61 +1672,20 @@ impl SlsaVerifier {
                 continue;
             }
             let der = decode_pem_body(pem, "CERTIFICATE")?;
-            let Some(signer) =
-                verify_fulcio_chain_certs(&der, integrated_time, fulcio_roots, fulcio_intermediate)
-            else {
-                continue;
-            };
-            let (_, certificate) = x509_parser::certificate::X509Certificate::from_der(&der)
-                .map_err(|_| SlsaError::SignatureMalformed)?;
-            if signer != expected.identity
-                || fulcio_oidc_issuer(&certificate) != Some(expected.issuer)
-            {
-                continue;
-            }
-            if Self::verify_digest(certificate.public_key().raw, &pae_hash, &sig_bytes) {
-                return Ok(Some(signer));
-            }
-        }
-        Ok(None)
-    }
-
-    #[cfg(test)]
-    fn classify_rekor_entries(
-        entries: &[RekorEntry],
-        artifact_hash: &str,
-        expected: ExpectedSigner<'_>,
-        fulcio_roots: &[&x509_parser::certificate::X509Certificate<'_>],
-        fulcio_intermediate: Option<&x509_parser::certificate::X509Certificate<'_>>,
-    ) -> Option<VerificationResult> {
-        for entry in entries {
-            let Ok(Some(signer)) = Self::verify_rekor_entry(
-                entry,
-                artifact_hash,
+            let Ok((signer, spki_der)) = verify_fulcio_leaf_for_signer(
+                &der,
+                integrated_time,
                 fulcio_roots,
                 fulcio_intermediate,
                 expected,
             ) else {
                 continue;
             };
-            return Some(VerificationResult {
-                verified: true,
-                // A hashedrekord plus a valid SET proves the artifact
-                // signature and signed entry data, but this path does
-                // not verify a Merkle inclusion proof or build provenance.
-                slsa_level: SlsaLevel::None,
-                transparency_log_entry: Some(entry.uuid.clone()),
-                builder_id: Some(signer),
-                build_timestamp: None,
-                error: None,
-            });
+            if Self::verify_message(&spki_der, &pae, &sig_bytes) {
+                return Ok(Some(signer));
+            }
         }
-
-        entries.first().map(|entry| {
-            let mut result = classify_slsa_evidence(SlsaEvidence::RekorIndexHit);
-            result.transparency_log_entry = Some(entry.uuid.clone());
-            result
-        })
+        Ok(None)
     }
 
     /// Verify `signature` over the precomputed SHA-256 digest using a
@@ -1749,16 +1696,35 @@ impl SlsaVerifier {
         artifact_hash: &str,
     ) -> Result<bool, SlsaError> {
         let der = decode_pem_body(pem, "PUBLIC KEY")?;
-        Ok(Self::verify_digest(&der, artifact_hash, signature))
+        Ok(decode_sha256_digest(artifact_hash)
+            .is_some_and(|digest| Self::verify_digest(&der, &digest, signature)))
     }
 
-    /// Verify `signature` over a precomputed SHA-256 `artifact_hash` with an
+    /// Verify `signature` over raw `message` bytes (e.g. DSSE PAE) using the
+    /// hash algorithm matching the SPKI key type: SHA-256 for RSA PKCS#1 v1.5
+    /// and ECDSA P-256, and SHA-384 for ECDSA P-384.
+    fn verify_message(issuer_spki_der: &[u8], message: &[u8], signature: &[u8]) -> bool {
+        {
+            use p384::ecdsa::signature::hazmat::PrehashVerifier as _;
+            use p384::pkcs8::DecodePublicKey as _;
+            if let Ok(key) = p384::PublicKey::from_public_key_der(issuer_spki_der) {
+                let verifying = p384::ecdsa::VerifyingKey::from(key);
+                let Ok(sig) = p384::ecdsa::Signature::from_der(signature) else {
+                    return false;
+                };
+                return verifying
+                    .verify_prehash(&sha2::Sha384::digest(message), &sig)
+                    .is_ok();
+            }
+        }
+        let digest: [u8; 32] = Sha256::digest(message).into();
+        Self::verify_digest(issuer_spki_der, &digest, signature)
+    }
+
+    /// Verify `signature` over a precomputed 32-byte SHA-256 `digest` with an
     /// SPKI-DER public key via `PrehashVerifier` for RSA PKCS#1 v1.5, ECDSA
     /// P-256, and ECDSA P-384 (Sigstore Rekor v1 / CWE-400: O(1) memory).
-    fn verify_digest(issuer_spki_der: &[u8], artifact_hash: &str, signature: &[u8]) -> bool {
-        let Ok(digest) = <[u8; 32] as hex::FromHex>::from_hex(artifact_hash) else {
-            return false;
-        };
+    fn verify_digest(issuer_spki_der: &[u8], digest: &[u8; 32], signature: &[u8]) -> bool {
         {
             use rsa::pkcs8::DecodePublicKey as _;
             if let Ok(key) = rsa::PublicKey::from_public_key_der(issuer_spki_der) {
@@ -1767,7 +1733,7 @@ impl SlsaVerifier {
                 let Ok(sig) = rsa::pkcs1v15::Signature::try_from(signature) else {
                     return false;
                 };
-                return verifying.verify_prehash(&digest, &sig).is_ok();
+                return verifying.verify_prehash(digest, &sig).is_ok();
             }
         }
 
@@ -1779,7 +1745,7 @@ impl SlsaVerifier {
                 let Ok(sig) = p256::ecdsa::Signature::from_der(signature) else {
                     return false;
                 };
-                return verifying.verify_prehash(&digest, &sig).is_ok();
+                return verifying.verify_prehash(digest, &sig).is_ok();
             }
         }
 
@@ -1791,7 +1757,7 @@ impl SlsaVerifier {
                 let Ok(sig) = p384::ecdsa::Signature::from_der(signature) else {
                     return false;
                 };
-                return verifying.verify_prehash(&digest, &sig).is_ok();
+                return verifying.verify_prehash(digest, &sig).is_ok();
             }
         }
 
@@ -1844,33 +1810,14 @@ impl SlsaVerifier {
     /// Stream-hash a regular file in O(1) memory (64 KiB buffer) without
     /// following symlinks or blocking on FIFOs (CWE-59 / CWE-400).
     async fn calculate_hash_async(path: &Path) -> Result<String, SlsaError> {
-        use tokio::io::AsyncReadExt as _;
-
-        let read_error = |source| SlsaError::Read {
-            path: path.display().to_string(),
-            source,
-        };
-        let mut options = tokio::fs::OpenOptions::new();
-        options.read(true);
-        #[cfg(unix)]
-        options.custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK);
-        let mut file = options.open(path).await.map_err(read_error)?;
-        if !file.metadata().await.map_err(read_error)?.is_file() {
-            return Err(read_error(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "artifact must be a regular file",
-            )));
-        }
-        let mut hasher = Sha256::new();
-        let mut buffer = vec![0u8; 64 * 1024];
-        loop {
-            let read = file.read(&mut buffer).await.map_err(read_error)?;
-            if read == 0 {
-                break;
-            }
-            hasher.update(&buffer[..read]);
-        }
-        Ok(hex::encode(hasher.finalize()))
+        let path_buf = path.to_path_buf();
+        let display_path = path.display().to_string();
+        tokio::task::spawn_blocking(move || Self::calculate_hash(path_buf))
+            .await
+            .map_err(|err| SlsaError::Read {
+                path: display_path,
+                source: io::Error::other(err),
+            })?
     }
 
     async fn read_bounded_string(
@@ -1886,14 +1833,14 @@ impl SlsaVerifier {
     }
 
     /// Local provenance files contribute descriptive evidence. Callers use
-    /// `VerificationResult::verified` to require a trusted signature.
+    /// `SlsaVerificationResult::verified` to require a trusted signature.
     pub async fn verify_provenance(
         &self,
         blob_path: impl AsRef<Path>,
         provenance_path: Option<impl AsRef<Path>>,
         required_identity: &str,
         required_issuer: &str,
-    ) -> Result<VerificationResult, SlsaError> {
+    ) -> Result<SlsaVerificationResult, SlsaError> {
         let blob_path = blob_path.as_ref().to_path_buf();
         let provenance_path = provenance_path.map(|path| path.as_ref().to_path_buf());
         if required_identity.trim().is_empty() {
@@ -1907,20 +1854,15 @@ impl SlsaVerifier {
             issuer: required_issuer,
         };
         let rekor_key = rekor_verifying_key()?;
-        let mut fulcio_roots = Vec::with_capacity(2);
-        if let Some(root) = FULCIO_ROOT_CERT.as_ref() {
-            fulcio_roots.push(root);
-        }
-        if let Some(intermediate) = FULCIO_INTERMEDIATE_CERT.as_ref() {
-            fulcio_roots.push(intermediate);
-        }
+        let (fulcio_root, fulcio_intermediate) = pinned_fulcio_anchors()?;
+        let fulcio_roots = [fulcio_root];
         self.verify_provenance_with_anchors(
             &blob_path,
             provenance_path.as_deref(),
             expected,
             rekor_key,
             &fulcio_roots,
-            FULCIO_INTERMEDIATE_CERT.as_ref(),
+            Some(fulcio_intermediate),
         )
         .await
     }
@@ -1933,7 +1875,7 @@ impl SlsaVerifier {
         rekor_key: &p256::ecdsa::VerifyingKey,
         fulcio_roots: &[&x509_parser::certificate::X509Certificate<'_>],
         fulcio_intermediate: Option<&x509_parser::certificate::X509Certificate<'_>>,
-    ) -> Result<VerificationResult, SlsaError> {
+    ) -> Result<SlsaVerificationResult, SlsaError> {
         const MAX_SLSA_PROVENANCE_BYTES: u64 = 16 * 1024 * 1024;
         // Single-pass streaming SHA-256: signature verification uses PrehashVerifier
         // directly over the 32-byte digest without buffering the artifact (CWE-400).
@@ -1959,14 +1901,7 @@ impl SlsaVerifier {
                             fulcio_intermediate,
                             expected,
                         ) {
-                            return Ok(VerificationResult {
-                                verified: true,
-                                slsa_level: SlsaLevel::None,
-                                transparency_log_entry: Some(entry.uuid),
-                                builder_id: Some(signer),
-                                build_timestamp: None,
-                                error: None,
-                            });
+                            return Ok(verified_rekor_entry_result(entry.uuid, signer));
                         }
                         first_entry.get_or_insert(entry);
                     }
@@ -1978,28 +1913,24 @@ impl SlsaVerifier {
             }
         }
         if let Some(entry) = first_entry {
-            let mut result = classify_slsa_evidence(SlsaEvidence::RekorIndexHit);
-            result.transparency_log_entry = Some(entry.uuid);
-            return Ok(result);
+            return Ok(rekor_index_hit_result(entry.uuid));
         }
         if let Some(error) = last_error {
             return Err(error);
         }
 
-        if let Some(prov_path) = provenance_path
-            && tokio::fs::try_exists(prov_path)
+        if let Some(prov_path) = provenance_path {
+            match Self::read_bounded_string(prov_path, MAX_SLSA_PROVENANCE_BYTES, "provenance file")
                 .await
-                .map_err(|source| SlsaError::Read {
-                    path: prov_path.display().to_string(),
-                    source,
-                })?
-        {
-            let content =
-                Self::read_bounded_string(prov_path, MAX_SLSA_PROVENANCE_BYTES, "provenance file")
-                    .await?;
-            let _: SlsaProvenance = serde_json::from_str(&content)
-                .map_err(|source| SlsaError::ProvenanceParse { source })?;
-            return Ok(classify_slsa_evidence(SlsaEvidence::UnsignedLocalJson));
+            {
+                Ok(content) => {
+                    validate_local_provenance_json(&content)?;
+                    return Ok(classify_slsa_evidence(SlsaEvidence::UnsignedLocalJson));
+                }
+                Err(SlsaError::Read { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
+                }
+                Err(err) => return Err(err),
+            }
         }
 
         Ok(classify_slsa_evidence(SlsaEvidence::None))
@@ -2023,7 +1954,7 @@ impl SlsaVerifier {
         bundle_path: impl AsRef<Path>,
         required_identity: &str,
         required_issuer: &str,
-    ) -> Result<VerificationResult, SlsaError> {
+    ) -> Result<SlsaVerificationResult, SlsaError> {
         if required_identity.trim().is_empty() {
             return Err(SlsaError::IdentityRequired);
         }
@@ -2043,20 +1974,15 @@ impl SlsaVerifier {
             issuer: required_issuer,
         };
         let rekor_key = rekor_verifying_key()?;
-        let mut fulcio_roots = Vec::with_capacity(2);
-        if let Some(root) = FULCIO_ROOT_CERT.as_ref() {
-            fulcio_roots.push(root);
-        }
-        if let Some(intermediate) = FULCIO_INTERMEDIATE_CERT.as_ref() {
-            fulcio_roots.push(intermediate);
-        }
+        let (fulcio_root, fulcio_intermediate) = pinned_fulcio_anchors()?;
+        let fulcio_roots = [fulcio_root];
         Self::verify_bundle_json_with_anchors(
             &artifact_hash,
             &bundle_json,
             expected,
             rekor_key,
             &fulcio_roots,
-            FULCIO_INTERMEDIATE_CERT.as_ref(),
+            Some(fulcio_intermediate),
         )
     }
 
@@ -2067,9 +1993,8 @@ impl SlsaVerifier {
         rekor_key: &p256::ecdsa::VerifyingKey,
         fulcio_roots: &[&x509_parser::certificate::X509Certificate<'_>],
         fulcio_intermediate: Option<&x509_parser::certificate::X509Certificate<'_>>,
-    ) -> Result<VerificationResult, SlsaError> {
+    ) -> Result<SlsaVerificationResult, SlsaError> {
         use base64::Engine as _;
-        use x509_parser::prelude::FromDer as _;
 
         let bundle_err = |reason: &str| SlsaError::BundleInvalid {
             reason: reason.to_string(),
@@ -2141,19 +2066,15 @@ impl SlsaVerifier {
                 uuid: entry_label.clone(),
                 field: "inclusionPromise.signedEntryTimestamp",
             })?;
-        let set_bytes = base64::engine::general_purpose::STANDARD
-            .decode(set_b64.trim())
-            .map_err(|_| RekorError::EntrySetMalformed {
-                uuid: entry_label.clone(),
-            })?;
-        let canonical =
-            canonical_set_payload(&log_id_hex, log_index, integrated_time, canonical_body)
-                .ok_or_else(|| RekorError::EntrySetMalformed {
-                    uuid: entry_label.clone(),
-                })?;
-        if !verify_set_signature(canonical.as_bytes(), &set_bytes, rekor_key) {
-            return Err(RekorError::EntrySetVerificationFailed { uuid: entry_label }.into());
-        }
+        verify_rekor_set(
+            &entry_label,
+            &log_id_hex,
+            log_index,
+            integrated_time,
+            canonical_body,
+            set_b64,
+            rekor_key,
+        )?;
 
         let has_inclusion_proof =
             if let Some(proof) = entry.get("inclusionProof").filter(|v| !v.is_null()) {
@@ -2179,23 +2100,25 @@ impl SlsaVerifier {
             .map_err(|source| SlsaError::RekorBodyJson { source })?;
 
         // Validate Fulcio leaf certificate chain + OIDC identity & issuer.
-        let Some(signer) = verify_fulcio_chain_certs(
+        let (signer, leaf_spki_der) = match verify_fulcio_leaf_for_signer(
             &leaf_der,
             integrated_time,
             fulcio_roots,
             fulcio_intermediate,
-        ) else {
-            return Ok(slsa_unverified(
-                "Bundle Fulcio certificate chain failed validation at integratedTime",
-            ));
+            expected,
+        ) {
+            Ok(verified) => verified,
+            Err(FulcioLeafFailure::ChainInvalid) => {
+                return Ok(slsa_unverified(
+                    "Bundle Fulcio certificate chain failed validation at integratedTime",
+                ));
+            }
+            Err(FulcioLeafFailure::PolicyMismatch) => {
+                return Ok(slsa_unverified(
+                    "Bundle signer identity or OIDC issuer does not match required policy",
+                ));
+            }
         };
-        let (_, leaf_cert) = x509_parser::certificate::X509Certificate::from_der(&leaf_der)
-            .map_err(|_| SlsaError::SignatureMalformed)?;
-        if signer != expected.identity || fulcio_oidc_issuer(&leaf_cert) != Some(expected.issuer) {
-            return Ok(slsa_unverified(
-                "Bundle signer identity or OIDC issuer does not match required policy",
-            ));
-        }
 
         // Verify bundle payload: dsseEnvelope (in-toto/SLSA) or messageSignature.
         if let Some(dsse) = bundle.get("dsseEnvelope").filter(|v| !v.is_null()) {
@@ -2218,7 +2141,6 @@ impl SlsaVerifier {
                 ));
             }
             let pae = dsse_pae(payload_type, &payload_bytes);
-            let pae_hash = hex::encode(Sha256::digest(&pae));
             let signatures = dsse
                 .get("signatures")
                 .and_then(Value::as_array)
@@ -2231,7 +2153,7 @@ impl SlsaVerifier {
                 let sig_bytes = base64::engine::general_purpose::STANDARD
                     .decode(sig_b64.trim())
                     .map_err(|source| SlsaError::RekorBodyDecode { source })?;
-                if Self::verify_digest(leaf_cert.public_key().raw, &pae_hash, &sig_bytes) {
+                if Self::verify_message(&leaf_spki_der, &pae, &sig_bytes) {
                     matched_sig = Some(sig_bytes);
                     break;
                 }
@@ -2261,7 +2183,7 @@ impl SlsaVerifier {
                 .or_else(|| statement.pointer("/predicate/metadata/buildStartedOn"))
                 .and_then(Value::as_str)
                 .map(ToOwned::to_owned);
-            return Ok(VerificationResult {
+            return Ok(SlsaVerificationResult {
                 verified: true,
                 slsa_level,
                 transparency_log_entry: Some(format!("logIndex:{log_index}")),
@@ -2288,7 +2210,12 @@ impl SlsaVerifier {
             let digest_bytes = base64::engine::general_purpose::STANDARD
                 .decode(digest_b64.trim())
                 .map_err(|source| SlsaError::RekorBodyDecode { source })?;
-            if !hex::encode(&digest_bytes).eq_ignore_ascii_case(artifact_hash) {
+            let Ok(digest): Result<[u8; 32], _> = digest_bytes.as_slice().try_into() else {
+                return Ok(slsa_unverified(
+                    "Bundle messageSignature digest does not match artifact SHA-256",
+                ));
+            };
+            if !hex::encode(digest).eq_ignore_ascii_case(artifact_hash) {
                 return Ok(slsa_unverified(
                     "Bundle messageSignature digest does not match artifact SHA-256",
                 ));
@@ -2300,7 +2227,7 @@ impl SlsaVerifier {
             let sig_bytes = base64::engine::general_purpose::STANDARD
                 .decode(sig_b64.trim())
                 .map_err(|source| SlsaError::RekorBodyDecode { source })?;
-            if !Self::verify_digest(leaf_cert.public_key().raw, artifact_hash, &sig_bytes) {
+            if !Self::verify_digest(&leaf_spki_der, &digest, &sig_bytes) {
                 return Ok(slsa_unverified(
                     "Bundle messageSignature failed cryptographic verification",
                 ));
@@ -2311,7 +2238,7 @@ impl SlsaVerifier {
                     "Bundle tlogEntry canonicalizedBody does not bind artifact digest, signature, and leaf certificate",
                 ));
             }
-            return Ok(VerificationResult {
+            return Ok(SlsaVerificationResult {
                 verified: true,
                 slsa_level: SlsaLevel::None,
                 transparency_log_entry: Some(format!("logIndex:{log_index}")),
@@ -2386,6 +2313,91 @@ mod tests {
         issuer: "https://issuer.example.invalid",
     };
 
+    fn parse_rekor_entry(
+        requested_uuid: &str,
+        entry_map: HashMap<String, Value>,
+    ) -> Result<RekorEntry, RekorError> {
+        let key = rekor_verifying_key()?;
+        parse_rekor_entry_with_key(requested_uuid, entry_map, key)
+    }
+
+    fn verify_merkle_inclusion_proof(
+        leaf_body_b64: &str,
+        log_index: u64,
+        tree_size: u64,
+        hashes: &[String],
+        expected_root_hex: &str,
+    ) -> Result<(), RekorError> {
+        verify_merkle_inclusion_proof_for(
+            "<entry>",
+            leaf_body_b64,
+            log_index,
+            tree_size,
+            hashes,
+            expected_root_hex,
+        )
+    }
+
+    fn verify_fulcio_chain(
+        leaf_der: &[u8],
+        integrated_time: u64,
+        roots: &[&str],
+        intermediate_pem: &str,
+    ) -> Option<String> {
+        use x509_parser::prelude::FromDer as _;
+
+        let decode_pem_der = |pem: &str| decode_pem_body(pem, "CERTIFICATE").ok();
+        let inter_der = decode_pem_der(intermediate_pem).filter(|der| !der.is_empty());
+        let roots_owned: Vec<Vec<u8>> =
+            roots.iter().filter_map(|pem| decode_pem_der(pem)).collect();
+        let parsed_roots: Vec<_> = roots_owned
+            .iter()
+            .filter_map(|der| {
+                x509_parser::certificate::X509Certificate::from_der(der)
+                    .ok()
+                    .map(|(_, cert)| cert)
+            })
+            .collect();
+        let root_refs: Vec<_> = parsed_roots.iter().collect();
+        let parsed_intermediate = inter_der.as_deref().and_then(|der| {
+            x509_parser::certificate::X509Certificate::from_der(der)
+                .ok()
+                .map(|(_, cert)| cert)
+        });
+        verify_fulcio_chain_certs(
+            leaf_der,
+            integrated_time,
+            &root_refs,
+            parsed_intermediate.as_ref(),
+        )
+        .map(|(signer, _, _)| signer)
+    }
+
+    fn classify_rekor_entries(
+        entries: &[RekorEntry],
+        artifact_hash: &str,
+        expected: ExpectedSigner<'_>,
+        fulcio_roots: &[&x509_parser::certificate::X509Certificate<'_>],
+        fulcio_intermediate: Option<&x509_parser::certificate::X509Certificate<'_>>,
+    ) -> Option<SlsaVerificationResult> {
+        for entry in entries {
+            let Ok(Some(signer)) = SlsaVerifier::verify_rekor_entry(
+                entry,
+                artifact_hash,
+                fulcio_roots,
+                fulcio_intermediate,
+                expected,
+            ) else {
+                continue;
+            };
+            return Some(verified_rekor_entry_result(entry.uuid.clone(), signer));
+        }
+
+        entries
+            .first()
+            .map(|entry| rekor_index_hit_result(entry.uuid.clone()))
+    }
+
     fn verify_test_rekor_entry(
         entry: &RekorEntry,
         artifact_hash: &str,
@@ -2435,7 +2447,7 @@ mod tests {
             entries: &[RekorEntry],
             artifact_hash: &str,
             expected: ExpectedSigner<'_>,
-        ) -> Option<VerificationResult> {
+        ) -> Option<SlsaVerificationResult> {
             use x509_parser::prelude::FromDer as _;
             let roots_der: Vec<Vec<u8>> = self
                 .fulcio_roots
@@ -2451,7 +2463,7 @@ mod tests {
                 })
                 .collect();
             let root_refs: Vec<_> = parsed_roots.iter().collect();
-            SlsaVerifier::classify_rekor_entries(entries, artifact_hash, expected, &root_refs, None)
+            classify_rekor_entries(entries, artifact_hash, expected, &root_refs, None)
         }
     }
 
@@ -2881,8 +2893,9 @@ mod tests {
                 signer.is_none(),
                 "plain-key entries are self-attestations and never verify"
             );
+            let artifact_digest = decode_sha256_digest(&artifact_hash).unwrap();
             assert_eq!(
-                SlsaVerifier::verify_digest(rsa_spki_der.as_bytes(), &artifact_hash, sig),
+                SlsaVerifier::verify_digest(rsa_spki_der.as_bytes(), &artifact_digest, sig),
                 integrity_expected,
                 "RSA verification must distinguish correct and incorrect artifact signatures"
             );
@@ -2930,19 +2943,20 @@ mod tests {
                 .to_vec()
         };
         // Crypto-level: PrehashVerifier checks the signature over SHA-256(artifact).
+        let artifact_digest = decode_sha256_digest(&artifact_hash).unwrap();
         assert!(
             SlsaVerifier::verify_digest(
                 &spki_der,
-                &artifact_hash,
+                &artifact_digest,
                 p256::ecdsa::Signature::to_der(&good_ec).as_bytes(),
             ),
             "P-256 signature over the artifact digest must verify"
         );
-        let other_hash = hex::encode(sha2::Sha256::digest([0x9u8; 32]));
+        let other_digest: [u8; 32] = sha2::Sha256::digest([0x9u8; 32]).into();
         assert!(
             !SlsaVerifier::verify_digest(
                 &spki_der,
-                &other_hash,
+                &other_digest,
                 p256::ecdsa::Signature::to_der(&good_ec).as_bytes(),
             ),
             "signature must not verify over a different digest"
@@ -3185,10 +3199,11 @@ mod tests {
             verify_fulcio_chain(leaf.der(), now, &ca_roots, "").as_deref() == Some(IDENTITY),
             "generated certificate chain must bind identity"
         );
+        let artifact_digest = decode_sha256_digest(&artifact_hash).unwrap();
         assert!(
             SlsaVerifier::verify_digest(
                 &leaf_key.public_key_der(),
-                &artifact_hash,
+                &artifact_digest,
                 good_sig.to_der().as_bytes(),
             ),
             "generated artifact signature must verify"
@@ -4160,20 +4175,19 @@ mod tests {
             .verifying_key()
             .to_public_key_der()
             .expect("p384 spki der");
-        let digest = sha2::Sha256::digest(b"p384 artifact payload");
-        let hash_hex = hex::encode(digest);
+        let digest: [u8; 32] = sha2::Sha256::digest(b"p384 artifact payload").into();
         let sig: p384::ecdsa::Signature = signing.sign_prehash(&digest).unwrap();
         let sig_der = sig.to_der();
 
         assert!(SlsaVerifier::verify_digest(
             spki_der.as_bytes(),
-            &hash_hex,
+            &digest,
             sig_der.as_bytes(),
         ));
-        let other_hex = hex::encode(sha2::Sha256::digest(b"other payload"));
+        let other_digest: [u8; 32] = sha2::Sha256::digest(b"other payload").into();
         assert!(!SlsaVerifier::verify_digest(
             spki_der.as_bytes(),
-            &other_hex,
+            &other_digest,
             sig_der.as_bytes(),
         ));
     }
@@ -4787,7 +4801,7 @@ mod tests {
             Err(RekorError::InclusionProofInvalid { .. })
         ));
 
-        // Double-base64 PEM and signature decoding (L636-639, L642-649)
+        // Double-base64 PEM and signature decoding
         let inner_pem = b"-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----";
         let double_pem = b64(b64(inner_pem).as_bytes());
         assert_eq!(
@@ -4800,13 +4814,14 @@ mod tests {
             b"rawsigbytes"
         );
 
-        // P-384 malformed DER signature branch (L1613)
+        // P-384 malformed DER signature branch
         use p384::pkcs8::EncodePublicKey as _;
         let p384_signing = p384::ecdsa::SigningKey::from_slice(&[7u8; 48]).unwrap();
         let p384_spki = p384_signing.verifying_key().to_public_key_der().unwrap();
+        let root2_digest = decode_sha256_digest(&root2_hex).unwrap();
         assert!(!SlsaVerifier::verify_digest(
             p384_spki.as_bytes(),
-            &root2_hex,
+            &root2_digest,
             b"not-a-der-sig"
         ));
     }
@@ -4883,7 +4898,7 @@ mod tests {
         };
         let now = u64::try_from(jiff::Timestamp::now().as_second()).unwrap();
 
-        // Missing envelope.payloadType (L1436)
+        // Missing envelope.payloadType
         let missing_pt = RekorEntry {
             uuid: "pt".into(),
             log_index: 1,
@@ -4902,7 +4917,7 @@ mod tests {
             })
         ));
 
-        // Mismatched payloadHash (L1459, L1461)
+        // Mismatched payloadHash
         let bad_ph = RekorEntry {
             uuid: "ph".into(),
             log_index: 1,
@@ -4924,7 +4939,7 @@ mod tests {
                 .is_none()
         );
 
-        // Missing signatures array (L1481)
+        // Missing signatures array
         let no_sigs = RekorEntry {
             uuid: "ns".into(),
             log_index: 1,
@@ -4947,7 +4962,7 @@ mod tests {
         );
 
         // Signature skip branches: missing sig, missing key, non-cert PEM, untrusted chain,
-        // wrong identity, bad crypto sig -> falls through to Ok(None) (L1490-L1524)
+        // wrong identity, bad crypto sig -> falls through to Ok(None)
         let skip_sigs = RekorEntry {
             uuid: "sk".into(),
             log_index: 1,
@@ -5012,7 +5027,7 @@ mod tests {
                 .is_none()
         );
 
-        // Bundle branches (L1882-2106)
+        // Bundle branches
         let rekor_signing = p256::ecdsa::SigningKey::from_slice(&[5u8; 32]).unwrap();
         let rekor_vk = rekor_signing.verifying_key();
         let (_, ca_cert) = x509_parser::certificate::X509Certificate::from_der(ca.der()).unwrap();
@@ -5069,7 +5084,7 @@ mod tests {
             "inclusionPromise": {"signedEntryTimestamp": b64(msg_set_sig.to_der().as_bytes())}
         });
 
-        // Unsupported mediaType (L1882-1883, L1898)
+        // Unsupported mediaType
         assert!(matches!(
             SlsaVerifier::verify_bundle_json_with_anchors(
                 &artifact_hash,
@@ -5082,7 +5097,7 @@ mod tests {
             Err(SlsaError::BundleInvalid { .. })
         ));
 
-        // Missing SET, malformed SET b64, malformed canonical body, bad SET sig (L1948-1962)
+        // Missing SET, malformed SET b64, malformed canonical body, bad SET sig
         for bad_tlog in [
             serde_json::json!({
                 "logIndex": "0",
@@ -5133,7 +5148,7 @@ mod tests {
             );
         }
 
-        // Untrusted Fulcio chain (L1980-1982) and mismatched identity (L1987-1989)
+        // Untrusted Fulcio chain and mismatched identity
         let dsse_no_proof = serde_json::json!({
             "mediaType": "application/vnd.dev.sigstore.bundle.v0.3+json",
             "verificationMaterial": {
@@ -5171,7 +5186,7 @@ mod tests {
             .verified
         );
 
-        // Valid DSSE without inclusion proof -> verified=true, SlsaLevel::None (L1970, L2043)
+        // Valid DSSE without inclusion proof -> verified=true, SlsaLevel::None
         let no_proof_res = SlsaVerifier::verify_bundle_json_with_anchors(
             &artifact_hash,
             &dsse_no_proof.to_string(),
@@ -5184,7 +5199,7 @@ mod tests {
         assert!(no_proof_res.verified);
         assert_eq!(no_proof_res.slsa_level, SlsaLevel::None);
 
-        // DSSE with missing sig field + bad signature (L2021, L2029, L2032-2034)
+        // DSSE with missing sig field + bad signature
         let mut dsse_bad_sig = dsse_no_proof;
         dsse_bad_sig["dsseEnvelope"]["signatures"] = serde_json::json!([
             {},
@@ -5325,7 +5340,7 @@ mod tests {
             .verified
         );
 
-        // Neither dsseEnvelope nor messageSignature (L2104-2106)
+        // Neither dsseEnvelope nor messageSignature
         let mut neither = msg_bundle;
         neither.as_object_mut().unwrap().remove("messageSignature");
         assert!(matches!(
@@ -5352,7 +5367,7 @@ mod tests {
 
         let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
 
-        // 1. Public verify_bundle validation & production-anchor path (L1827-1868)
+        // 1. Public verify_bundle validation & production-anchor path
         let dir = tempfile::tempdir().unwrap();
         let artifact = dir.path().join("blob.bin");
         std::fs::write(&artifact, b"offline artifact").unwrap();
@@ -5386,7 +5401,7 @@ mod tests {
             .unwrap();
         assert!(!bundle_res.verified);
 
-        // 2. query_rekor: malformed UUID skip, mixed Ok/Err, and all-Err (L1214-1215, L1233-1244)
+        // 2. query_rekor: malformed UUID skip, mixed Ok/Err, and all-Err
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let captured_json = serde_json::to_string(&captured_rekor_response()).unwrap();
@@ -5424,8 +5439,7 @@ mod tests {
         assert!(verifier.query_rekor(&hash).await.is_err());
         server.await.unwrap();
 
-        // 3. verify_provenance_with_anchors: verified hit, all-Err, missing prov, try_exists Err
-        // (L1762-1769, L1773-1775, L1786, L1802-1812)
+        // 3. verify_provenance_with_anchors: verified hit, all-Err, missing prov, read Err
         const IDENTITY: &str = "ci@example.invalid";
         const ISSUER: &str = "https://issuer.example.invalid";
         let ca_key = KeyPair::generate().unwrap();
@@ -5486,7 +5500,7 @@ mod tests {
                 ("500 Internal Server Error", "{}".to_string()),
                 // Call 3: empty index + missing provenance file
                 ("200 OK", "[]".to_string()),
-                // Call 4: empty index + try_exists Err (file-as-dir)
+                // Call 4: empty index + read_bounded_string Err (file-as-dir)
                 ("200 OK", "[]".to_string()),
             ];
             for (status, body) in responses {
@@ -5584,14 +5598,11 @@ mod tests {
         }
         server2.await.unwrap();
     }
-}
 
-#[cfg(test)]
-mod required_signer_tests {
     #[tokio::test]
     async fn no_identity_fails_before_file_or_network_access() {
         for identity in ["", "   ", "\t"] {
-            let result = super::SlsaVerifier::default()
+            let result = SlsaVerifier::default()
                 .verify_provenance(
                     "/nonexistent/artifact",
                     None::<&str>,
@@ -5599,13 +5610,13 @@ mod required_signer_tests {
                     "https://issuer.example.invalid",
                 )
                 .await;
-            assert!(matches!(result, Err(super::SlsaError::IdentityRequired)));
+            assert!(matches!(result, Err(SlsaError::IdentityRequired)));
         }
     }
 
     #[tokio::test]
     async fn no_issuer_fails_before_file_or_network_access() {
-        let verifier = super::SlsaVerifier::default();
+        let verifier = SlsaVerifier::default();
         for issuer in ["", "   "] {
             let error = verifier
                 .verify_provenance(
@@ -5616,7 +5627,7 @@ mod required_signer_tests {
                 )
                 .await
                 .unwrap_err();
-            assert!(matches!(error, super::SlsaError::IssuerRequired));
+            assert!(matches!(error, SlsaError::IssuerRequired));
         }
     }
 
@@ -5624,12 +5635,12 @@ mod required_signer_tests {
     #[tokio::test]
     async fn read_bounded_rejects_devices() {
         let path = std::path::Path::new("/dev/null");
-        let err = super::SlsaVerifier::read_bounded(path, 4, "artifact")
+        let err = SlsaVerifier::read_bounded(path, 4, "artifact")
             .await
             .unwrap_err();
         assert!(matches!(
             err,
-            super::SlsaError::Read { source, .. } if source.kind() == std::io::ErrorKind::InvalidInput
+            SlsaError::Read { source, .. } if source.kind() == std::io::ErrorKind::InvalidInput
         ));
     }
 
@@ -5638,12 +5649,12 @@ mod required_signer_tests {
     async fn read_bounded_limits_bytes_even_when_metadata_reports_zero() {
         let path = std::path::Path::new("/proc/self/status");
         assert_eq!(std::fs::metadata(path).unwrap().len(), 0);
-        let err = super::SlsaVerifier::read_bounded(path, 4, "artifact")
+        let err = SlsaVerifier::read_bounded(path, 4, "artifact")
             .await
             .unwrap_err();
         assert!(matches!(
             err,
-            super::SlsaError::Read { source, .. } if source.kind() == std::io::ErrorKind::InvalidData
+            SlsaError::Read { source, .. } if source.kind() == std::io::ErrorKind::InvalidData
         ));
     }
 
@@ -5652,32 +5663,32 @@ mod required_signer_tests {
         let dir = tempfile::tempdir().expect("temp dir");
         let small = dir.path().join("small.bin");
         std::fs::write(&small, b"hello").expect("write small file");
-        let bytes = super::SlsaVerifier::read_bounded(&small, 5, "artifact")
+        let bytes = SlsaVerifier::read_bounded(&small, 5, "artifact")
             .await
             .expect("small file within bound");
         assert_eq!(bytes, b"hello");
-        let text = super::SlsaVerifier::read_bounded_string(&small, 10, "provenance file")
+        let text = SlsaVerifier::read_bounded_string(&small, 10, "provenance file")
             .await
             .expect("valid utf-8 provenance");
         assert_eq!(text, "hello");
 
         let bad_utf8 = dir.path().join("bad.bin");
         std::fs::write(&bad_utf8, [0xff, 0xfe]).expect("write invalid utf-8");
-        let err = super::SlsaVerifier::read_bounded_string(&bad_utf8, 10, "provenance file")
+        let err = SlsaVerifier::read_bounded_string(&bad_utf8, 10, "provenance file")
             .await
             .expect_err("invalid utf-8 must fail");
-        assert!(matches!(err, super::SlsaError::Read { .. }));
+        assert!(matches!(err, SlsaError::Read { .. }));
 
-        let err = super::SlsaVerifier::read_bounded(&small, 4, "artifact")
+        let err = SlsaVerifier::read_bounded(&small, 4, "artifact")
             .await
             .expect_err("oversized file must fail");
-        assert!(matches!(err, super::SlsaError::Read { .. }));
+        assert!(matches!(err, SlsaError::Read { .. }));
 
         let missing = dir.path().join("missing.bin");
-        let err = super::SlsaVerifier::read_bounded(&missing, 10, "artifact")
+        let err = SlsaVerifier::read_bounded(&missing, 10, "artifact")
             .await
             .expect_err("missing file must fail");
-        assert!(matches!(err, super::SlsaError::Read { .. }));
+        assert!(matches!(err, SlsaError::Read { .. }));
 
         // Compile-time check that verify_provenance returns a Send future,
         // and runtime check of the local provenance fallback path.
@@ -5701,7 +5712,7 @@ mod required_signer_tests {
             r#"{"buildType":"https://example.com/test","builder":{"id":"https://example.com/builder"},"materials":[]}"#,
         )
         .expect("write provenance");
-        let verifier = super::SlsaVerifier {
+        let verifier = SlsaVerifier {
             client: reqwest::Client::new(),
             rekor_url: format!("http://{addr}"),
         };
@@ -5723,7 +5734,7 @@ mod required_signer_tests {
         assert!(!result.verified);
         let _ = server.await;
 
-        // Exercise try_exists Err(ENOTDIR) when provenance path parent is a regular file.
+        // Exercise ENOTDIR when provenance path parent is a regular file.
         let listener2 = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind local rekor stub 2");
@@ -5737,7 +5748,7 @@ mod required_signer_tests {
                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]")
                 .await;
         });
-        let verifier2 = super::SlsaVerifier {
+        let verifier2 = SlsaVerifier {
             client: reqwest::Client::new(),
             rekor_url: format!("http://{addr2}"),
         };
@@ -5751,7 +5762,127 @@ mod required_signer_tests {
             )
             .await
             .expect_err("ENOTDIR on provenance path must return Read error");
-        assert!(matches!(prov_err, super::SlsaError::Read { .. }));
+        assert!(matches!(prov_err, SlsaError::Read { .. }));
         let _ = server2.await;
+    }
+
+    #[test]
+    fn pinned_fulcio_anchors_parse_and_reject_malformed_config() {
+        let (root, intermediate) = pinned_fulcio_anchors().expect("pinned Fulcio anchors");
+        assert_eq!(intermediate.issuer(), root.subject());
+        assert!(verify_x509_signature(
+            root.public_key().raw,
+            intermediate.tbs_certificate.as_ref(),
+            intermediate.signature_value.data.as_ref(),
+            &intermediate.signature_algorithm.algorithm.to_string(),
+        ));
+        assert!(matches!(
+            resolve_pinned_fulcio_cert(&Err(())),
+            Err(SlsaError::FulcioTrustRootMalformed)
+        ));
+    }
+
+    #[test]
+    fn verify_message_uses_sha384_for_p384_and_sha256_for_p256() {
+        let pae = dsse_pae(
+            "application/vnd.in-toto+json",
+            br#"{"_type":"https://in-toto.io/Statement/v1","subject":[]}"#,
+        );
+
+        // P-384 signs SHA-384(PAE) per Sigstore/DSSE conventions.
+        {
+            use p384::ecdsa::signature::hazmat::PrehashSigner as _;
+            use p384::pkcs8::EncodePublicKey as _;
+            let p384_signing = p384::ecdsa::SigningKey::from_slice(&[9u8; 48]).unwrap();
+            let p384_spki = p384_signing.verifying_key().to_public_key_der().unwrap();
+            let sha384_digest = sha2::Sha384::digest(&pae);
+            let p384_sig: p384::ecdsa::Signature =
+                p384_signing.sign_prehash(&sha384_digest).unwrap();
+            assert!(SlsaVerifier::verify_message(
+                p384_spki.as_bytes(),
+                &pae,
+                p384_sig.to_der().as_bytes(),
+            ));
+            assert!(!SlsaVerifier::verify_message(
+                p384_spki.as_bytes(),
+                b"tampered pae",
+                p384_sig.to_der().as_bytes(),
+            ));
+            assert!(!SlsaVerifier::verify_message(
+                p384_spki.as_bytes(),
+                &pae,
+                b"not-der",
+            ));
+        }
+
+        // P-256 signs SHA-256(PAE).
+        {
+            use p256::ecdsa::signature::Signer as _;
+            use p256::pkcs8::EncodePublicKey as _;
+            let p256_signing = p256::ecdsa::SigningKey::from_slice(&[3u8; 32]).unwrap();
+            let p256_spki = p256_signing.verifying_key().to_public_key_der().unwrap();
+            let p256_sig: p256::ecdsa::Signature = p256_signing.sign(&pae);
+            assert!(SlsaVerifier::verify_message(
+                p256_spki.as_bytes(),
+                &pae,
+                p256_sig.to_der().as_bytes(),
+            ));
+            assert!(!SlsaVerifier::verify_message(
+                b"invalid-spki",
+                &pae,
+                p256_sig.to_der().as_bytes(),
+            ));
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn verify_provenance_rejects_dangling_and_live_provenance_symlinks() {
+        use std::os::unix::fs::symlink;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let artifact = dir.path().join("artifact.bin");
+        std::fs::write(&artifact, b"artifact").expect("write artifact");
+        let real_prov = dir.path().join("real.intoto.jsonl");
+        std::fs::write(
+            &real_prov,
+            r#"{"buildType":"https://example.com/test","builder":{"id":"https://example.com/builder"},"materials":[]}"#,
+        )
+        .expect("write provenance");
+        let live_link = dir.path().join("live-link.jsonl");
+        symlink(&real_prov, &live_link).expect("create live symlink");
+        let dangling_link = dir.path().join("dangling-link.jsonl");
+        symlink(dir.path().join("missing.jsonl"), &dangling_link).expect("create dangling symlink");
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                let _ = stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]")
+                    .await;
+            }
+        });
+        let verifier = SlsaVerifier {
+            client: reqwest::Client::builder().no_proxy().build().unwrap(),
+            rekor_url: format!("http://{addr}"),
+        };
+        for link in [&live_link, &dangling_link] {
+            let err = verifier
+                .verify_provenance(
+                    &artifact,
+                    Some(link),
+                    "signer@example.invalid",
+                    "https://issuer.example.invalid",
+                )
+                .await
+                .expect_err("provenance symlink must fail with O_NOFOLLOW Read error");
+            assert!(matches!(err, SlsaError::Read { .. }));
+        }
+        server.await.unwrap();
     }
 }

@@ -191,20 +191,9 @@ fn is_exotic(value: &str) -> bool {
 }
 
 fn has_nonempty_flow_or_exotic(raw_value: &str) -> bool {
-    (raw_value != "{}" && raw_value.contains(['{', '}']))
-        || scalar(raw_value).is_some_and(is_exotic)
-}
-
-fn flush_pending_dep(
-    pending: &mut Option<PendingImporterDep<'_>>,
-    local_workspaces: &BTreeMap<String, String>,
-    output: &mut LockCoordinates,
-) {
-    if let Some(dep) = pending.take()
-        && !dep.verify(local_workspaces)
-    {
-        output.incomplete = true;
-    }
+    !raw_value.is_empty()
+        && raw_value != "{}"
+        && (raw_value.contains(['{', '}']) || scalar(raw_value).is_none_or(is_exotic))
 }
 
 #[derive(Default)]
@@ -241,6 +230,367 @@ impl PendingImporterDep<'_> {
     }
 }
 
+struct PnpmParser<'a> {
+    allow_implicit_public: bool,
+    local_workspaces: &'a BTreeMap<String, String>,
+    output: LockCoordinates,
+    version: Option<u8>,
+    saw_valid_document: bool,
+    doc_count: usize,
+    doc_has_content: bool,
+    in_packages: bool,
+    in_importers: bool,
+    current_importer: Option<&'a str>,
+    current_importer_section_valid: bool,
+    pending_importer_dep: Option<PendingImporterDep<'a>>,
+    saw_packages: bool,
+    saw_importers: bool,
+    block_resolution: bool,
+    entries: BTreeMap<&'a str, Package<'a>>,
+    package: Option<Package<'a>>,
+}
+
+impl<'a> PnpmParser<'a> {
+    fn new(allow_implicit_public: bool, local_workspaces: &'a BTreeMap<String, String>) -> Self {
+        Self {
+            allow_implicit_public,
+            local_workspaces,
+            output: LockCoordinates::default(),
+            version: None,
+            saw_valid_document: false,
+            doc_count: 0,
+            doc_has_content: false,
+            in_packages: false,
+            in_importers: false,
+            current_importer: None,
+            current_importer_section_valid: false,
+            pending_importer_dep: None,
+            saw_packages: false,
+            saw_importers: false,
+            block_resolution: false,
+            entries: BTreeMap::new(),
+            package: None,
+        }
+    }
+
+    fn flush_package(&mut self) {
+        if let Some(package) = self.package.take() {
+            match self.entries.entry(package.key) {
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    entry.insert(package);
+                }
+                std::collections::btree_map::Entry::Occupied(mut entry) => {
+                    entry.get_mut().unsupported = true;
+                }
+            }
+            self.block_resolution = false;
+        }
+    }
+
+    fn flush_pending_dep(&mut self) {
+        if let Some(dep) = self.pending_importer_dep.take()
+            && !dep.verify(self.local_workspaces)
+        {
+            self.output.incomplete = true;
+        }
+    }
+
+    fn flush_document(&mut self) {
+        if self.doc_has_content {
+            self.doc_count += 1;
+            let valid_version = self.version.is_some_and(|v| matches!(v, 5 | 6 | 9 | 12));
+            if valid_version && self.doc_count == 1 {
+                self.saw_valid_document = true;
+            } else {
+                self.output.incomplete = true;
+            }
+        }
+        let version = self.version.unwrap_or_default();
+        for (_, entry) in std::mem::take(&mut self.entries) {
+            entry.finish(version, self.allow_implicit_public, &mut self.output);
+        }
+        self.in_packages = false;
+        self.in_importers = false;
+        self.current_importer = None;
+        self.current_importer_section_valid = false;
+        self.saw_packages = false;
+        self.saw_importers = false;
+        self.doc_has_content = false;
+        self.version = None;
+    }
+
+    fn handle_top_level(&mut self, line: &'a str) {
+        self.flush_pending_dep();
+        if matches!(line, "---" | "...") {
+            self.flush_document();
+            return;
+        }
+        self.doc_has_content = true;
+        let Some((key, value)) = mapping(line) else {
+            self.output.incomplete = true;
+            self.in_packages = false;
+            self.in_importers = false;
+            self.current_importer = None;
+            self.current_importer_section_valid = false;
+            return;
+        };
+        self.in_packages = key == "packages" && value.is_empty();
+        self.in_importers = key == "importers" && value.is_empty();
+        self.current_importer = None;
+        self.current_importer_section_valid = false;
+        if key == "packages" {
+            self.output.incomplete |= self.saw_packages;
+            self.saw_packages = true;
+        } else if key == "importers" {
+            self.output.incomplete |= self.saw_importers;
+            self.saw_importers = true;
+        }
+        if key == "lockfileVersion" {
+            let parsed = scalar(value)
+                .and_then(|s| s.split_once('.'))
+                .filter(|(_, minor)| !minor.is_empty() && minor.bytes().all(|b| b.is_ascii_digit()))
+                .and_then(|(major, _)| major.parse().ok())
+                .filter(|major| matches!(major, 5 | 6 | 9 | 12));
+            if self.version.is_some() || parsed.is_none() {
+                self.output.incomplete = true;
+                self.version = Some(0);
+            } else {
+                self.version = parsed;
+            }
+        } else if (matches!(key, "packages" | "importers" | "snapshots" | "settings")
+            && !matches!(value, "" | "{}"))
+            || matches!(
+                key,
+                "patchedDependencies"
+                    | "pnpmfileChecksum"
+                    | "overrides"
+                    | "packageExtensions"
+                    | "catalog"
+                    | "catalogs"
+                    | "dependenciesMeta"
+            )
+        {
+            self.output.incomplete = true;
+        }
+    }
+
+    fn handle_packages_line(&mut self, indentation: usize, line: &'a str) {
+        self.doc_has_content = true;
+        match (indentation, self.package.as_mut()) {
+            (2, _) => {
+                if let Some((key, "")) = mapping(line) {
+                    self.package = Some(Package {
+                        key,
+                        ..Package::default()
+                    });
+                } else {
+                    self.output.incomplete = true;
+                }
+            }
+            (4, Some(entry)) => {
+                self.block_resolution = false;
+                match mapping(line) {
+                    Some(("resolution", value)) => {
+                        self.block_resolution = entry.start_resolution(value);
+                    }
+                    Some(("<<" | "patched" | "bundledDependencies" | "dependenciesMeta", _))
+                    | None => {
+                        entry.unsupported = true;
+                    }
+                    Some((_, value)) if has_nonempty_flow_or_exotic(value) => {
+                        entry.unsupported = true;
+                    }
+                    _ => {}
+                }
+            }
+            (6, Some(entry)) if self.block_resolution => {
+                if let Some((key, value)) = mapping(line) {
+                    entry.field(key, value);
+                } else {
+                    entry.unsupported = true;
+                }
+            }
+            (_, entry) if indentation < 4 || self.block_resolution => {
+                self.output.incomplete = true;
+                if let Some(entry) = entry {
+                    entry.unsupported = true;
+                }
+            }
+            _ => {
+                if mapping(line)
+                    .is_some_and(|(_, raw_value)| has_nonempty_flow_or_exotic(raw_value))
+                {
+                    self.output.incomplete = true;
+                }
+            }
+        }
+    }
+
+    fn handle_importers_line(&mut self, indentation: usize, line: &'a str) {
+        match indentation {
+            2 => {
+                self.flush_pending_dep();
+                self.current_importer_section_valid = false;
+                match mapping(line) {
+                    Some((key, "")) => {
+                        self.current_importer = Some(key);
+                    }
+                    Some((_, "{}")) => {
+                        self.current_importer = None;
+                    }
+                    _ => {
+                        self.current_importer = None;
+                        self.output.incomplete = true;
+                    }
+                }
+            }
+            4 => {
+                self.flush_pending_dep();
+                if line == "{}" {
+                    self.current_importer_section_valid = false;
+                    return;
+                }
+                match mapping(line) {
+                    Some((
+                        "dependencies"
+                        | "devDependencies"
+                        | "optionalDependencies"
+                        | "peerDependencies",
+                        "",
+                    )) => {
+                        self.current_importer_section_valid = true;
+                    }
+                    Some((
+                        "dependencies"
+                        | "devDependencies"
+                        | "optionalDependencies"
+                        | "peerDependencies",
+                        "{}",
+                    )) => {
+                        self.current_importer_section_valid = false;
+                    }
+                    Some((
+                        "dependencies"
+                        | "devDependencies"
+                        | "optionalDependencies"
+                        | "peerDependencies"
+                        | "dependenciesMeta",
+                        _,
+                    ))
+                    | None => {
+                        self.current_importer_section_valid = false;
+                        self.output.incomplete = true;
+                    }
+                    Some((_, raw_value)) => {
+                        self.current_importer_section_valid = false;
+                        if has_nonempty_flow_or_exotic(raw_value) {
+                            self.output.incomplete = true;
+                        }
+                    }
+                }
+            }
+            6 => {
+                self.flush_pending_dep();
+                if self.current_importer_section_valid
+                    && let Some(importer) = self.current_importer
+                    && let Some((dep, raw_value)) = mapping(line)
+                {
+                    if raw_value.is_empty() {
+                        self.pending_importer_dep = Some(PendingImporterDep {
+                            importer,
+                            dep,
+                            ..PendingImporterDep::default()
+                        });
+                    } else if has_nonempty_flow_or_exotic(raw_value) {
+                        self.output.incomplete = true;
+                    }
+                } else if mapping(line)
+                    .is_some_and(|(_, raw_value)| has_nonempty_flow_or_exotic(raw_value))
+                {
+                    self.output.incomplete = true;
+                }
+            }
+            8 => {
+                if let Some(pending) = self.pending_importer_dep.as_mut() {
+                    if let Some((key, raw_value)) = mapping(line)
+                        && !raw_value.contains(['{', '}'])
+                        && let Some(val) = scalar(raw_value)
+                    {
+                        match key {
+                            "specifier" => {
+                                if pending.specifier.replace(val).is_some() {
+                                    pending.unsupported = true;
+                                }
+                            }
+                            "version" => {
+                                if pending.version.replace(val).is_some() {
+                                    pending.unsupported = true;
+                                }
+                            }
+                            _ => {
+                                pending.unsupported = true;
+                            }
+                        }
+                    } else {
+                        pending.unsupported = true;
+                    }
+                } else if mapping(line)
+                    .is_some_and(|(_, raw_value)| has_nonempty_flow_or_exotic(raw_value))
+                {
+                    self.output.incomplete = true;
+                }
+            }
+            _ => {
+                if mapping(line)
+                    .is_some_and(|(_, raw_value)| has_nonempty_flow_or_exotic(raw_value))
+                {
+                    self.output.incomplete = true;
+                }
+            }
+        }
+    }
+
+    fn feed_line(&mut self, raw: &'a str) {
+        let line = raw.trim_start();
+        if line.is_empty() || line.starts_with('#') {
+            return;
+        }
+        let indentation = raw.len() - line.len();
+        if raw.as_bytes()[..indentation].contains(&b'\t') {
+            self.output.incomplete = true;
+            if let Some(package) = self.package.as_mut() {
+                package.unsupported = true;
+            }
+            return;
+        }
+        if indentation == 0 || (self.in_packages && indentation == 2) {
+            self.flush_package();
+        }
+        if indentation == 0 {
+            self.handle_top_level(line);
+        } else if self.in_packages {
+            self.handle_packages_line(indentation, line);
+        } else {
+            self.doc_has_content = true;
+            if self.in_importers {
+                self.handle_importers_line(indentation, line);
+            } else if mapping(line)
+                .is_some_and(|(_, raw_value)| has_nonempty_flow_or_exotic(raw_value))
+            {
+                self.output.incomplete = true;
+            }
+        }
+    }
+
+    fn finish(mut self) -> LockCoordinates {
+        self.flush_pending_dep();
+        if !self.saw_valid_document {
+            self.output.incomplete = true;
+        }
+        self.output
+    }
+}
+
 #[cfg(test)]
 pub(super) fn parse(bytes: &[u8], allow_implicit_public: bool) -> LockCoordinates {
     parse_with_workspaces(bytes, allow_implicit_public, &BTreeMap::new())
@@ -251,320 +601,27 @@ pub(super) fn parse_with_workspaces(
     allow_implicit_public: bool,
     local_workspaces: &BTreeMap<String, String>,
 ) -> LockCoordinates {
-    let mut output = LockCoordinates::default();
     let Ok(document) = std::str::from_utf8(bytes) else {
-        output.incomplete = true;
-        return output;
+        return LockCoordinates {
+            incomplete: true,
+            ..LockCoordinates::default()
+        };
     };
     if super::has_bare_cr(document) {
-        output.incomplete = true;
-        return output;
+        return LockCoordinates {
+            incomplete: true,
+            ..LockCoordinates::default()
+        };
     }
-    let mut version = None;
-    let mut saw_valid_document = false;
-    let mut doc_count = 0usize;
-    let mut doc_has_content = false;
-    let mut in_packages = false;
-    let mut in_importers = false;
-    let mut current_importer: Option<&str> = None;
-    let mut current_importer_section_valid = false;
-    let mut pending_importer_dep: Option<PendingImporterDep<'_>> = None;
-    let mut saw_packages = false;
-    let mut saw_importers = false;
-    let mut block_resolution = false;
-    let mut entries = BTreeMap::<&str, Package<'_>>::new();
-    let mut package: Option<Package<'_>> = None;
+    let mut parser = PnpmParser::new(allow_implicit_public, local_workspaces);
     for raw in document
         .trim_start_matches('\u{feff}')
         .lines()
         .chain(["---"])
     {
-        let line = raw.trim_start();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let indentation = raw.len() - line.len();
-        if raw.as_bytes()[..indentation].contains(&b'\t') {
-            output.incomplete = true;
-            if let Some(package) = package.as_mut() {
-                package.unsupported = true;
-            }
-            continue;
-        }
-        if (indentation == 0 || (in_packages && indentation == 2))
-            && let Some(package) = package.take()
-        {
-            match entries.entry(package.key) {
-                std::collections::btree_map::Entry::Vacant(entry) => {
-                    entry.insert(package);
-                }
-                std::collections::btree_map::Entry::Occupied(mut entry) => {
-                    entry.get_mut().unsupported = true;
-                }
-            }
-            block_resolution = false;
-        }
-        if indentation == 0 {
-            flush_pending_dep(&mut pending_importer_dep, local_workspaces, &mut output);
-            if matches!(line, "---" | "...") {
-                if doc_has_content {
-                    doc_count += 1;
-                    let valid_version = version.is_some_and(|v| matches!(v, 5 | 6 | 9 | 12));
-                    if valid_version && doc_count == 1 {
-                        saw_valid_document = true;
-                    } else {
-                        output.incomplete = true;
-                    }
-                }
-                for (_, entry) in std::mem::take(&mut entries) {
-                    entry.finish(
-                        version.unwrap_or_default(),
-                        allow_implicit_public,
-                        &mut output,
-                    );
-                }
-                in_packages = false;
-                in_importers = false;
-                current_importer = None;
-                current_importer_section_valid = false;
-                saw_packages = false;
-                saw_importers = false;
-                doc_has_content = false;
-                version = None;
-                continue;
-            }
-            doc_has_content = true;
-            let Some((key, value)) = mapping(line) else {
-                output.incomplete = true;
-                in_packages = false;
-                in_importers = false;
-                current_importer = None;
-                current_importer_section_valid = false;
-                continue;
-            };
-            in_packages = key == "packages" && value.is_empty();
-            in_importers = key == "importers" && value.is_empty();
-            current_importer = None;
-            current_importer_section_valid = false;
-            if key == "packages" {
-                output.incomplete |= saw_packages;
-                saw_packages = true;
-            } else if key == "importers" {
-                output.incomplete |= saw_importers;
-                saw_importers = true;
-            }
-            if key == "lockfileVersion" {
-                let parsed = scalar(value)
-                    .and_then(|s| s.split_once('.'))
-                    .filter(|(_, minor)| {
-                        !minor.is_empty() && minor.bytes().all(|b| b.is_ascii_digit())
-                    })
-                    .and_then(|(major, _)| major.parse().ok())
-                    .filter(|major| matches!(major, 5 | 6 | 9 | 12));
-                if version.is_some() || parsed.is_none() {
-                    output.incomplete = true;
-                    version = Some(0);
-                } else {
-                    version = parsed;
-                }
-            } else if (matches!(key, "packages" | "importers" | "snapshots" | "settings")
-                && !matches!(value, "" | "{}"))
-                || matches!(
-                    key,
-                    "patchedDependencies"
-                        | "pnpmfileChecksum"
-                        | "overrides"
-                        | "packageExtensions"
-                        | "catalog"
-                        | "catalogs"
-                        | "dependenciesMeta"
-                )
-            {
-                output.incomplete = true;
-            }
-        } else if in_packages {
-            doc_has_content = true;
-            match (indentation, package.as_mut()) {
-                (2, _) => {
-                    if let Some((key, "")) = mapping(line) {
-                        package = Some(Package {
-                            key,
-                            ..Package::default()
-                        });
-                    } else {
-                        output.incomplete = true;
-                    }
-                }
-                (4, Some(entry)) => {
-                    block_resolution = false;
-                    match mapping(line) {
-                        Some(("resolution", value)) => {
-                            block_resolution = entry.start_resolution(value);
-                        }
-                        Some((
-                            "<<" | "patched" | "bundledDependencies" | "dependenciesMeta",
-                            _,
-                        ))
-                        | None => {
-                            entry.unsupported = true;
-                        }
-                        Some((_, value)) if has_nonempty_flow_or_exotic(value) => {
-                            entry.unsupported = true;
-                        }
-                        _ => {}
-                    }
-                }
-                (6, Some(entry)) if block_resolution => {
-                    if let Some((key, value)) = mapping(line) {
-                        entry.field(key, value);
-                    } else {
-                        entry.unsupported = true;
-                    }
-                }
-                (_, entry) if indentation < 4 || block_resolution => {
-                    output.incomplete = true;
-                    if let Some(entry) = entry {
-                        entry.unsupported = true;
-                    }
-                }
-                _ => {
-                    if mapping(line)
-                        .is_some_and(|(_, raw_value)| has_nonempty_flow_or_exotic(raw_value))
-                    {
-                        output.incomplete = true;
-                    }
-                }
-            }
-        } else {
-            doc_has_content = true;
-            if in_importers {
-                match (indentation, pending_importer_dep.as_mut()) {
-                    (2, _) => {
-                        flush_pending_dep(&mut pending_importer_dep, local_workspaces, &mut output);
-                        current_importer_section_valid = false;
-                        match mapping(line) {
-                            Some((key, "")) => {
-                                current_importer = Some(key);
-                            }
-                            Some((_, "{}")) => {
-                                current_importer = None;
-                            }
-                            _ => {
-                                current_importer = None;
-                                output.incomplete = true;
-                            }
-                        }
-                    }
-                    (4, _) => {
-                        flush_pending_dep(&mut pending_importer_dep, local_workspaces, &mut output);
-                        if line == "{}" {
-                            current_importer_section_valid = false;
-                        } else {
-                            match mapping(line) {
-                                Some((
-                                    "dependencies"
-                                    | "devDependencies"
-                                    | "optionalDependencies"
-                                    | "peerDependencies",
-                                    "",
-                                )) => {
-                                    current_importer_section_valid = true;
-                                }
-                                Some((
-                                    "dependencies"
-                                    | "devDependencies"
-                                    | "optionalDependencies"
-                                    | "peerDependencies",
-                                    "{}",
-                                )) => {
-                                    current_importer_section_valid = false;
-                                }
-                                Some((
-                                    "dependencies"
-                                    | "devDependencies"
-                                    | "optionalDependencies"
-                                    | "peerDependencies"
-                                    | "dependenciesMeta",
-                                    _,
-                                ))
-                                | None => {
-                                    current_importer_section_valid = false;
-                                    output.incomplete = true;
-                                }
-                                Some((_, raw_value)) => {
-                                    current_importer_section_valid = false;
-                                    if has_nonempty_flow_or_exotic(raw_value) {
-                                        output.incomplete = true;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    (6, _) => {
-                        flush_pending_dep(&mut pending_importer_dep, local_workspaces, &mut output);
-                        if current_importer_section_valid
-                            && let Some(importer) = current_importer
-                            && let Some((dep, raw_value)) = mapping(line)
-                        {
-                            if raw_value.is_empty() {
-                                pending_importer_dep = Some(PendingImporterDep {
-                                    importer,
-                                    dep,
-                                    ..PendingImporterDep::default()
-                                });
-                            } else if has_nonempty_flow_or_exotic(raw_value) {
-                                output.incomplete = true;
-                            }
-                        } else if mapping(line)
-                            .is_some_and(|(_, raw_value)| has_nonempty_flow_or_exotic(raw_value))
-                        {
-                            output.incomplete = true;
-                        }
-                    }
-                    (8, Some(pending)) => {
-                        if let Some((key, raw_value)) = mapping(line)
-                            && !raw_value.contains(['{', '}'])
-                            && let Some(val) = scalar(raw_value)
-                        {
-                            match key {
-                                "specifier" => {
-                                    if pending.specifier.replace(val).is_some() {
-                                        pending.unsupported = true;
-                                    }
-                                }
-                                "version" => {
-                                    if pending.version.replace(val).is_some() {
-                                        pending.unsupported = true;
-                                    }
-                                }
-                                _ => {
-                                    pending.unsupported = true;
-                                }
-                            }
-                        } else {
-                            pending.unsupported = true;
-                        }
-                    }
-                    _ => {
-                        if mapping(line)
-                            .is_some_and(|(_, raw_value)| has_nonempty_flow_or_exotic(raw_value))
-                        {
-                            output.incomplete = true;
-                        }
-                    }
-                }
-            } else if mapping(line)
-                .is_some_and(|(_, raw_value)| has_nonempty_flow_or_exotic(raw_value))
-            {
-                output.incomplete = true;
-            }
-        }
+        parser.feed_line(raw);
     }
-    flush_pending_dep(&mut pending_importer_dep, local_workspaces, &mut output);
-    if !saw_valid_document {
-        output.incomplete = true;
-    }
-    output
+    parser.finish()
 }
 
 #[cfg(test)]
@@ -809,6 +866,10 @@ packages:
             b"lockfileVersion: '9.0'\nimporters:\n  .:\n    dependencies:\n      a:\n        badline\n".as_slice(),
             b"lockfileVersion: '9.0'\nimporters:\n  .:\n    dependencies:\n      a:\n        specifier: ^1.0.0\n        version: 1.0.0\n          deep: link:../x\n".as_slice(),
             b"lockfileVersion: '9.0'\nsnapshots:\n  a@1.0.0: {a: b}\n".as_slice(),
+            // Tagged, anchored, and escaped values must fail closed in has_nonempty_flow_or_exotic.
+            b"lockfileVersion: '9.0'\npackages:\n  a@1.0.0:\n    resolution: {integrity: sha1-AAAAAAAAAAAAAAAAAAAAAAAAAAA=}\n    dependencies:\n      foo: !str link:../x\n".as_slice(),
+            b"lockfileVersion: '9.0'\npackages:\n  a@1.0.0:\n    resolution: {integrity: sha1-AAAAAAAAAAAAAAAAAAAAAAAAAAA=}\n    dependencies:\n      foo: &a file:../x\n".as_slice(),
+            b"lockfileVersion: '9.0'\nimporters:\n  .:\n    dependencies:\n      foo: \"link:../x\\\\y\"\n".as_slice(),
         ] {
             assert!(parse_with_workspaces(bad, true, &workspaces).incomplete);
         }

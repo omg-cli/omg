@@ -18,6 +18,19 @@ pub enum AdvisorySeverity {
     Unspecified,
 }
 
+impl AdvisorySeverity {
+    /// Map to the CycloneDX 1.5/1.6 `vulnerability.ratings[].severity` enum label.
+    pub(super) const fn cyclonedx_label(self) -> Option<&'static str> {
+        match self {
+            Self::Critical => Some("critical"),
+            Self::Important => Some("high"),
+            Self::Moderate => Some("medium"),
+            Self::Low => Some("low"),
+            Self::Unspecified => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub enum MinimumSeverity {
     Low,
@@ -220,6 +233,31 @@ pub(crate) async fn scan_installed_in(
         .security_inventory()
         .await
         .map_err(|error| anyhow::anyhow!("Failed to list packages: {error}"))?;
+    scan_inventory_in(installed, scanner, log_path).await
+}
+
+/// Audit using an already-collected inventory when the package manager has no
+/// native `security_audit()` override, avoiding a redundant inventory query.
+pub(super) async fn scan_installed_with_inventory(
+    manager: &dyn PackageManager,
+    installed: Vec<crate::package_managers::types::SecurityPackage>,
+    scanner: &dyn VulnerabilitySource,
+) -> Result<SecurityAuditResult> {
+    let log_path = crate::core::paths::data_dir().join("audit/audit.jsonl");
+    scan_installed_with_inventory_in(manager, installed, scanner, &log_path).await
+}
+
+pub(super) async fn scan_installed_with_inventory_in(
+    manager: &dyn PackageManager,
+    installed: Vec<crate::package_managers::types::SecurityPackage>,
+    scanner: &dyn VulnerabilitySource,
+    log_path: &std::path::Path,
+) -> Result<SecurityAuditResult> {
+    if let Some(native) = manager.security_audit() {
+        let result = native.await?;
+        log_completed_scan(&result, log_path).await?;
+        return Ok(result);
+    }
     scan_inventory_in(installed, scanner, log_path).await
 }
 
@@ -769,5 +807,17 @@ mod tests {
                 assert_eq!(finding.meets_minimum(minimum), want, "{published}");
             }
         }
+    }
+
+    #[test]
+    fn advisory_severity_cyclonedx_labels_cover_all_variants() {
+        assert_eq!(
+            AdvisorySeverity::Critical.cyclonedx_label(),
+            Some("critical")
+        );
+        assert_eq!(AdvisorySeverity::Important.cyclonedx_label(), Some("high"));
+        assert_eq!(AdvisorySeverity::Moderate.cyclonedx_label(), Some("medium"));
+        assert_eq!(AdvisorySeverity::Low.cyclonedx_label(), Some("low"));
+        assert_eq!(AdvisorySeverity::Unspecified.cyclonedx_label(), None);
     }
 }

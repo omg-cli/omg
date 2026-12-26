@@ -2,7 +2,7 @@
 
 use std::io::{self, Read};
 use std::path::Path;
-use std::sync::LazyLock;
+use std::sync::{LazyLock, OnceLock};
 
 use regex::{Regex, RegexSet};
 use serde::{Deserialize, Serialize};
@@ -104,115 +104,142 @@ impl std::fmt::Display for SecretSeverity {
 /// Pattern definition for secret detection
 struct SecretPattern {
     secret_type: SecretType,
-    pattern: &'static LazyLock<Regex>,
+    raw: &'static str,
+    compiled: OnceLock<Regex>,
     severity: SecretSeverity,
 }
 
-macro_rules! secret_pattern {
-    ($secret_type:ident, $pattern:ident, $severity:ident) => {
-        SecretPattern {
-            secret_type: SecretType::$secret_type,
-            pattern: &$pattern,
-            severity: SecretSeverity::$severity,
+impl SecretPattern {
+    const fn new(secret_type: SecretType, raw: &'static str, severity: SecretSeverity) -> Self {
+        Self {
+            secret_type,
+            raw,
+            compiled: OnceLock::new(),
+            severity,
         }
-    };
-}
+    }
 
-// Static regex patterns compiled once at first use.
-fn compile_pattern(pattern: &str) -> Regex {
-    match Regex::new(pattern) {
-        Ok(regex) => regex,
-        Err(error) => panic!("invalid built-in secret regex: {error}"),
+    fn regex(&self) -> &Regex {
+        self.compiled.get_or_init(|| match Regex::new(self.raw) {
+            Ok(regex) => regex,
+            Err(error) => panic!("invalid built-in secret regex: {error}"),
+        })
     }
 }
 
-static RE_AWS_ACCESS_KEY: LazyLock<Regex> =
-    LazyLock::new(|| compile_pattern(r"((?:AKIA|ASIA)[0-9A-Z]{16})"));
-static RE_AWS_SECRET_KEY: LazyLock<Regex> = LazyLock::new(|| {
-    compile_pattern(
-        r#"(?i)aws[_-]?secret[_-]?access[_-]?key['"]?\s*[:=]\s*['"]?([A-Za-z0-9/+=]{40})"#,
-    )
-});
-static RE_GITHUB_TOKEN: LazyLock<Regex> = LazyLock::new(|| {
-    compile_pattern(
-        r"(ghp_[a-zA-Z0-9]{36}|github_pat_[a-zA-Z0-9]{22}_[a-zA-Z0-9]{59}|gho_[a-zA-Z0-9]{36}|ghu_[a-zA-Z0-9]{36}|ghs_[a-zA-Z0-9]{36}|ghr_[a-zA-Z0-9]{36})",
-    )
-});
-static RE_GITLAB_TOKEN: LazyLock<Regex> =
-    LazyLock::new(|| compile_pattern(r"(glpat-[a-zA-Z0-9\-]{20,})"));
-static RE_SLACK_TOKEN: LazyLock<Regex> = LazyLock::new(|| {
-    compile_pattern(
-        r"(xox[baprs]-[0-9]{10,13}-[0-9]{10,13}[a-zA-Z0-9-]*|xapp-[0-9]-[A-Z0-9]+-[0-9]+-[a-zA-Z0-9]+)",
-    )
-});
-static RE_SLACK_WEBHOOK: LazyLock<Regex> = LazyLock::new(|| {
-    compile_pattern(
-        r"https://hooks\.slack\.com/services/T[a-zA-Z0-9_]+/B[a-zA-Z0-9_]+/[a-zA-Z0-9_]+",
-    )
-});
-static RE_PRIVATE_KEY: LazyLock<Regex> = LazyLock::new(|| {
-    compile_pattern(
-        r"-----BEGIN (?:(?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY|PGP PRIVATE KEY BLOCK)-----",
-    )
-});
-static RE_JWT: LazyLock<Regex> =
-    LazyLock::new(|| compile_pattern(r"eyJ[a-zA-Z0-9_-]*\.eyJ[a-zA-Z0-9_-]*\.[a-zA-Z0-9_-]*"));
-static RE_GOOGLE_API_KEY: LazyLock<Regex> =
-    LazyLock::new(|| compile_pattern(r"AIza[0-9A-Za-z\-_]{35}"));
-static RE_GOOGLE_OAUTH: LazyLock<Regex> =
-    LazyLock::new(|| compile_pattern(r"(ya29\.[a-zA-Z0-9_\-]{25,}|GOCSPX-[a-zA-Z0-9_\-]{16,})"));
-static RE_OPENAI_KEY: LazyLock<Regex> =
-    LazyLock::new(|| compile_pattern(r"sk-(proj-[a-zA-Z0-9_\-]{20,}|[a-zA-Z0-9]{48})"));
-static RE_ANTHROPIC_KEY: LazyLock<Regex> = LazyLock::new(|| {
-    compile_pattern(r"sk-ant-(?:api[0-9]{2}-|admin[0-9]{2}-)?[a-zA-Z0-9_\-]{20,}")
-});
-static RE_STRIPE_KEY: LazyLock<Regex> =
-    LazyLock::new(|| compile_pattern(r"((?:sk|rk)_live_[0-9a-zA-Z]{24,}|whsec_[0-9a-zA-Z]{24,})"));
-static RE_TWILIO_KEY: LazyLock<Regex> = LazyLock::new(|| compile_pattern(r"SK[0-9a-fA-F]{32}"));
-static RE_SENDGRID_KEY: LazyLock<Regex> =
-    LazyLock::new(|| compile_pattern(r"SG\.[a-zA-Z0-9_-]{22}\.[a-zA-Z0-9_-]{43}"));
-static RE_NPM_TOKEN: LazyLock<Regex> = LazyLock::new(|| compile_pattern(r"npm_[a-zA-Z0-9]{36}"));
-static RE_PYPI_TOKEN: LazyLock<Regex> =
-    LazyLock::new(|| compile_pattern(r"pypi-AgEIcHlwaS5vcmc[A-Za-z0-9\-_]{50,}"));
-static RE_DOCKER_HUB_TOKEN: LazyLock<Regex> =
-    LazyLock::new(|| compile_pattern(r"dckr_pat_[a-zA-Z0-9_-]{27}"));
-static RE_HEROKU_API_KEY: LazyLock<Regex> = LazyLock::new(|| {
-    compile_pattern(
-        r#"(?i)heroku[_-]?api[_-]?key['"]?\s*[:=]\s*['"]?([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})"#,
-    )
-});
-static RE_DIGITALOCEAN_TOKEN: LazyLock<Regex> =
-    LazyLock::new(|| compile_pattern(r"dop_v1_[a-f0-9]{64}"));
-static RE_GENERIC_API_KEY: LazyLock<Regex> =
-    LazyLock::new(|| compile_pattern(r#"(?i)api[_-]?key['"]?\s*[:=]\s*['"]?([a-zA-Z0-9_-]{20,})"#));
-static RE_GENERIC_PASSWORD: LazyLock<Regex> = LazyLock::new(|| {
-    compile_pattern(r#"(?i)(password|passwd|pwd)['"]?\s*[:=]\s*['"]?([^\s'"]{8,})"#)
-});
-
-/// Static list of all secret patterns.
+/// Static list of all secret patterns. Individual `Regex` instances are compiled
+/// lazily only when `PATTERN_SET` matches that index.
 static PATTERNS: [SecretPattern; 22] = [
-    secret_pattern!(AwsAccessKey, RE_AWS_ACCESS_KEY, Critical),
-    secret_pattern!(AwsSecretKey, RE_AWS_SECRET_KEY, Critical),
-    secret_pattern!(GithubToken, RE_GITHUB_TOKEN, Critical),
-    secret_pattern!(GitlabToken, RE_GITLAB_TOKEN, Critical),
-    secret_pattern!(SlackToken, RE_SLACK_TOKEN, High),
-    secret_pattern!(SlackWebhook, RE_SLACK_WEBHOOK, High),
-    secret_pattern!(PrivateKey, RE_PRIVATE_KEY, Critical),
-    secret_pattern!(JwtToken, RE_JWT, Medium),
-    secret_pattern!(GoogleApiKey, RE_GOOGLE_API_KEY, High),
-    secret_pattern!(GoogleOAuth, RE_GOOGLE_OAUTH, Critical),
-    secret_pattern!(OpenAiKey, RE_OPENAI_KEY, Critical),
-    secret_pattern!(AnthropicKey, RE_ANTHROPIC_KEY, Critical),
-    secret_pattern!(StripeKey, RE_STRIPE_KEY, Critical),
-    secret_pattern!(TwilioKey, RE_TWILIO_KEY, High),
-    secret_pattern!(SendgridKey, RE_SENDGRID_KEY, High),
-    secret_pattern!(NpmToken, RE_NPM_TOKEN, Critical),
-    secret_pattern!(PypiToken, RE_PYPI_TOKEN, Critical),
-    secret_pattern!(DockerHubToken, RE_DOCKER_HUB_TOKEN, Critical),
-    secret_pattern!(HerokuApiKey, RE_HEROKU_API_KEY, High),
-    secret_pattern!(DigitalOceanToken, RE_DIGITALOCEAN_TOKEN, Critical),
-    secret_pattern!(GenericApiKey, RE_GENERIC_API_KEY, Medium),
-    secret_pattern!(GenericPassword, RE_GENERIC_PASSWORD, Medium),
+    SecretPattern::new(
+        SecretType::AwsAccessKey,
+        r"\b((?:AKIA|ASIA)[0-9A-Z]{16})\b",
+        SecretSeverity::Critical,
+    ),
+    SecretPattern::new(
+        SecretType::AwsSecretKey,
+        r#"(?i)aws[_-]?secret[_-]?access[_-]?key['"]?\s*[:=]\s*['"]?([A-Za-z0-9/+=]{40})"#,
+        SecretSeverity::Critical,
+    ),
+    SecretPattern::new(
+        SecretType::GithubToken,
+        r"(ghp_[a-zA-Z0-9]{36}|github_pat_[a-zA-Z0-9]{22}_[a-zA-Z0-9]{59}|gho_[a-zA-Z0-9]{36}|ghu_[a-zA-Z0-9]{36}|ghs_[a-zA-Z0-9]{36}|ghr_[a-zA-Z0-9]{36})",
+        SecretSeverity::Critical,
+    ),
+    SecretPattern::new(
+        SecretType::GitlabToken,
+        r"(glpat-[a-zA-Z0-9\-]{20,})",
+        SecretSeverity::Critical,
+    ),
+    SecretPattern::new(
+        SecretType::SlackToken,
+        r"(xox[baprs]-[0-9]{10,13}-[0-9]{10,13}[a-zA-Z0-9-]*|xapp-[0-9]-[A-Z0-9]+-[0-9]+-[a-zA-Z0-9]+)",
+        SecretSeverity::High,
+    ),
+    SecretPattern::new(
+        SecretType::SlackWebhook,
+        r"https://hooks\.slack\.com/services/T[a-zA-Z0-9_]+/B[a-zA-Z0-9_]+/[a-zA-Z0-9_]+",
+        SecretSeverity::High,
+    ),
+    SecretPattern::new(
+        SecretType::PrivateKey,
+        r"-----BEGIN (?:(?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY|PGP PRIVATE KEY BLOCK)-----",
+        SecretSeverity::Critical,
+    ),
+    SecretPattern::new(
+        SecretType::JwtToken,
+        r"\beyJ[a-zA-Z0-9_-]{10,}\.eyJ[a-zA-Z0-9_-]{10,}\.[a-zA-Z0-9_-]{10,}\b",
+        SecretSeverity::Medium,
+    ),
+    SecretPattern::new(
+        SecretType::GoogleApiKey,
+        r"AIza[0-9A-Za-z\-_]{35}",
+        SecretSeverity::High,
+    ),
+    SecretPattern::new(
+        SecretType::GoogleOAuth,
+        r"(ya29\.[a-zA-Z0-9_\-]{25,}|GOCSPX-[a-zA-Z0-9_\-]{16,})",
+        SecretSeverity::Critical,
+    ),
+    SecretPattern::new(
+        SecretType::OpenAiKey,
+        r"sk-(proj-[a-zA-Z0-9_\-]{20,}|[a-zA-Z0-9]{48})",
+        SecretSeverity::Critical,
+    ),
+    SecretPattern::new(
+        SecretType::AnthropicKey,
+        r"sk-ant-(?:api[0-9]{2}-|admin[0-9]{2}-)?[a-zA-Z0-9_\-]{20,}",
+        SecretSeverity::Critical,
+    ),
+    SecretPattern::new(
+        SecretType::StripeKey,
+        r"((?:sk|rk)_live_[0-9a-zA-Z]{24,}|whsec_[0-9a-zA-Z]{24,})",
+        SecretSeverity::Critical,
+    ),
+    SecretPattern::new(
+        SecretType::TwilioKey,
+        r"\bSK[0-9a-fA-F]{32}\b",
+        SecretSeverity::High,
+    ),
+    SecretPattern::new(
+        SecretType::SendgridKey,
+        r"SG\.[a-zA-Z0-9_-]{22}\.[a-zA-Z0-9_-]{43}",
+        SecretSeverity::High,
+    ),
+    SecretPattern::new(
+        SecretType::NpmToken,
+        r"npm_[a-zA-Z0-9]{36}",
+        SecretSeverity::Critical,
+    ),
+    SecretPattern::new(
+        SecretType::PypiToken,
+        r"pypi-AgEIcHlwaS5vcmc[A-Za-z0-9\-_]{50,}",
+        SecretSeverity::Critical,
+    ),
+    SecretPattern::new(
+        SecretType::DockerHubToken,
+        r"dckr_pat_[a-zA-Z0-9_-]{27}",
+        SecretSeverity::Critical,
+    ),
+    SecretPattern::new(
+        SecretType::HerokuApiKey,
+        r#"(?i)heroku[_-]?api[_-]?key['"]?\s*[:=]\s*['"]?([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})"#,
+        SecretSeverity::High,
+    ),
+    SecretPattern::new(
+        SecretType::DigitalOceanToken,
+        r"dop_v1_[a-f0-9]{64}",
+        SecretSeverity::Critical,
+    ),
+    SecretPattern::new(
+        SecretType::GenericApiKey,
+        r#"(?i)api[_-]?key['"]?\s*[:=]\s*['"]?([a-zA-Z0-9_-]{20,})"#,
+        SecretSeverity::Medium,
+    ),
+    SecretPattern::new(
+        SecretType::GenericPassword,
+        r#"(?i)(password|passwd|pwd)['"]?\s*[:=]\s*['"]?([^\s'"]{8,})"#,
+        SecretSeverity::Medium,
+    ),
 ];
 
 const BINARY_KEYSTORE_EXTENSIONS: &[&str] = &[".p12", ".pfx", ".keystore"];
@@ -284,8 +311,7 @@ const KEY_MATERIAL: &[&str] = &[
 ];
 
 static PATTERN_SET: LazyLock<RegexSet> = LazyLock::new(|| {
-    RegexSet::new(PATTERNS.iter().map(|p| p.pattern.as_str()))
-        .expect("built-in secret patterns are valid")
+    RegexSet::new(PATTERNS.iter().map(|p| p.raw)).expect("built-in secret patterns are valid")
 });
 
 /// Failures reading files or directories while scanning for secrets.
@@ -404,7 +430,7 @@ impl SecretScanner {
         for (line_num, line) in content.lines().enumerate() {
             for pattern_idx in PATTERN_SET.matches(line) {
                 let pattern = &PATTERNS[pattern_idx];
-                for captures in pattern.pattern.captures_iter(line) {
+                for captures in pattern.regex().captures_iter(line) {
                     let matched = captures.get(0).map_or("", |m| m.as_str());
 
                     // Skip only when the captured secret value itself is an
@@ -533,7 +559,8 @@ impl SecretScanner {
         SCANNABLE_EXTENSIONS
             .iter()
             .any(|ext| extension.eq_ignore_ascii_case(ext))
-            || SENSITIVE_FILES.iter().any(|f| file_name.contains(f))
+            || SENSITIVE_FILES.contains(&file_name.as_str())
+            || file_name.starts_with(".env.")
             || KEY_MATERIAL.iter().any(|f| file_name.ends_with(f))
     }
 
@@ -1172,5 +1199,67 @@ mod tests {
             assert_eq!(finding.redacted, "[BINARY KEYSTORE]");
             assert_eq!(finding.line_number, 1);
         }
+    }
+
+    #[test]
+    fn scan_directory_skips_binary_artifacts_containing_sensitive_substrings() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let binary_payload = [0x00_u8, 0x61, 0x73, 0x6d, 0xff, 0xfe];
+        for name in [
+            "config.wasm",
+            "config.pyc",
+            "config.png",
+            "credentials.db",
+            "secrets.sqlite",
+        ] {
+            std::fs::write(temp.path().join(name), binary_payload).unwrap();
+        }
+        let marker = concat!("-----BEGIN ", "RSA PRIVATE KEY-----\n");
+        for name in ["credentials", "secrets", "config", ".env.local"] {
+            std::fs::write(temp.path().join(name), marker).unwrap();
+        }
+        let findings = SecretScanner::new().scan_directory(temp.path()).unwrap();
+        assert_eq!(findings.len(), 4);
+    }
+
+    #[test]
+    fn jwt_twilio_and_aws_access_key_require_boundaries_and_minimum_lengths() {
+        let scanner = SecretScanner::new();
+        let hex32 = "0123456789abcdef".repeat(2);
+        let benign_samples = [
+            "eyJ.eyJ.".to_string(),
+            "eyJshort.eyJshort.sig".to_string(),
+            format!("MA{}{hex32}", "SK"),
+            format!("TA{}{hex32}", "SK"),
+            format!("EURA{}0123456789ABCDEF", "SIA"),
+            format!("{}IA0123456789ABCDEFGH", "AK"),
+        ];
+        // False positives that must not match
+        for benign in &benign_samples {
+            assert!(
+                scanner.scan_content(benign, "fixture.txt").is_empty(),
+                "unexpected match for {benign}"
+            );
+        }
+        // Valid tokens that must match
+        let valid_jwt = [
+            "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9",
+            "eyJzdWIiOiIxMjM0NTY3ODkwIn0",
+            "dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U",
+        ]
+        .join(".");
+        assert!(
+            scanner
+                .scan_content(&valid_jwt, ".env")
+                .iter()
+                .any(|f| f.secret_type == SecretType::JwtToken)
+        );
+        let valid_twilio = format!("TWILIO_KEY={}{hex32}", "SK");
+        assert!(
+            scanner
+                .scan_content(&valid_twilio, ".env")
+                .iter()
+                .any(|f| f.secret_type == SecretType::TwilioKey)
+        );
     }
 }

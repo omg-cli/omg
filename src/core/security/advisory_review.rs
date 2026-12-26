@@ -33,20 +33,71 @@ impl AdvisoryReviewKind {
     }
 }
 
+const MAX_REVIEW_DETAILS_BYTES: usize = 60 * 1024;
+
+fn has_year_number_suffix(rest: &str) -> bool {
+    rest.split_once('-').is_some_and(|(year, number)| {
+        year.len() == 4
+            && !number.is_empty()
+            && year
+                .bytes()
+                .chain(number.bytes())
+                .all(|byte| byte.is_ascii_digit())
+    })
+}
+
 fn is_critical_finding(finding: &Vulnerability) -> bool {
     finding.meets_minimum(MinimumSeverity::Critical)
         || finding
             .id
             .strip_prefix("MAL-")
-            .and_then(|id| id.split_once('-'))
-            .is_some_and(|(year, number)| {
-                year.len() == 4
-                    && !number.is_empty()
-                    && year
-                        .bytes()
-                        .chain(number.bytes())
-                        .all(|byte| byte.is_ascii_digit())
-            })
+            .is_some_and(has_year_number_suffix)
+}
+
+fn hash_advisory_risk_v1(transaction_context: &str, records: &[String]) -> String {
+    let encoded = serde_json::to_vec(&("omg-advisory-risk-v1", transaction_context, records))
+        .unwrap_or_default();
+    hex::encode(Sha256::digest(encoded))
+}
+
+fn applicability_label(applicability: FindingApplicability) -> &'static str {
+    match applicability {
+        FindingApplicability::Applicable => "affected version",
+        FindingApplicability::Possible => "possible match; applicability unconfirmed",
+    }
+}
+
+fn write_assessment_header(
+    details: &mut String,
+    assessment: &PackageAssessment,
+    include_unknown_reason: bool,
+) -> anyhow::Result<()> {
+    let package = serde_json::to_string(&(
+        &assessment.package.name,
+        &assessment.package.version,
+        &assessment.package.architecture,
+    ))?;
+    let _ = writeln!(details, "Package: {package}");
+    if include_unknown_reason {
+        if let Some(reason) = assessment.coverage.unknown_reason() {
+            let _ = writeln!(details, "Coverage: unknown ({reason:?})");
+        } else {
+            details.push_str("Coverage: assessed\n");
+        }
+    } else {
+        let _ = writeln!(
+            details,
+            "Coverage: {}",
+            if assessment.coverage.is_assessed() {
+                "assessed"
+            } else {
+                "unknown"
+            }
+        );
+    }
+    let source = serde_json::to_string(&assessment.coverage.provenance())?;
+    let _ = writeln!(details, "Source: {source}");
+    Ok(())
 }
 
 #[derive(Clone)]
@@ -56,10 +107,7 @@ pub(crate) struct AdvisoryRiskIdentity {
 
 impl AdvisoryRiskIdentity {
     pub(crate) fn id_for_context(&self, transaction_context: &str) -> String {
-        hex::encode(Sha256::digest(
-            serde_json::json!(("omg-advisory-risk-v1", transaction_context, &self.records,))
-                .to_string(),
-        ))
+        hash_advisory_risk_v1(transaction_context, &self.records)
     }
 }
 
@@ -81,13 +129,16 @@ impl AdvisoryRiskReview {
             return Ok(risk);
         }
         let mut records = Vec::with_capacity(unknown.len());
-        let mut details = risk.as_ref().map_or_else(
-            || String::from("\nSECURITY WARNING: advisory coverage for the selected transaction is unknown.\nNo clean security result was established. Accepting this gap does not mark these versions safe.\n"),
-            |review| format!("{}\n", review.details),
-        );
+        let mut unknown_details = if risk.is_none() {
+            String::from(
+                "\nSECURITY WARNING: advisory coverage for the selected transaction is unknown.\nNo clean security result was established. Accepting this gap does not mark these versions safe.\n",
+            )
+        } else {
+            String::new()
+        };
         let mut displayed_sources = BTreeSet::new();
         let mut standard_arch_untracked = false;
-        for assessment in unknown {
+        for assessment in &unknown {
             let package = &assessment.package;
             let identity = (
                 &package.name,
@@ -104,14 +155,14 @@ impl AdvisoryRiskReview {
                 &provenance,
             ))?);
             let _ = writeln!(
-                details,
+                unknown_details,
                 "Package: {}\nCoverage: unknown ({:?})",
                 serde_json::to_string(&identity)?,
                 assessment.coverage.unknown_reason(),
             );
             let source_line = serde_json::to_string(&assessment.coverage.provenance())?;
             if displayed_sources.insert(source_line.clone()) {
-                let _ = writeln!(details, "Source: {source_line}");
+                let _ = writeln!(unknown_details, "Source: {source_line}");
             }
             if let SecurityOrigin::OtherRepository { repository } = &package.origin
                 && matches!(repository.as_str(), "core" | "extra" | "multilib")
@@ -120,12 +171,11 @@ impl AdvisoryRiskReview {
                 standard_arch_untracked = true;
             }
         }
-        if standard_arch_untracked {
-            details.push_str(
-                "Hint: standard Arch repositories (core, extra, multilib) are not declared for advisory tracking.\n\
+        const ARCH_UNTRACKED_HINT: &str = "Hint: standard Arch repositories (core, extra, multilib) are not declared for advisory tracking.\n\
                  To enable Arch Security Tracker coverage for them, add to policy.toml:\n\
-                   arch_advisory_repositories = [\"core\", \"extra\", \"multilib\"]\n",
-            );
+                   arch_advisory_repositories = [\"core\", \"extra\", \"multilib\"]\n";
+        if standard_arch_untracked {
+            unknown_details.push_str(ARCH_UNTRACKED_HINT);
         }
         records.sort();
         let id = hex::encode(Sha256::digest(serde_json::to_vec(&(
@@ -134,7 +184,46 @@ impl AdvisoryRiskReview {
             risk.as_ref().map(Self::id),
             records,
         ))?));
-        let details = sanitize_review_details(&details)?;
+        let mut sanitized_unknown = sanitize_lines(&unknown_details);
+        let prefix_len = risk.as_ref().map_or(0, |review| review.details.len() + 1);
+        if prefix_len + sanitized_unknown.len() > MAX_REVIEW_DETAILS_BYTES {
+            let mut condensed = if risk.is_none() {
+                String::from(
+                    "\nSECURITY WARNING: advisory coverage for the selected transaction is unknown.\nNo clean security result was established. Accepting this gap does not mark these versions safe.\n",
+                )
+            } else {
+                String::new()
+            };
+            condensed.push_str(
+                "Condensed unknown coverage: every unassessed package is listed below.\n",
+            );
+            for assessment in &unknown {
+                let _ = writeln!(
+                    condensed,
+                    "Package: {} ({:?})",
+                    serde_json::to_string(&(
+                        &assessment.package.name,
+                        &assessment.package.version
+                    ))?,
+                    assessment.coverage.unknown_reason(),
+                );
+            }
+            for source_line in &displayed_sources {
+                let _ = writeln!(condensed, "Source: {source_line}");
+            }
+            if standard_arch_untracked {
+                condensed.push_str(ARCH_UNTRACKED_HINT);
+            }
+            sanitized_unknown = sanitize_lines(&condensed);
+        }
+        let details = match &risk {
+            Some(review) => format!("{}\n{sanitized_unknown}", review.details),
+            None => sanitized_unknown,
+        };
+        anyhow::ensure!(
+            details.len() <= MAX_REVIEW_DETAILS_BYTES,
+            "Advisory review exceeds terminal display limit; split the transaction"
+        );
         let kind = match risk.as_ref().map(Self::kind) {
             Some(AdvisoryReviewKind::CriticalAdvisory) => AdvisoryReviewKind::CriticalAdvisory,
             Some(_) => AdvisoryReviewKind::AdvisoryWithUnknownCoverage,
@@ -182,11 +271,7 @@ impl AdvisoryRiskReview {
             records.push(record);
         }
         records.sort();
-        let id = hex::encode(Sha256::digest(serde_json::to_vec(&(
-            "omg-advisory-risk-v1",
-            transaction_context,
-            &records,
-        ))?));
+        let id = hash_advisory_risk_v1(transaction_context, &records);
         let mut details = String::from(
             "\nSECURITY WARNING: the selected transaction has disclosed advisory findings.\nAccepting the risk does not mark these versions safe or establish missing coverage.\n",
         );
@@ -194,25 +279,10 @@ impl AdvisoryRiskReview {
             if assessment.findings.is_empty() {
                 continue;
             }
-            let package = serde_json::to_string(&(
-                &assessment.package.name,
-                &assessment.package.version,
-                &assessment.package.architecture,
-            ))?;
-            let _ = writeln!(details, "Package: {package}");
-            if let Some(reason) = assessment.coverage.unknown_reason() {
-                let _ = writeln!(details, "Coverage: unknown ({reason:?})");
-            } else {
-                details.push_str("Coverage: assessed\n");
-            }
-            let source = serde_json::to_string(&assessment.coverage.provenance())?;
-            let _ = writeln!(details, "Source: {source}");
+            write_assessment_header(&mut details, assessment, true)?;
             let mut displayed_provider_details = std::collections::BTreeSet::new();
             for finding in &assessment.findings {
-                let confidence = match finding.applicability {
-                    FindingApplicability::Applicable => "affected version",
-                    FindingApplicability::Possible => "possible match; applicability unconfirmed",
-                };
+                let confidence = applicability_label(finding.applicability);
                 let id = serde_json::to_string(&finding.id)?;
                 let summary = serde_json::to_string(&finding.summary)?;
                 let _ = writeln!(details, "  {id} ({confidence})\n  {summary}");
@@ -244,41 +314,14 @@ impl AdvisoryRiskReview {
                 }
             }
         }
-        if details.len() > 60 * 1024 {
+        if details.len() > MAX_REVIEW_DETAILS_BYTES {
             details = String::from(
                 "\nSECURITY WARNING: the selected transaction has disclosed advisory findings.\nAccepting the risk does not mark these versions safe or establish missing coverage.\nCondensed review: every advisory is listed below. Open its link for the full description.\n",
             );
             for assessment in assessments.iter().filter(|item| !item.findings.is_empty()) {
-                let _ = writeln!(
-                    details,
-                    "Package: {}",
-                    serde_json::to_string(&(
-                        &assessment.package.name,
-                        &assessment.package.version,
-                        &assessment.package.architecture,
-                    ))?
-                );
-                let _ = writeln!(
-                    details,
-                    "Coverage: {}",
-                    if assessment.coverage.is_assessed() {
-                        "assessed"
-                    } else {
-                        "unknown"
-                    }
-                );
-                let _ = writeln!(
-                    details,
-                    "Source: {}",
-                    serde_json::to_string(&assessment.coverage.provenance())?
-                );
+                write_assessment_header(&mut details, assessment, false)?;
                 for finding in &assessment.findings {
-                    let confidence = match finding.applicability {
-                        FindingApplicability::Applicable => "affected version",
-                        FindingApplicability::Possible => {
-                            "possible match; applicability unconfirmed"
-                        }
-                    };
+                    let confidence = applicability_label(finding.applicability);
                     let _ = writeln!(
                         details,
                         "  {} ({confidence})",
@@ -369,14 +412,18 @@ fn provenance_json(provenance: Option<&AdvisoryProvenance>) -> anyhow::Result<se
     })
 }
 
-fn sanitize_review_details(details: &str) -> anyhow::Result<String> {
-    let details = details
+fn sanitize_lines(details: &str) -> String {
+    details
         .lines()
         .map(crate::cli::style::sanitize_terminal_text)
         .collect::<Vec<_>>()
-        .join("\n");
+        .join("\n")
+}
+
+fn sanitize_review_details(details: &str) -> anyhow::Result<String> {
+    let details = sanitize_lines(details);
     anyhow::ensure!(
-        details.len() <= 60 * 1024,
+        details.len() <= MAX_REVIEW_DETAILS_BYTES,
         "Advisory review exceeds terminal display limit; split the transaction"
     );
     Ok(details)
@@ -420,9 +467,19 @@ fn advisory_link(id: &str) -> Option<String> {
     }) {
         return Some(format!("https://security.archlinux.org/{id}"));
     }
-    if ["GHSA-", "RUSTSEC-", "OSV-", "GO-", "PYSEC-", "MAL-"]
+    if let Some(rest) = id.strip_prefix("GHSA-") {
+        if rest.split('-').count() == 3
+            && rest.split('-').all(|part| {
+                part.len() == 4 && part.bytes().all(|byte| byte.is_ascii_alphanumeric())
+            })
+        {
+            return Some(format!("https://osv.dev/vulnerability/{id}"));
+        }
+        return None;
+    }
+    if ["RUSTSEC-", "OSV-", "GO-", "PYSEC-", "MAL-"]
         .iter()
-        .any(|prefix| id.starts_with(prefix))
+        .any(|prefix| id.strip_prefix(prefix).is_some_and(has_year_number_suffix))
     {
         return Some(format!("https://osv.dev/vulnerability/{id}"));
     }
@@ -867,10 +924,20 @@ mod tests {
 
     #[test]
     fn malware_watch_list_ids_link_to_the_osv_record() {
-        assert_eq!(
-            advisory_link("MAL-2026-1234").as_deref(),
-            Some("https://osv.dev/vulnerability/MAL-2026-1234")
-        );
+        for id in [
+            "MAL-2026-1234",
+            "GHSA-2345-6789-abcd",
+            "RUSTSEC-2024-0001",
+            "OSV-2024-1",
+            "GO-2024-1234",
+            "PYSEC-2024-1",
+        ] {
+            assert_eq!(
+                advisory_link(id).as_deref(),
+                Some(format!("https://osv.dev/vulnerability/{id}").as_str()),
+                "{id:?}"
+            );
+        }
     }
 
     #[test]
@@ -885,6 +952,16 @@ mod tests {
             "CVE-2026-1234\nforged",
             "AVG-",
             "AVG-not-a-number",
+            "MAL-",
+            "MAL-fixture",
+            "MAL-2026-",
+            "MAL-2026-fixture",
+            "GHSA-",
+            "GHSA-bad",
+            "RUSTSEC-",
+            "OSV-",
+            "GO-",
+            "PYSEC-",
         ] {
             assert_eq!(advisory_link(id), None, "{id:?}");
         }
@@ -1194,6 +1271,26 @@ mod tests {
             !omarchy_details.contains("arch_advisory_repositories"),
             "did not expect standard Arch policy hint for omarchy: {omarchy_details}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn many_unknown_coverage_packages_fall_back_to_condensed_unknown_review() -> anyhow::Result<()>
+    {
+        let subjects = (0..500)
+            .map(|index| {
+                let mut item = package(&format!("unknown-package-{index}"));
+                item.package.licenses =
+                    vec!["Apache-2.0".into(), "MIT".into(), "BSD-3-Clause".into()];
+                item
+            })
+            .collect::<Vec<_>>();
+        let review = AdvisoryRiskReview::new_with_unknown(&subjects, "large-unknown-upgrade")?
+            .context("unknown coverage review")?;
+        assert!(review.details().len() <= MAX_REVIEW_DETAILS_BYTES);
+        assert!(review.details().contains("Condensed unknown coverage"));
+        assert!(review.details().contains("unknown-package-0"));
+        assert!(review.details().contains("unknown-package-499"));
         Ok(())
     }
 }

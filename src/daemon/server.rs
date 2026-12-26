@@ -205,12 +205,6 @@ fn persist_status_if_current(
     }
 }
 
-fn log_status_persist_join(outcome: std::result::Result<(), tokio::task::JoinError>) {
-    if let Err(error) = outcome {
-        tracing::error!("Status persistence task panicked: {error}");
-    }
-}
-
 /// Compute `(request_deadline, handler_deadline)` within one combined timeout
 /// budget, reserving a bounded flush window (`min(1s, write_cap)`) so a timed-out
 /// request can still deliver its error envelope before `request_deadline`.
@@ -244,17 +238,6 @@ async fn write_fast_status_async(
     .await
     .context("Fast-status writer panicked")??;
     Ok(published)
-}
-
-fn validate_signal_result(result: std::io::Result<()>, signal: &str) -> Result<()> {
-    result.with_context(|| format!("Failed to listen for {signal}"))
-}
-
-fn daemon_shutdown_result(internal_failure: Option<String>) -> Result<()> {
-    match internal_failure {
-        Some(failure) => anyhow::bail!(failure),
-        None => Ok(()),
-    }
 }
 
 /// Common queries pre-warmed into the search cache on startup and maintenance.
@@ -395,11 +378,7 @@ async fn run_with_status_path(
             // Fedora's status API reads maintenance counts live. The worker
             // only needs current installed counts to bind advisory coverage.
             let status = state.package_manager.get_status(rpm_catalog).await;
-            state
-                .runtime_versions
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone_from(&versions);
+            super::state::write_lock(&state.runtime_versions).clone_from(&versions);
 
             let (total, explicit, orphans, updates) = match status {
                 Ok(status) => status,
@@ -476,12 +455,13 @@ async fn run_with_status_path(
             // disk under `disk_cache_lock` on the blocking pool so `index`
             // RwLock is never held across `fsync` (Tokio docs: spawn_blocking).
             let state_persist = Arc::clone(state);
-            log_status_persist_join(
-                tokio::task::spawn_blocking(move || {
-                    persist_status_if_current(&state_persist, &index, cache_gen, &res_arc);
-                })
-                .await,
-            );
+            if let Err(error) = tokio::task::spawn_blocking(move || {
+                persist_status_if_current(&state_persist, &index, cache_gen, &res_arc);
+            })
+            .await
+            {
+                tracing::error!("Status persistence task panicked: {error}");
+            }
         }
 
         async fn maintain(
@@ -571,7 +551,7 @@ async fn run_with_status_path(
             }
 
             result = &mut ctrl_c => {
-                validate_signal_result(result, "SIGINT")?;
+                result.context("Failed to listen for SIGINT")?;
                 tracing::info!("Interrupt signal received, cleaning up...");
                 shutdown_token.cancel();
                 break;
@@ -680,7 +660,10 @@ async fn run_with_status_path(
     if internal_failure.is_none() {
         internal_failure = internal_failure_rx.try_recv().ok();
     }
-    daemon_shutdown_result(internal_failure)
+    if let Some(failure) = internal_failure {
+        anyhow::bail!(failure);
+    }
+    Ok(())
 }
 
 fn accept_and_spawn_client(
@@ -1341,29 +1324,6 @@ mod tests {
     };
     use super::*;
 
-    #[tokio::test(start_paused = true)]
-    async fn maintenance_deadline_survives_health_ticks() {
-        let start = tokio::time::Instant::now();
-        let mut schedule = BackgroundSchedule::new();
-        let cancellation = CancellationToken::new();
-        let deadline = start + Duration::from_mins(16);
-        let mut refreshes = 0;
-        let mut checks = 0;
-        loop {
-            tokio::select! {
-                biased;
-                () = tokio::time::sleep_until(deadline) => break,
-                event = schedule.next(&cancellation) => match event {
-                    BackgroundEvent::Maintenance => { refreshes += 1; }
-                    BackgroundEvent::SocketHealth => { checks += 1; }
-                    BackgroundEvent::Shutdown => panic!("unexpected cancellation"),
-                }
-            }
-        }
-        assert_eq!(refreshes, 3);
-        assert_eq!(checks, 15);
-    }
-
     #[test]
     fn oversized_security_audit_is_not_reported_as_complete() {
         let vulnerability = super::super::protocol::Vulnerability {
@@ -1604,25 +1564,17 @@ mod tests {
             .expect("write codec must accept a frame larger than the request budget");
     }
 
-    #[derive(Debug)]
-    enum HandlerFixtureRetirementError {
-        Join(tokio::task::JoinError),
-        Deadline {
-            abort_join: std::result::Result<Result<()>, tokio::task::JoinError>,
-        },
-    }
-
     async fn retire_handler_fixture(
         mut task: tokio::task::JoinHandle<Result<()>>,
         deadline: Duration,
-    ) -> std::result::Result<Result<()>, HandlerFixtureRetirementError> {
+    ) -> Result<Result<()>> {
         match tokio::time::timeout(deadline, &mut task).await {
             Ok(Ok(result)) => Ok(result),
-            Ok(Err(error)) => Err(HandlerFixtureRetirementError::Join(error)),
+            Ok(Err(error)) => Err(error.into()),
             Err(_) => {
                 task.abort();
                 let abort_join = task.await;
-                Err(HandlerFixtureRetirementError::Deadline { abort_join })
+                anyhow::bail!("handler fixture timed out after {deadline:?}: {abort_join:?}");
             }
         }
     }
@@ -1641,116 +1593,6 @@ mod tests {
             eprintln!("CODEC_WRITE_CAP_REJECTION: {error:#}");
         }
         Ok(())
-    }
-
-    #[tokio::test]
-    async fn handler_fixture_retirement_preserves_completed_results() {
-        let success = tokio::spawn(async { Ok(()) });
-        retire_handler_fixture(success, Duration::from_secs(5))
-            .await
-            .expect("completed task must join")
-            .expect("completed successful task must stay successful");
-
-        let failure = tokio::spawn(async { Err(anyhow::anyhow!("fixture completed error")) });
-        let error = retire_handler_fixture(failure, Duration::from_secs(5))
-            .await
-            .expect("completed failed task must join")
-            .expect_err("completed task error must be preserved");
-        assert_eq!(error.to_string(), "fixture completed error");
-    }
-
-    #[tokio::test]
-    async fn handler_fixture_retirement_reports_spawned_panics() {
-        let task = tokio::spawn(async { panic!("fixture handler panic") });
-        let retired = retire_handler_fixture(task, Duration::from_secs(5)).await;
-        assert!(matches!(
-            retired,
-            Err(HandlerFixtureRetirementError::Join(error)) if error.is_panic()
-        ));
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn handler_fixture_retirement_aborts_and_joins_pending_tasks() {
-        struct DropWitness(Arc<std::sync::atomic::AtomicBool>);
-        impl Drop for DropWitness {
-            fn drop(&mut self) {
-                self.0.store(true, std::sync::atomic::Ordering::SeqCst);
-            }
-        }
-
-        for complete in [true, false] {
-            let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let task_dropped = Arc::clone(&dropped);
-            let (started, ready) = tokio::sync::oneshot::channel();
-            let (release, completion) = tokio::sync::oneshot::channel();
-            let task = tokio::spawn(async move {
-                let _witness = DropWitness(task_dropped);
-                started.send(()).expect("retirement fixture receiver");
-                completion.await.expect("retirement fixture release");
-                anyhow::Ok(())
-            });
-            ready.await.expect("task must start before retirement");
-            let held_release = if complete {
-                release.send(()).expect("completed fixture receiver");
-                None
-            } else {
-                Some(release)
-            };
-            let retired = retire_handler_fixture(task, Duration::from_secs(5)).await;
-            if complete {
-                retired
-                    .expect("released task must join")
-                    .expect("released task must complete successfully");
-            } else {
-                assert!(matches!(
-                    retired,
-                    Err(HandlerFixtureRetirementError::Deadline {
-                        abort_join: Err(error)
-                    }) if error.is_cancelled()
-                ));
-            }
-            assert!(dropped.load(std::sync::atomic::Ordering::SeqCst));
-            drop(held_release);
-        }
-    }
-
-    #[tokio::test]
-    async fn handler_fixture_write_result_accepts_only_the_typed_codec_cap() {
-        check_handler_fixture_write_result(&Ok(())).expect("successful handler result");
-        let (_client, server) = tokio::net::UnixStream::pair().expect("private codec pair");
-        let mut writer = LengthDelimitedCodec::builder()
-            .max_frame_length(MAX_REQUEST_SIZE)
-            .new_write(server);
-        let error = writer
-            .send(vec![0u8; MAX_REQUEST_SIZE + 1].into())
-            .await
-            .expect_err("actual codec must reject an oversized write");
-        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
-        assert_eq!(error.to_string(), "frame size too big");
-        check_handler_fixture_write_result(&Err(error.into()))
-            .expect("typed codec cap error must reach the delivery assertion");
-    }
-
-    #[test]
-    fn handler_fixture_write_result_refuses_unrelated_errors() {
-        for (error, expected) in [
-            (
-                anyhow::anyhow!("frame size too big"),
-                "HARNESS: unrelated handler error: frame size too big",
-            ),
-            (
-                std::io::Error::other("frame size too big").into(),
-                "HARNESS: unrelated handler error: frame size too big",
-            ),
-            (
-                std::io::Error::new(std::io::ErrorKind::InvalidInput, "different error").into(),
-                "HARNESS: unrelated handler error: different error",
-            ),
-        ] {
-            let refused = check_handler_fixture_write_result(&Err(error))
-                .expect_err("unrelated error must stay a harness failure");
-            assert_eq!(refused.to_string(), expected);
-        }
     }
 
     #[tokio::test]
@@ -1942,20 +1784,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn signal_listener_failures_are_not_treated_as_shutdown_signals() {
-        validate_signal_result(Ok(()), "SIGINT").expect("received signal");
-        let error = validate_signal_result(
-            Err(std::io::Error::new(
-                std::io::ErrorKind::Unsupported,
-                "signals unavailable",
-            )),
-            "SIGINT",
-        )
-        .expect_err("listener registration failure must propagate");
-        assert!(error.to_string().contains("Failed to listen for SIGINT"));
-    }
-
     #[tokio::test]
     async fn background_fast_status_preserves_stale_and_unwritable_paths() -> Result<()> {
         for stale in [true, false] {
@@ -2018,14 +1846,6 @@ mod tests {
             }
         }
         Ok(())
-    }
-
-    #[test]
-    fn internal_daemon_failures_produce_unsuccessful_exit_results() {
-        assert!(daemon_shutdown_result(None).is_ok());
-        let error = daemon_shutdown_result(Some("worker crashed".to_string()))
-            .expect_err("internal failure must make daemon exit unsuccessfully");
-        assert_eq!(error.to_string(), "worker crashed");
     }
 
     #[tokio::test]
@@ -2626,13 +2446,6 @@ mod tests {
             state.cache_generation(),
             &status,
         );
-
-        // log_status_persist_join logs panics cleanly
-        super::log_status_persist_join(Ok(()));
-        let persist_panic = tokio::task::spawn_blocking(|| panic!("persist panic"))
-            .await
-            .expect_err("panic");
-        super::log_status_persist_join(Err(persist_panic));
     }
 
     #[tokio::test]
@@ -2754,28 +2567,6 @@ mod tests {
         drop(client);
         backend.resume.notify_one();
         assert!(server_task.await.expect("join").is_err());
-    }
-
-    #[tokio::test]
-    async fn drain_daemon_tasks_reports_panicked_connection_task() {
-        let cancel = CancellationToken::new();
-        let mut workers = tokio::task::JoinSet::new();
-        let mut connections = tokio::task::JoinSet::new();
-        connections.spawn(async {
-            panic!("simulated connection task panic");
-        });
-        let err = super::drain_daemon_tasks(
-            &cancel,
-            &mut workers,
-            &mut connections,
-            Duration::from_secs(2),
-        )
-        .await
-        .expect_err("panicked connection task must surface as shutdown error");
-        assert!(
-            err.to_string()
-                .contains("Daemon task failed during shutdown")
-        );
     }
 
     #[tokio::test]

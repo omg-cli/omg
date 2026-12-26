@@ -1145,7 +1145,14 @@ async fn info_native_selector_validation_preserves_other_backends_and_rejects_in
                 InfoReply::Found(installed_info("widget.x86_64", "1:2.0-1.fc43")),
             )],
         )?;
-        let Response::Error { code, message, .. } = handle_info(state, 1, query.into()).await
+        let Response::Error { code, message, .. } = handle_request(
+            state,
+            Request::Info {
+                id: 1,
+                package: query.into(),
+            },
+        )
+        .await
         else {
             panic!("invalid selector must be rejected before backend lookup: {backend}/{query}");
         };
@@ -2778,4 +2785,51 @@ fn take_packages_handles_unique_and_shared_arcs() {
     let taken_shared = super::take_packages(shared, 2);
     assert_eq!(taken_shared.len(), 2);
     assert_eq!(taken_shared[1].name, "y");
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn validation_failures_do_not_increment_search_or_info_request_metrics() {
+    let (_directory, state) = isolated_state();
+    let before = GLOBAL_METRICS.snapshot();
+
+    let oversized = "x".repeat(MAX_QUERY_LENGTH + 1);
+    let debian_resp = handle_request(
+        Arc::clone(&state),
+        Request::DebianSearch {
+            id: 51,
+            query: oversized,
+            limit: None,
+        },
+    )
+    .await;
+    assert!(matches!(
+        debian_resp,
+        Response::Error {
+            id: 51,
+            code: error_codes::INVALID_PARAMS,
+            ..
+        }
+    ));
+
+    let info_resp = handle_request(
+        state,
+        Request::Info {
+            id: 52,
+            package: "--bad-pkg".to_string(),
+        },
+    )
+    .await;
+    assert!(matches!(
+        info_resp,
+        Response::Error {
+            id: 52,
+            code: error_codes::INVALID_PARAMS,
+            ..
+        }
+    ));
+
+    let after = GLOBAL_METRICS.snapshot();
+    assert_eq!(after.search_requests, before.search_requests);
+    assert_eq!(after.info_requests, before.info_requests);
 }

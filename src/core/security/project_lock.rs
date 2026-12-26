@@ -339,6 +339,9 @@ fn yarn_registry_is_default(directory: &Path) -> bool {
         Err(_) => return false,
     };
     std::str::from_utf8(&contents).is_ok_and(|text| {
+        if has_bare_cr(text) {
+            return false;
+        }
         text.lines().all(|line| {
             let line = line.trim();
             line.is_empty()
@@ -467,6 +470,37 @@ fn path_matches_segments(pattern: &[String], path: &[&str]) -> bool {
         matched
     }
     go(pattern, path, 0, 0, &mut memo)
+}
+
+fn prefix_can_match_segments(pattern: &[String], prefix: &[&str], strict_descendant: bool) -> bool {
+    let mut memo = vec![vec![None; prefix.len() + 1]; pattern.len() + 1];
+    fn go(
+        pat: &[String],
+        prefix: &[&str],
+        pi: usize,
+        ti: usize,
+        strict_descendant: bool,
+        memo: &mut [Vec<Option<bool>>],
+    ) -> bool {
+        if let Some(cached) = memo[pi][ti] {
+            return cached;
+        }
+        let matched = if ti == prefix.len() {
+            !strict_descendant || pi < pat.len()
+        } else if pi == pat.len() {
+            false
+        } else if pat[pi] == "**" {
+            go(pat, prefix, pi + 1, ti, strict_descendant, memo)
+                || go(pat, prefix, pi, ti + 1, strict_descendant, memo)
+        } else if segment_matches(&pat[pi], prefix[ti]) {
+            go(pat, prefix, pi + 1, ti + 1, strict_descendant, memo)
+        } else {
+            false
+        };
+        memo[pi][ti] = Some(matched);
+        matched
+    }
+    go(pattern, prefix, 0, 0, strict_descendant, &mut memo)
 }
 
 fn matches_workspace_globs(rel_posix: &str, globs: &[WorkspaceGlob]) -> bool {
@@ -677,19 +711,24 @@ fn discover_local_workspaces_with(
             if name.starts_with('.') || matches!(name, "node_modules" | "target") {
                 continue;
             }
-            let Ok(canonical_child) = canonicalize(&child) else {
-                incomplete = true;
-                continue;
-            };
-            if !canonical_child.starts_with(&canonical_root) {
-                continue;
-            }
             let rel_posix = if parent_rel.is_empty() {
                 name.to_owned()
             } else {
                 format!("{parent_rel}/{name}")
             };
-            if is_pruned_by_negation(&rel_posix, &globs) {
+            let rel_parts: Vec<&str> = rel_posix.split('/').collect();
+            if !globs
+                .iter()
+                .any(|g| !g.negated && prefix_can_match_segments(&g.segments, &rel_parts, false))
+                || is_pruned_by_negation(&rel_posix, &globs)
+            {
+                continue;
+            }
+            let Ok(canonical_child) = canonicalize(&child) else {
+                incomplete = true;
+                continue;
+            };
+            if !canonical_child.starts_with(&canonical_root) {
                 continue;
             }
             if matches_workspace_globs(&rel_posix, &globs) {
@@ -715,7 +754,12 @@ fn discover_local_workspaces_with(
                     }
                 }
             }
-            pending.push((canonical_child, rel_posix));
+            if globs
+                .iter()
+                .any(|g| !g.negated && prefix_can_match_segments(&g.segments, &rel_parts, true))
+            {
+                pending.push((canonical_child, rel_posix));
+            }
         }
     }
     (members, incomplete)
@@ -949,6 +993,13 @@ mod tests {
         std::fs::write(
             &config,
             "nodeLinker: node-modules\nnpmRegistryServer: https://private.invalid\n",
+        )
+        .unwrap();
+        assert!(!yarn_registry_is_default(root.path()));
+        // Bare CR smuggling (CWE-436) must fail closed.
+        std::fs::write(
+            &config,
+            "# comment\rnpmRegistryServer: https://attacker.example\n",
         )
         .unwrap();
         assert!(!yarn_registry_is_default(root.path()));
@@ -1487,5 +1538,65 @@ mod tests {
             |path| std::fs::canonicalize(path),
         );
         assert!(inc);
+    }
+
+    #[test]
+    fn workspace_discovery_prunes_unreachable_dirs_and_respects_glob_depth() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(
+            root.join("package.json"),
+            br#"{"name":"root","workspaces":["packages/*"]}"#,
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.join("packages/app/src")).unwrap();
+        std::fs::create_dir_all(root.join("dist/bundle")).unwrap();
+        std::fs::create_dir_all(root.join("vendor/lib")).unwrap();
+        std::fs::write(
+            root.join("packages/app/package.json"),
+            br#"{"name":"@repo/app","version":"1.0.0"}"#,
+        )
+        .unwrap();
+
+        let visited = std::cell::RefCell::new(Vec::new());
+        let (members, incomplete) = discover_local_workspaces_with(
+            root,
+            Some("npm"),
+            100,
+            |path| {
+                visited.borrow_mut().push(path.to_path_buf());
+                read_workspace_dir_entries(path)
+            },
+            |path| std::fs::canonicalize(path),
+        );
+        assert!(!incomplete);
+        assert_eq!(
+            members.get("packages/app").map(String::as_str),
+            Some("@repo/app")
+        );
+        let visited = visited.into_inner();
+        let canon_root = root.canonicalize().unwrap();
+        assert!(visited.contains(&canon_root));
+        assert!(visited.contains(&canon_root.join("packages")));
+        assert!(!visited.contains(&canon_root.join("packages/app")));
+        assert!(!visited.contains(&canon_root.join("dist")));
+        assert!(!visited.contains(&canon_root.join("vendor")));
+
+        // Verify `**` globs still descend into nested subdirectories.
+        assert!(prefix_can_match_segments(
+            &["packages".into(), "**".into()],
+            &["packages", "app"],
+            true
+        ));
+        assert!(!prefix_can_match_segments(
+            &["packages".into(), "*".into()],
+            &["packages", "app"],
+            true
+        ));
+        assert!(!prefix_can_match_segments(
+            &["packages".into(), "*".into()],
+            &["dist"],
+            false
+        ));
     }
 }

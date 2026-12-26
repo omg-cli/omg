@@ -70,12 +70,11 @@ struct PyProjectSection {
     requires_python: Option<String>,
 }
 
-#[cfg(test)]
-pub(super) fn read_pin_file(path: &Path) -> Result<Option<String>> {
-    read_pin_file_checked(path, false, crate::config::mise_config::current_euid())
-}
-
-fn read_pin_file_checked(path: &Path, is_ancestor: bool, euid: u32) -> Result<Option<String>> {
+pub(super) fn read_pin_file_checked(
+    path: &Path,
+    is_ancestor: bool,
+    euid: u32,
+) -> Result<Option<String>> {
     let result = if is_ancestor {
         crate::config::mise_env::read_trusted_ancestor_file(path, euid)
     } else {
@@ -84,16 +83,12 @@ fn read_pin_file_checked(path: &Path, is_ancestor: bool, euid: u32) -> Result<Op
     result.with_context(|| format!("Failed to read version pin file {}", path.display()))
 }
 
-fn parse_package_json_file(
+fn parse_package_json_content(
     path: &Path,
+    content: &str,
     versions: &mut HashMap<String, String>,
-    is_ancestor: bool,
-    euid: u32,
 ) -> Result<()> {
-    let Some(content) = read_pin_file_checked(path, is_ancestor, euid)? else {
-        return Ok(());
-    };
-    let pkg: PackageJsonVersions = serde_json::from_str(&content)
+    let pkg: PackageJsonVersions = serde_json::from_str(content)
         .with_context(|| format!("Failed to parse {}", path.display()))?;
     // Dedicated pins win, then engines, with Volta as a per-runtime fallback.
     for pins in [pkg.engines, pkg.volta].into_iter().flatten() {
@@ -108,28 +103,7 @@ fn parse_package_json_file(
     Ok(())
 }
 
-#[cfg(test)]
-pub(super) fn parse_tool_versions_file(
-    file_path: &Path,
-    versions: &mut HashMap<String, String>,
-) -> Result<()> {
-    parse_tool_versions_file_checked(
-        file_path,
-        versions,
-        false,
-        crate::config::mise_config::current_euid(),
-    )
-}
-
-fn parse_tool_versions_file_checked(
-    file_path: &Path,
-    versions: &mut HashMap<String, String>,
-    is_ancestor: bool,
-    euid: u32,
-) -> Result<()> {
-    let Some(content) = read_pin_file_checked(file_path, is_ancestor, euid)? else {
-        return Ok(());
-    };
+pub(super) fn parse_tool_versions_content(content: &str, versions: &mut HashMap<String, String>) {
     for line in content.lines() {
         let line = line.split('#').next().unwrap_or("");
         let mut parts = line.split_whitespace();
@@ -139,20 +113,15 @@ fn parse_tool_versions_file_checked(
         let rt = normalize_runtime_name(rt_part);
         versions.entry(rt).or_insert_with(|| ver_part.to_string());
     }
-    Ok(())
 }
 
-fn parse_rust_toolchain_file(
+fn parse_rust_toolchain_content(
     file_path: &Path,
+    content: &str,
     runtime: &str,
     versions: &mut HashMap<String, String>,
-    is_ancestor: bool,
-    euid: u32,
 ) -> Result<()> {
-    let Some(content) = read_pin_file_checked(file_path, is_ancestor, euid)? else {
-        return Ok(());
-    };
-    let request = RustManager::parse_toolchain_content(file_path, &content)
+    let request = RustManager::parse_toolchain_content(file_path, content)
         .with_context(|| format!("Failed to parse {}", file_path.display()))?;
     anyhow::ensure!(
         !request.channel.trim().is_empty(),
@@ -163,31 +132,11 @@ fn parse_rust_toolchain_file(
     Ok(())
 }
 
-#[cfg(test)]
-pub(super) fn parse_go_mod_file(
-    file_path: &Path,
+pub(super) fn parse_go_mod_content(
+    content: &str,
     runtime: &str,
     versions: &mut HashMap<String, String>,
-) -> Result<()> {
-    parse_go_mod_file_checked(
-        file_path,
-        runtime,
-        versions,
-        false,
-        crate::config::mise_config::current_euid(),
-    )
-}
-
-fn parse_go_mod_file_checked(
-    file_path: &Path,
-    runtime: &str,
-    versions: &mut HashMap<String, String>,
-    is_ancestor: bool,
-    euid: u32,
-) -> Result<()> {
-    let Some(content) = read_pin_file_checked(file_path, is_ancestor, euid)? else {
-        return Ok(());
-    };
+) {
     for line in content.lines() {
         let line = line.split("//").next().unwrap_or("").trim();
         let mut parts = line.split_whitespace();
@@ -198,19 +147,14 @@ fn parse_go_mod_file_checked(
             break;
         }
     }
-    Ok(())
 }
 
 fn parse_pyproject_requires_python(
     file_path: &Path,
+    content: &str,
     versions: &mut HashMap<String, String>,
-    is_ancestor: bool,
-    euid: u32,
 ) -> Result<()> {
-    let Some(content) = read_pin_file_checked(file_path, is_ancestor, euid)? else {
-        return Ok(());
-    };
-    let pyproject: PyProjectToml = toml::from_str(&content)
+    let pyproject: PyProjectToml = toml::from_str(content)
         .with_context(|| format!("Failed to parse {}", file_path.display()))?;
     // Keep the specifier raw (`>=3.12`, `~=3.12.1`, …): it is a version
     // request, not an exact pin, and the PATH resolver maps it against the
@@ -218,9 +162,11 @@ fn parse_pyproject_requires_python(
     if let Some(requires_python) = pyproject
         .project
         .and_then(|project| project.requires_python)
-        && !requires_python.trim().is_empty()
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
     {
-        versions.insert("python".to_string(), requires_python);
+        versions.insert("python".to_string(), requires_python.to_owned());
     }
     Ok(())
 }
@@ -228,29 +174,12 @@ fn parse_pyproject_requires_python(
 /// Parse a .NET `global.json` SDK pin (`{ "sdk": { "version": "9.0.100" } }`).
 /// Only the exact `sdk.version` string maps to a native install; roll-forward
 /// policies stay out of scope rather than resolving to a surprise SDK.
-#[cfg(test)]
-pub(super) fn parse_global_json_file(
+pub(super) fn parse_global_json_content(
     file_path: &Path,
+    content: &str,
     versions: &mut HashMap<String, String>,
 ) -> Result<()> {
-    parse_global_json_file_checked(
-        file_path,
-        versions,
-        false,
-        crate::config::mise_config::current_euid(),
-    )
-}
-
-fn parse_global_json_file_checked(
-    file_path: &Path,
-    versions: &mut HashMap<String, String>,
-    is_ancestor: bool,
-    euid: u32,
-) -> Result<()> {
-    let Some(content) = read_pin_file_checked(file_path, is_ancestor, euid)? else {
-        return Ok(());
-    };
-    let document: serde_json::Value = serde_json::from_str(&content)
+    let document: serde_json::Value = serde_json::from_str(content)
         .with_context(|| format!("Failed to parse {}", file_path.display()))?;
     if let Some(version) = document
         .get("sdk")
@@ -266,21 +195,15 @@ fn parse_global_json_file_checked(
     Ok(())
 }
 
-fn parse_simple_version_file(
-    file_path: &Path,
+fn parse_simple_version_content(
+    content: &str,
     runtime: &str,
     versions: &mut HashMap<String, String>,
-    is_ancestor: bool,
-    euid: u32,
-) -> Result<()> {
-    let Some(content) = read_pin_file_checked(file_path, is_ancestor, euid)? else {
-        return Ok(());
-    };
+) {
     let version = content.trim().trim_start_matches('v').to_string();
     if !version.is_empty() {
         versions.insert(runtime.to_string(), version);
     }
-    Ok(())
 }
 
 fn try_parse_version_file(
@@ -291,20 +214,19 @@ fn try_parse_version_file(
     is_ancestor: bool,
     euid: u32,
 ) -> Result<()> {
+    let Some(content) = read_pin_file_checked(file_path, is_ancestor, euid)? else {
+        return Ok(());
+    };
     match filename {
-        ".tool-versions" => {
-            parse_tool_versions_file_checked(file_path, versions, is_ancestor, euid)?;
-        }
-        "global.json" => parse_global_json_file_checked(file_path, versions, is_ancestor, euid)?,
+        ".tool-versions" => parse_tool_versions_content(&content, versions),
+        "global.json" => parse_global_json_content(file_path, &content, versions)?,
         "rust-toolchain" | "rust-toolchain.toml" => {
-            parse_rust_toolchain_file(file_path, runtime, versions, is_ancestor, euid)?;
+            parse_rust_toolchain_content(file_path, &content, runtime, versions)?;
         }
-        "package.json" => parse_package_json_file(file_path, versions, is_ancestor, euid)?,
-        "go.mod" => parse_go_mod_file_checked(file_path, runtime, versions, is_ancestor, euid)?,
-        "pyproject.toml" => {
-            parse_pyproject_requires_python(file_path, versions, is_ancestor, euid)?;
-        }
-        _ => parse_simple_version_file(file_path, runtime, versions, is_ancestor, euid)?,
+        "package.json" => parse_package_json_content(file_path, &content, versions)?,
+        "go.mod" => parse_go_mod_content(&content, runtime, versions),
+        "pyproject.toml" => parse_pyproject_requires_python(file_path, &content, versions)?,
+        _ => parse_simple_version_content(&content, runtime, versions),
     }
     Ok(())
 }

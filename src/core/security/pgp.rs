@@ -115,6 +115,9 @@ pub struct PgpVerifier {
     certs: Vec<Cert>,
 }
 
+const MAX_DETACHED_SIG_BYTES: usize = 256 * 1024;
+const MAX_DETACHED_SIG_PACKETS: usize = 16;
+
 fn system_keyring_path() -> Option<&'static str> {
     match crate::core::env::distro::detect_distro() {
         crate::core::env::distro::Distro::Debian | crate::core::env::distro::Distro::Ubuntu => {
@@ -127,23 +130,33 @@ fn system_keyring_path() -> Option<&'static str> {
     }
 }
 
-/// Open a regular file without following symlinks or blocking on FIFOs (CWE-59 / CWE-400).
-fn open_regular_nofollow(path: &Path) -> io::Result<std::fs::File> {
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK);
+fn visit_detached_signatures<F>(
+    sig_bytes: &[u8],
+    map_parse_err: impl Fn(anyhow::Error) -> PgpError,
+    mut on_sig: F,
+) -> Result<bool, PgpError>
+where
+    F: FnMut(openpgp::packet::Signature) -> bool,
+{
+    let mut ppr = PacketParser::from_reader(Cursor::new(sig_bytes)).map_err(&map_parse_err)?;
+    let mut sig_packets_seen = 0usize;
+
+    while let PacketParserResult::Some(pp) = ppr {
+        let (packet, next) = pp.next().map_err(&map_parse_err)?;
+        ppr = next;
+        if let Packet::Signature(sig) = packet {
+            sig_packets_seen += 1;
+            if sig_packets_seen > MAX_DETACHED_SIG_PACKETS {
+                return Err(map_parse_err(anyhow::anyhow!(
+                    "Detached signature exceeds {MAX_DETACHED_SIG_PACKETS}-packet limit"
+                )));
+            }
+            if on_sig(sig) {
+                return Ok(true);
+            }
+        }
     }
-    let file = options.open(path)?;
-    if !file.metadata()?.is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "expected a regular file",
-        ));
-    }
-    Ok(file)
+    Ok(false)
 }
 
 impl PgpVerifier {
@@ -196,7 +209,7 @@ impl PgpVerifier {
     pub fn from_keyring(path: impl AsRef<Path>) -> Result<Self, PgpError> {
         let path = path.as_ref();
         let path_str = path.display().to_string();
-        let file = open_regular_nofollow(path).map_err(|source| {
+        let file = super::npm::open_regular_nofollow(path).map_err(|source| {
             if source.kind() == io::ErrorKind::NotFound {
                 PgpError::KeyringMissing {
                     path: path_str.clone(),
@@ -275,17 +288,18 @@ impl PgpVerifier {
     }
 
     fn retain_allowed_fingerprints(&mut self, allowed: &[&str]) {
-        self.certs.retain(|cert| {
-            let fingerprint = cert.fingerprint().to_hex().to_ascii_uppercase();
-            allowed.iter().any(|allowed| {
-                allowed
+        let normalized: std::collections::HashSet<String> = allowed
+            .iter()
+            .map(|entry| {
+                entry
                     .chars()
                     .filter(|character| !character.is_ascii_whitespace())
                     .collect::<String>()
                     .to_ascii_uppercase()
-                    == fingerprint
             })
-        });
+            .collect();
+        self.certs
+            .retain(|cert| normalized.contains(&cert.fingerprint().to_hex().to_ascii_uppercase()));
     }
 
     /// Authenticate a bounded cleartext signature before returning its plaintext.
@@ -318,8 +332,20 @@ impl PgpVerifier {
 
         struct Helper<'a>(&'a PgpVerifier);
         impl VerificationHelper for Helper<'_> {
-            fn get_certs(&mut self, _ids: &[openpgp::KeyHandle]) -> openpgp::Result<Vec<Cert>> {
-                Ok(self.0.certs.clone())
+            fn get_certs(&mut self, ids: &[openpgp::KeyHandle]) -> openpgp::Result<Vec<Cert>> {
+                if ids.is_empty() {
+                    return Ok(self.0.certs.clone());
+                }
+                Ok(self
+                    .0
+                    .certs
+                    .iter()
+                    .filter(|cert| {
+                        ids.iter()
+                            .any(|id| cert.keys().any(|k| k.key().key_handle().aliases(id)))
+                    })
+                    .cloned()
+                    .collect())
             }
 
             fn check(&mut self, structure: MessageStructure<'_>) -> openpgp::Result<()> {
@@ -408,8 +434,7 @@ impl PgpVerifier {
         sig_path: &Path,
     ) -> Result<Vec<u8>, PgpError> {
         use std::io::Read as _;
-        const MAX_DETACHED_SIG_BYTES: u64 = 256 * 1024;
-        let mut bounded_sig = reader.take(MAX_DETACHED_SIG_BYTES + 1);
+        let mut bounded_sig = reader.take(MAX_DETACHED_SIG_BYTES as u64 + 1);
         let mut sig_bytes = Vec::new();
         bounded_sig
             .read_to_end(&mut sig_bytes)
@@ -417,7 +442,7 @@ impl PgpVerifier {
                 path: sig_path.display().to_string(),
                 source,
             })?;
-        if sig_bytes.len() as u64 > MAX_DETACHED_SIG_BYTES {
+        if sig_bytes.len() > MAX_DETACHED_SIG_BYTES {
             return Err(PgpError::SignatureOpen {
                 path: sig_path.display().to_string(),
                 source: io::Error::new(
@@ -429,17 +454,6 @@ impl PgpVerifier {
         Ok(sig_bytes)
     }
 
-    fn read_package_chunk(
-        reader: &mut impl std::io::Read,
-        buf: &mut [u8],
-        path: &str,
-    ) -> Result<usize, PgpError> {
-        reader.read(buf).map_err(|source| PgpError::PackageRead {
-            path: path.to_owned(),
-            source,
-        })
-    }
-
     /// Verify a file against a detached signature using the loaded keyring.
     ///
     /// Bounds detached signature size and packet count and streams `file_path`
@@ -447,49 +461,33 @@ impl PgpVerifier {
     /// multi-packet `.sig` file cannot trigger O(N * file_size) re-hash DoS
     /// (CWE-400).
     pub fn verify_detached(&self, file_path: &Path, sig_path: &Path) -> Result<(), PgpError> {
-        const MAX_DETACHED_SIG_PACKETS: usize = 16;
+        use std::io::Read as _;
 
         let path = file_path.display().to_string();
-        let mut data_file =
-            open_regular_nofollow(file_path).map_err(|source| PgpError::PackageOpen {
+        let mut data_file = super::npm::open_regular_nofollow(file_path).map_err(|source| {
+            PgpError::PackageOpen {
                 path: path.clone(),
                 source,
-            })?;
-        let sig_file =
-            open_regular_nofollow(sig_path).map_err(|source| PgpError::SignatureOpen {
-                path: sig_path.display().to_string(),
-                source,
-            })?;
-        let sig_bytes = Self::read_bounded_sig_bytes(sig_file, sig_path)?;
-
-        let mut ppr = PacketParser::from_reader(Cursor::new(&sig_bytes)).map_err(|source| {
-            PgpError::SignatureParse {
-                path: sig_path.display().to_string(),
-                source: source.into(),
             }
         })?;
+        let sig_file = super::npm::open_regular_nofollow(sig_path).map_err(|source| {
+            PgpError::SignatureOpen {
+                path: sig_path.display().to_string(),
+                source,
+            }
+        })?;
+        let sig_bytes = Self::read_bounded_sig_bytes(sig_file, sig_path)?;
 
         let mut hash_error: Option<PgpError> = None;
         let mut prepared = Vec::new();
-        let mut sig_packets_seen = 0usize;
-
-        while let PacketParserResult::Some(pp) = ppr {
-            let (packet, next) = pp.next().map_err(|source| PgpError::SignatureParse {
-                path: sig_path.display().to_string(),
+        let sig_path_str = sig_path.display().to_string();
+        visit_detached_signatures(
+            &sig_bytes,
+            |source| PgpError::SignatureParse {
+                path: sig_path_str.clone(),
                 source: source.into(),
-            })?;
-            ppr = next;
-            if let Packet::Signature(sig) = packet {
-                sig_packets_seen += 1;
-                if sig_packets_seen > MAX_DETACHED_SIG_PACKETS {
-                    return Err(PgpError::SignatureParse {
-                        path: sig_path.display().to_string(),
-                        source: anyhow::anyhow!(
-                            "Detached signature exceeds {MAX_DETACHED_SIG_PACKETS}-packet limit"
-                        )
-                        .into(),
-                    });
-                }
+            },
+            |sig| {
                 match self.prepare_signature(&sig) {
                     Ok(Some((hasher, candidate_certs))) => {
                         prepared.push((sig, hasher, candidate_certs));
@@ -499,8 +497,9 @@ impl PgpVerifier {
                         hash_error.get_or_insert(error);
                     }
                 }
-            }
-        }
+                false
+            },
+        )?;
 
         if prepared.is_empty() {
             return Err(hash_error.unwrap_or(PgpError::NoValidSignature));
@@ -508,7 +507,12 @@ impl PgpVerifier {
 
         let mut buf = vec![0u8; 64 * 1024].into_boxed_slice();
         loop {
-            let read = Self::read_package_chunk(&mut data_file, &mut buf, &path)?;
+            let read = data_file
+                .read(&mut buf)
+                .map_err(|source| PgpError::PackageRead {
+                    path: path.clone(),
+                    source,
+                })?;
             if read == 0 {
                 break;
             }
@@ -528,53 +532,31 @@ impl PgpVerifier {
 
     /// Verify data against a detached signature (memory-based)
     pub fn verify_memory(&self, data: &[u8], signature: &[u8]) -> Result<(), PgpError> {
-        const MAX_DETACHED_SIG_BYTES: usize = 256 * 1024;
-        const MAX_DETACHED_SIG_PACKETS: usize = 16;
-
         if signature.len() > MAX_DETACHED_SIG_BYTES {
             return Err(PgpError::SignatureBytesParse {
                 source: anyhow::anyhow!("Detached signature exceeds 256 KiB limit").into(),
             });
         }
-        let mut ppr = PacketParser::from_reader(Cursor::new(signature)).map_err(|source| {
-            PgpError::SignatureBytesParse {
-                source: source.into(),
-            }
-        })?;
         let mut hash_error: Option<PgpError> = None;
-        let mut sig_packets_seen = 0usize;
-
-        while let PacketParserResult::Some(pp) = ppr {
-            if let Packet::Signature(sig) = &pp.packet {
-                sig_packets_seen += 1;
-                if sig_packets_seen > MAX_DETACHED_SIG_PACKETS {
-                    return Err(PgpError::SignatureBytesParse {
-                        source: anyhow::anyhow!(
-                            "Detached signature exceeds {MAX_DETACHED_SIG_PACKETS}-packet limit"
-                        )
-                        .into(),
-                    });
+        let verified = visit_detached_signatures(
+            signature,
+            |source| PgpError::SignatureBytesParse {
+                source: source.into(),
+            },
+            |sig| match self.prepare_signature(&sig) {
+                Ok(Some((mut hasher, candidate_certs))) => {
+                    hasher.update(data);
+                    self.verify_signature_hash(&sig, &hasher, &candidate_certs)
                 }
-                match self.prepare_signature(sig) {
-                    Ok(Some((mut hasher, candidate_certs))) => {
-                        hasher.update(data);
-
-                        if self.verify_signature_hash(sig, &hasher, &candidate_certs) {
-                            return Ok(());
-                        }
-                    }
-                    Ok(None) => {}
-                    Err(error) => {
-                        hash_error.get_or_insert(error);
-                    }
+                Ok(None) => false,
+                Err(error) => {
+                    hash_error.get_or_insert(error);
+                    false
                 }
-            }
-            ppr = pp
-                .next()
-                .map_err(|source| PgpError::SignatureBytesParse {
-                    source: source.into(),
-                })?
-                .1;
+            },
+        )?;
+        if verified {
+            return Ok(());
         }
 
         Err(hash_error.unwrap_or(PgpError::NoValidSignature))
@@ -681,20 +663,20 @@ impl PgpVerifier {
     }
 }
 
-/// Fail closed when a package blob or its detached `.sig` is missing.
-/// Skipping unsigned packages is not verification.
+/// Fail closed when a package blob or its detached `.sig` is missing,
+/// a symlink, or not a regular file. Skipping unsigned packages is not verification.
 pub fn require_detached_signature_files(
     package_name: &str,
     package_path: &Path,
     signature_path: &Path,
 ) -> Result<(), SignatureFileError> {
-    if !package_path.exists() {
+    if super::npm::open_regular_nofollow(package_path).is_err() {
         return Err(SignatureFileError::PackageMissing {
             package_name: package_name.to_string(),
             path: package_path.display().to_string(),
         });
     }
-    if !signature_path.exists() {
+    if super::npm::open_regular_nofollow(signature_path).is_err() {
         return Err(SignatureFileError::SignatureMissing {
             package_name: package_name.to_string(),
             path: signature_path.display().to_string(),
@@ -1691,8 +1673,24 @@ pub(crate) mod tests {
         }
 
         let dir = tempfile::tempdir().expect("tempdir");
-        let err = open_regular_nofollow(dir.path()).expect_err("directory must be rejected");
+        let err = super::super::npm::open_regular_nofollow(dir.path())
+            .expect_err("directory must be rejected");
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(matches!(
+            require_detached_signature_files("vim", dir.path(), dir.path()),
+            Err(SignatureFileError::PackageMissing { .. })
+        ));
+        #[cfg(unix)]
+        {
+            let target = dir.path().join("pkg.bin");
+            std::fs::write(&target, b"data").expect("write target");
+            let link = dir.path().join("sig.link");
+            std::os::unix::fs::symlink(&target, &link).expect("symlink");
+            assert!(matches!(
+                require_detached_signature_files("vim", &target, &link),
+                Err(SignatureFileError::SignatureMissing { .. })
+            ));
+        }
     }
 
     #[test]
@@ -1797,11 +1795,6 @@ pub(crate) mod tests {
         assert!(matches!(
             PgpVerifier::read_bounded_sig_bytes(FailReader, &unknown_sig_path),
             Err(PgpError::SignatureOpen { .. })
-        ));
-        let mut chunk = [0u8; 8];
-        assert!(matches!(
-            PgpVerifier::read_package_chunk(&mut FailReader, &mut chunk, "pkg.tar"),
-            Err(PgpError::PackageRead { .. })
         ));
 
         // Reject non-regular files (directories) and oversized (>16 MiB) keyrings.

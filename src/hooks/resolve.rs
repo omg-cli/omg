@@ -64,7 +64,13 @@ pub(super) fn selected_runtime_paths_in<S: std::hash::BuildHasher>(
             // Bun and .NET SDKs install flat with their main binary at the
             // version root instead of a nested `bin/` directory.
             "bun" | "dotnet" => {
-                let Some(path) = resolve_flat_runtime_bin_path(data_dir, runtime, version)? else {
+                let Some(path) = resolve_version_bin_dir(
+                    data_dir,
+                    runtime,
+                    version.trim_start_matches('v'),
+                    "",
+                )?
+                else {
                     continue;
                 };
                 path
@@ -77,7 +83,11 @@ pub(super) fn selected_runtime_paths_in<S: std::hash::BuildHasher>(
                 if !crate::runtimes::common::is_valid_version_dir(&version_dir) {
                     continue;
                 }
-                version_dir.join("bin")
+                let bin_dir = version_dir.join("bin");
+                if !crate::runtimes::common::is_trusted_runtime_bin_dir(&bin_dir) {
+                    continue;
+                }
+                bin_dir
             }
             // Registry tools share the generic `<versions>/<tool>/<version>/bin`
             // layout; resolution is validation-gated inside, like the
@@ -91,9 +101,7 @@ pub(super) fn selected_runtime_paths_in<S: std::hash::BuildHasher>(
             _ => continue,
         };
 
-        if crate::runtimes::common::is_trusted_runtime_bin_dir(&bin_path) {
-            paths.push((runtime.clone(), bin_path));
-        }
+        paths.push((runtime.clone(), bin_path));
     }
 
     // Keep PATH ordering deterministic across shell prompts regardless of
@@ -104,55 +112,55 @@ pub(super) fn selected_runtime_paths_in<S: std::hash::BuildHasher>(
 
 pub(super) fn resolve_node_bin_path(data_dir: &Path, version: &str) -> Result<Option<PathBuf>> {
     let normalized = version.trim_start_matches('v');
-    let versions_dir = data_dir.join("versions/node");
-    if let Some(path) = node_version_bin_path(&versions_dir, normalized) {
-        return Ok(Some(path));
-    }
-
-    if let Some(resolved) = resolve_installed_version_req(&versions_dir, normalized)?
-        && let Some(path) = node_version_bin_path(&versions_dir, &resolved)
-    {
+    if let Some(path) = resolve_version_bin_dir(data_dir, "node", normalized, "bin")? {
         return Ok(Some(path));
     }
 
     nvm_node_bin(normalized)
 }
 
-fn resolve_flat_runtime_bin_path(
+/// Resolve `<data_dir>/versions/<runtime>/<version>[/<bin_subdir>]` first by
+/// exact validated lookup and then by the newest installed semver match.
+fn resolve_version_bin_dir(
     data_dir: &Path,
     runtime: &str,
-    version: &str,
+    request: &str,
+    bin_subdir: &str,
 ) -> Result<Option<PathBuf>> {
-    let normalized = version.trim_start_matches('v');
     let versions_dir = data_dir.join("versions").join(runtime);
-    if let Some(path) = flat_version_bin_path(&versions_dir, normalized) {
+    if let Some(path) = validated_version_bin_dir(&versions_dir, request, bin_subdir, true) {
         return Ok(Some(path));
     }
 
-    if let Some(resolved) = resolve_installed_version_req(&versions_dir, normalized)?
-        && let Some(path) = flat_version_bin_path(&versions_dir, &resolved)
-    {
-        return Ok(Some(path));
-    }
-
-    Ok(None)
+    let Some(resolved) = resolve_installed_version_req(&versions_dir, request)? else {
+        return Ok(None);
+    };
+    // `resolve_installed_version_req` already verified `is_valid_version_dir`
+    // on the winning entry; only re-check syntax and bin directory trust.
+    Ok(validated_version_bin_dir(
+        &versions_dir,
+        &resolved,
+        bin_subdir,
+        false,
+    ))
 }
 
-pub(super) fn flat_version_bin_path(versions_dir: &Path, version: &str) -> Option<PathBuf> {
-    crate::core::security::validate_runtime_version(version).ok()?;
-    let path = versions_dir.join(version);
-    (crate::runtimes::common::is_valid_version_dir(&path)
-        && crate::runtimes::common::is_trusted_runtime_bin_dir(&path))
-    .then_some(path)
-}
-
-pub(super) fn node_version_bin_path(versions_dir: &Path, version: &str) -> Option<PathBuf> {
+fn validated_version_bin_dir(
+    versions_dir: &Path,
+    version: &str,
+    bin_subdir: &str,
+    check_version_dir: bool,
+) -> Option<PathBuf> {
     crate::core::security::validate_runtime_version(version).ok()?;
     let version_dir = versions_dir.join(version);
-    if !crate::runtimes::common::is_valid_version_dir(&version_dir) {
+    if check_version_dir && !crate::runtimes::common::is_valid_version_dir(&version_dir) {
         return None;
     }
-    let path = version_dir.join("bin");
+    let path = if bin_subdir.is_empty() {
+        version_dir
+    } else {
+        version_dir.join(bin_subdir)
+    };
     crate::runtimes::common::is_trusted_runtime_bin_dir(&path).then_some(path)
 }
 
@@ -161,9 +169,9 @@ pub(super) fn node_version_bin_path(versions_dir: &Path, version: &str) -> Optio
 ///
 /// One generic resolver for the runtimes whose pins come straight from
 /// repo-supplied files: the request is mapped onto
-/// `<data_dir>/versions/<runtime>/<version>/bin`, first by a safe exact
-/// lookup and then by the newest installed semver match. Nothing that fails
-/// validation or does not exist is ever returned.
+/// `<data_dir>/versions/<runtime>/<version>/bin` (or `usr/bin` for Swift),
+/// first by a safe exact lookup and then by the newest installed semver match.
+/// Nothing that fails validation or does not exist is ever returned.
 pub(super) fn resolve_runtime_bin_dir(
     data_dir: &Path,
     runtime: &str,
@@ -182,35 +190,25 @@ pub(super) fn resolve_runtime_bin_dir(
         raw_request.to_string()
     };
 
-    // Safe exact lookup: the request itself must be a validated, existing
-    // version directory before it may reach PATH.
-    if let Some(path) = validated_runtime_bin_dir(data_dir, runtime, &request) {
-        return Ok(Some(path));
-    }
-
-    let versions_dir = data_dir.join("versions").join(runtime);
-    let Some(resolved) = resolve_installed_version_req(&versions_dir, &request)? else {
-        return Ok(None);
-    };
-    Ok(validated_runtime_bin_dir(data_dir, runtime, &resolved))
+    let bin_subdir = if runtime == "swift" { "usr/bin" } else { "bin" };
+    resolve_version_bin_dir(data_dir, runtime, &request, bin_subdir)
 }
 
-/// Resolve `<data_dir>/versions/<runtime>/<version>/bin` for the runtimes whose
-/// version pins come straight from repo-supplied files. The version string is
-/// untrusted input and must pass [`validate_runtime_version`] before it may
-/// become a path component; only an existing real directory is returned.
+/// Resolve `<data_dir>/versions/<runtime>/<version>[/<bin_subdir>]` for tests
+/// that assert direct version-directory validation and layout handling.
+#[cfg(test)]
 pub(super) fn validated_runtime_bin_dir(
     data_dir: &Path,
     runtime: &str,
     version: &str,
 ) -> Option<PathBuf> {
-    crate::core::security::validate_runtime_version(version).ok()?;
-    let version_dir = data_dir.join("versions").join(runtime).join(version);
-    if !crate::runtimes::common::is_valid_version_dir(&version_dir) {
-        return None;
-    }
-    let path = version_dir.join(if runtime == "swift" { "usr/bin" } else { "bin" });
-    crate::runtimes::common::is_trusted_runtime_bin_dir(&path).then_some(path)
+    let versions_dir = data_dir.join("versions").join(runtime);
+    let bin_subdir = match runtime {
+        "bun" | "dotnet" => "",
+        "swift" => "usr/bin",
+        _ => "bin",
+    };
+    validated_version_bin_dir(&versions_dir, version, bin_subdir, true)
 }
 
 pub(super) fn resolve_installed_version_req(
@@ -404,11 +402,11 @@ mod version_request_tests {
         fs::create_dir_all(&bun_v).expect("create bun");
         fs::write(bun_v.join(".omg-install-complete"), b"1.2.0\n").expect("mark bun");
         assert_eq!(
-            resolve_flat_runtime_bin_path(data.path(), "bun", "1.2").expect("bun range"),
+            resolve_version_bin_dir(data.path(), "bun", "1.2", "").expect("bun range"),
             Some(bun_v)
         );
         assert_eq!(
-            resolve_flat_runtime_bin_path(data.path(), "bun", "9.9").expect("bun miss"),
+            resolve_version_bin_dir(data.path(), "bun", "9.9", "").expect("bun miss"),
             None
         );
 

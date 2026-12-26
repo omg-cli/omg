@@ -71,13 +71,16 @@ pub async fn handle_request(state: Arc<DaemonState>, request: Request) -> Respon
         };
     }
 
-    if let Request::Search { id, query, .. } | Request::Suggest { id, query, .. } = &request {
+    if let Request::Search { id, query, .. }
+    | Request::Suggest { id, query, .. }
+    | Request::DebianSearch { id, query, .. } = &request
+    {
         if query.len() > MAX_QUERY_LENGTH {
             let message = match &request {
                 Request::Suggest { .. } => "Query too long".to_string(),
                 _ => format!("Query too long (max {MAX_QUERY_LENGTH} characters)"),
             };
-            return validation_error(request.id(), message);
+            return validation_error(*id, message);
         }
         // These responses are independent of the installed and repository catalogs.
         let empty_result = match &request {
@@ -88,6 +91,10 @@ pub async fn handle_request(state: Arc<DaemonState>, request: Request) -> Respon
                     total: 0,
                 }))
             }
+            Request::DebianSearch { .. } if query.is_empty() => {
+                GLOBAL_METRICS.inc_search_requests();
+                Some(ResponseResult::DebianSearch(Vec::new()))
+            }
             Request::Suggest { limit, .. } if query.is_empty() || *limit == Some(0) => {
                 Some(ResponseResult::Suggest(Vec::new()))
             }
@@ -96,9 +103,11 @@ pub async fn handle_request(state: Arc<DaemonState>, request: Request) -> Respon
         if let Some(result) = empty_result {
             return Response::Success { id: *id, result };
         }
-        if let Err(error) = state.heal_rpm_index_if_changed().await {
+        if !matches!(request, Request::DebianSearch { .. })
+            && let Err(error) = state.heal_rpm_index_if_changed().await
+        {
             return internal_error(
-                request.id(),
+                *id,
                 format!("Failed to refresh stale RPM package index: {error:#}"),
             );
         }
@@ -218,37 +227,37 @@ async fn handle_refresh_index(state: Arc<DaemonState>, id: RequestId) -> Respons
             false
         }
     };
-    let disk_newer_than_loaded = {
-        #[cfg(feature = "arch")]
-        {
-            resolve_refresh_disk_changed(state.catalog_needs_heal().await)
-        }
-        #[cfg(not(feature = "arch"))]
-        {
-            false
-        }
-    };
     if can_debounce
         && state
             .refresh_debounce
-            .should_skip(std::time::Instant::now(), disk_newer_than_loaded)
+            .should_skip(std::time::Instant::now(), false)
     {
-        if let Err(error) = state
-            .refresh_system_backends(
-                refresh_guard,
-                #[cfg(feature = "arch")]
-                None,
-            )
-            .await
-        {
-            return internal_error(id, format!("Failed to refresh package backends: {error:#}"));
+        #[cfg(feature = "arch")]
+        let disk_newer_than_loaded = resolve_refresh_disk_changed(state.catalog_needs_heal().await);
+        #[cfg(not(feature = "arch"))]
+        let disk_newer_than_loaded = false;
+
+        if !disk_newer_than_loaded {
+            if let Err(error) = state
+                .refresh_system_backends(
+                    refresh_guard,
+                    #[cfg(feature = "arch")]
+                    None,
+                )
+                .await
+            {
+                return internal_error(
+                    id,
+                    format!("Failed to refresh package backends: {error:#}"),
+                );
+            }
+            let packages = state.index_snapshot().len();
+            tracing::debug!(packages, "Debounced recent package index refresh");
+            return Response::Success {
+                id,
+                result: ResponseResult::IndexRefreshed { packages },
+            };
         }
-        let packages = state.index_snapshot().len();
-        tracing::debug!(packages, "Debounced recent package index refresh");
-        return Response::Success {
-            id,
-            result: ResponseResult::IndexRefreshed { packages },
-        };
     }
 
     let packages = match state.rebuild_production_index(refresh_guard).await {
@@ -295,6 +304,60 @@ fn take_packages(packages: Arc<Vec<PackageInfo>>, limit: usize) -> Vec<PackageIn
     }
 }
 
+#[derive(Clone, Copy)]
+enum CachedSearchKind {
+    Official,
+    Debian,
+}
+
+async fn search_cached_index(
+    state: &DaemonState,
+    id: RequestId,
+    query: String,
+    limit: Option<usize>,
+    kind: CachedSearchKind,
+) -> Result<(Vec<PackageInfo>, usize), Response> {
+    let limit = limit.unwrap_or(DEFAULT_SEARCH_LIMIT).min(MAX_SEARCH_LIMIT);
+
+    let cached = match kind {
+        CachedSearchKind::Official => state.cache.get(&query),
+        CachedSearchKind::Debian => state.cache.get_debian(&query),
+    };
+    if let Some(cached) = cached {
+        GLOBAL_METRICS.inc_cache_hits();
+        let total = cached.len();
+        return Ok((take_packages(cached, limit), total));
+    }
+
+    GLOBAL_METRICS.inc_cache_misses();
+
+    // The daemon index is the authoritative, already-loaded package catalog.
+    // Cache the full result set and serve truncated views per request limit.
+    let index = state.index_snapshot();
+    let cache_gen = state.cache_generation();
+    let mut results = search_index_blocking(Arc::clone(&index), query.clone())
+        .await
+        .map_err(|error| {
+            let label = match kind {
+                CachedSearchKind::Official => "Search",
+                CachedSearchKind::Debian => "Debian search",
+            };
+            internal_error(id, format!("{label} task failed: {error}"))
+        })?;
+    if matches!(kind, CachedSearchKind::Debian) {
+        for package in &mut results {
+            package.source = WirePackageSource::Apt;
+        }
+    }
+    let results = Arc::new(results);
+    let total = results.len();
+    state.with_current_index_at(&index, cache_gen, || match kind {
+        CachedSearchKind::Official => state.cache.insert_arc(query, Arc::clone(&results)),
+        CachedSearchKind::Debian => state.cache.insert_debian_arc(query, Arc::clone(&results)),
+    });
+    Ok((take_packages(results, limit), total))
+}
+
 /// Handle Debian search request
 #[tracing::instrument(skip(state, query), fields(query_len = query.len()))]
 async fn handle_debian_search(
@@ -303,22 +366,6 @@ async fn handle_debian_search(
     query: String,
     limit: Option<usize>,
 ) -> Response {
-    GLOBAL_METRICS.inc_search_requests();
-
-    if query.is_empty() {
-        return Response::Success {
-            id,
-            result: ResponseResult::DebianSearch(Vec::new()),
-        };
-    }
-
-    if query.len() > MAX_QUERY_LENGTH {
-        return validation_error(
-            id,
-            format!("Query too long (max {MAX_QUERY_LENGTH} characters)"),
-        );
-    }
-
     if !crate::core::paths::test_mode()
         && !matches!(state.package_manager.name(), "apt" | "apt-pure")
     {
@@ -331,37 +378,14 @@ async fn handle_debian_search(
         );
     }
 
-    let limit = limit.unwrap_or(DEFAULT_SEARCH_LIMIT).min(MAX_SEARCH_LIMIT);
+    GLOBAL_METRICS.inc_search_requests();
 
-    if let Some(cached) = state.cache.get_debian(&query) {
-        GLOBAL_METRICS.inc_cache_hits();
-        return Response::Success {
+    match search_cached_index(&state, id, query, limit, CachedSearchKind::Debian).await {
+        Ok((packages, _)) => Response::Success {
             id,
-            result: ResponseResult::DebianSearch(take_packages(cached, limit)),
-        };
-    }
-
-    GLOBAL_METRICS.inc_cache_misses();
-
-    // The daemon index is the authoritative, already-loaded package catalog.
-    // Searching the package database again here duplicated I/O and made request
-    // behavior depend on process-global environment state.
-    let index = state.index_snapshot();
-    let cache_gen = state.cache_generation();
-    let mut results = match search_index_blocking(Arc::clone(&index), query.clone()).await {
-        Ok(results) => results,
-        Err(error) => return internal_error(id, format!("Debian search task failed: {error}")),
-    };
-    for package in &mut results {
-        package.source = WirePackageSource::Apt;
-    }
-    let results = Arc::new(results);
-    state.with_current_index_at(&index, cache_gen, || {
-        state.cache.insert_debian_arc(query, Arc::clone(&results));
-    });
-    Response::Success {
-        id,
-        result: ResponseResult::DebianSearch(take_packages(results, limit)),
+            result: ResponseResult::DebianSearch(packages),
+        },
+        Err(response) => response,
     }
 }
 
@@ -426,39 +450,12 @@ async fn handle_search(
 ) -> Response {
     GLOBAL_METRICS.inc_search_requests();
 
-    let limit = limit.unwrap_or(DEFAULT_SEARCH_LIMIT).min(MAX_SEARCH_LIMIT);
-
-    if let Some(cached) = state.cache.get(&query) {
-        GLOBAL_METRICS.inc_cache_hits();
-        let total = cached.len();
-        let packages = take_packages(cached, limit);
-        return Response::Success {
+    match search_cached_index(&state, id, query, limit, CachedSearchKind::Official).await {
+        Ok((packages, total)) => Response::Success {
             id,
             result: ResponseResult::Search(SearchResult { packages, total }),
-        };
-    }
-
-    GLOBAL_METRICS.inc_cache_misses();
-
-    let index = state.index_snapshot();
-    let cache_gen = state.cache_generation();
-    let official = match search_index_blocking(Arc::clone(&index), query.clone()).await {
-        Ok(res) => res,
-        Err(e) => return internal_error(id, format!("Search task failed: {e}")),
-    };
-
-    // Cache the full result set; serve truncated views per request limit
-    let official = Arc::new(official);
-    let total = official.len();
-    state.with_current_index_at(&index, cache_gen, || {
-        state.cache.insert_arc(query, Arc::clone(&official));
-    });
-
-    let packages = take_packages(official, limit);
-
-    Response::Success {
-        id,
-        result: ResponseResult::Search(SearchResult { packages, total }),
+        },
+        Err(response) => response,
     }
 }
 
@@ -491,10 +488,6 @@ fn cache_detailed_info(
 #[tracing::instrument(skip(state, package))]
 async fn handle_info(state: Arc<DaemonState>, id: RequestId, package: String) -> Response {
     GLOBAL_METRICS.inc_info_requests();
-
-    if let Err(e) = validate_info_package_name(state.package_manager.name(), &package) {
-        return validation_error(id, format!("Invalid package name: {e}"));
-    }
 
     // DNF resolves installed architecture/build ambiguity against its current RPM
     // snapshot. Repository records and name-keyed daemon caches cannot own that

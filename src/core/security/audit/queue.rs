@@ -27,6 +27,11 @@ pub(super) static AUDIT_INCOMPLETE_MARKER: std::sync::RwLock<Option<PathBuf>> =
 /// events performs at most one filesystem write per active audit collection.
 static AUDIT_INCOMPLETE_RECORDED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+/// Rate-limits retries after a failed non-blocking marker write (e.g. ENOSPC/EROFS)
+/// so flooded requests do not repeat fsync storms.
+static AUDIT_INCOMPLETE_RETRY_AFTER: std::sync::Mutex<Option<std::time::Instant>> =
+    std::sync::Mutex::new(None);
+const MARKER_RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_secs(5);
 
 pub(super) const AUDIT_QUEUE_CAPACITY: usize = 1024;
 
@@ -48,22 +53,11 @@ pub(super) enum AuditQueueMessage {
 pub(super) static AUDIT_QUEUE: std::sync::OnceLock<std::sync::mpsc::SyncSender<AuditQueueMessage>> =
     std::sync::OnceLock::new();
 
-fn log_writer_spawn_error(error: &io::Error) {
-    let error = tracing_safe_audit_text(&error.to_string());
-    tracing::error!("Failed to start audit writer thread: {error}");
-}
-
-fn handle_spawn_result<T>(result: io::Result<T>) {
-    if let Err(error) = result {
-        log_writer_spawn_error(&error);
-    }
-}
-
 fn audit_queue() -> &'static std::sync::mpsc::SyncSender<AuditQueueMessage> {
     AUDIT_QUEUE.get_or_init(|| {
         let (sender, receiver) =
             std::sync::mpsc::sync_channel::<AuditQueueMessage>(AUDIT_QUEUE_CAPACITY);
-        let spawned = std::thread::Builder::new()
+        if let Err(error) = std::thread::Builder::new()
             .name("omg-audit-writer".to_string())
             .spawn(move || {
                 while let Ok(message) = receiver.recv() {
@@ -79,8 +73,11 @@ fn audit_queue() -> &'static std::sync::mpsc::SyncSender<AuditQueueMessage> {
                         }
                     }
                 }
-            });
-        handle_spawn_result(spawned);
+            })
+        {
+            let error = tracing_safe_audit_text(&error.to_string());
+            tracing::error!("Failed to start audit writer thread: {error}");
+        }
         sender
     })
 }
@@ -154,29 +151,6 @@ pub(crate) fn init_audit_logger_in(log_path: impl AsRef<Path>) -> Result<(), Aud
     Ok(())
 }
 
-fn handle_poisoned_logger(
-    event: AuditEventType,
-    safe_resource: &str,
-    mark_incomplete: impl FnOnce(),
-) {
-    mark_incomplete();
-    tracing::error!("Audit logger state is poisoned; dropping event {event} for {safe_resource}");
-}
-
-fn lock_or_handle_poison<'a>(
-    mutex: &'a std::sync::Mutex<Option<AuditLogger>>,
-    event: AuditEventType,
-    safe_resource: &str,
-    mark_incomplete: impl FnOnce(),
-) -> Option<std::sync::MutexGuard<'a, Option<AuditLogger>>> {
-    if let Ok(guard) = mutex.lock() {
-        Some(guard)
-    } else {
-        handle_poisoned_logger(event, safe_resource, mark_incomplete);
-        None
-    }
-}
-
 /// Persist one event through the global audit logger.
 ///
 /// The global is lazily created on first use: daemon code paths call this
@@ -207,7 +181,11 @@ fn record_into_global(
     on_poison: fn(),
 ) {
     let safe_resource = tracing_safe_audit_text(&bounded_audit_field(resource));
-    let Some(mut guard) = lock_or_handle_poison(mutex, event, &safe_resource, on_poison) else {
+    let Ok(mut guard) = mutex.lock() else {
+        on_poison();
+        tracing::error!(
+            "Audit logger state is poisoned; dropping event {event} for {safe_resource}"
+        );
         return;
     };
     let logger = if let Some(logger) = guard.as_mut() {
@@ -268,27 +246,14 @@ pub(super) fn enqueue_audit_event(
     match sender.try_send(AuditQueueMessage::Event(message)) {
         Ok(()) => {}
         Err(std::sync::mpsc::TrySendError::Full(_)) => {
-            mark_audit_incomplete();
+            mark_audit_incomplete_nonblocking();
             tracing::error!("Audit queue is full; dropping event {event} for {safe_resource}");
         }
         Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
-            mark_audit_incomplete();
+            mark_audit_incomplete_nonblocking();
             tracing::error!(
                 "Audit writer is unavailable; dropping event {event} for {safe_resource}"
             );
-        }
-    }
-}
-
-fn finish_drain_join<E: Into<anyhow::Error>>(
-    result: Result<anyhow::Result<()>, E>,
-    mark_incomplete: impl FnOnce(),
-) -> anyhow::Result<()> {
-    match result {
-        Ok(inner) => inner,
-        Err(error) => {
-            mark_incomplete();
-            Err(error.into())
         }
     }
 }
@@ -300,8 +265,13 @@ pub(crate) async fn drain_audit_queue() -> anyhow::Result<()> {
     if AUDIT_QUEUE.get().is_none() {
         return Ok(());
     }
-    let result = tokio::task::spawn_blocking(flush_pending_audit_events).await;
-    finish_drain_join(result, mark_audit_incomplete)
+    match tokio::task::spawn_blocking(flush_pending_audit_events).await {
+        Ok(inner) => inner,
+        Err(error) => {
+            mark_audit_incomplete();
+            Err(error.into())
+        }
+    }
 }
 
 /// Flush accepted audit events before a synchronous process or collection exits.
@@ -362,6 +332,57 @@ pub fn ensure_complete_collection(marker: &Path) -> anyhow::Result<()> {
     }
 }
 
+fn marker_retry_backed_off(now: std::time::Instant) -> bool {
+    AUDIT_INCOMPLETE_RETRY_AFTER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .is_some_and(|retry_after| now < retry_after)
+}
+
+fn record_marker_retry_backoff(duration: std::time::Duration) {
+    *AUDIT_INCOMPLETE_RETRY_AFTER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+        Some(std::time::Instant::now() + duration);
+}
+
+fn clear_marker_retry_backoff() {
+    *AUDIT_INCOMPLETE_RETRY_AFTER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+}
+
+/// Persist the incompleteness marker without running blocking fsync I/O on a
+/// Tokio worker thread or repeating fsync storms when marker writes fail.
+fn mark_audit_incomplete_nonblocking() {
+    if AUDIT_INCOMPLETE_RECORDED.load(std::sync::atomic::Ordering::Acquire)
+        || marker_retry_backed_off(std::time::Instant::now())
+    {
+        return;
+    }
+    let guard = AUDIT_INCOMPLETE_MARKER
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if AUDIT_INCOMPLETE_RECORDED.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        return;
+    }
+    let marker = guard
+        .clone()
+        .unwrap_or_else(|| paths::data_dir().join("audit/incomplete"));
+    drop(guard);
+    let persist = move || {
+        if !mark_audit_incomplete_at_or_log(&marker) {
+            record_marker_retry_backoff(MARKER_RETRY_BACKOFF);
+            AUDIT_INCOMPLETE_RECORDED.store(false, std::sync::atomic::Ordering::Release);
+        }
+    };
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        drop(handle.spawn_blocking(persist));
+    } else {
+        persist();
+    }
+}
+
 pub(super) fn mark_audit_incomplete() {
     let guard = AUDIT_INCOMPLETE_MARKER
         .read()
@@ -384,6 +405,7 @@ fn remember_audit_marker(logger: &AuditLogger) {
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     *marker = Some(logger.log_path.with_file_name("incomplete"));
     AUDIT_INCOMPLETE_RECORDED.store(false, std::sync::atomic::Ordering::Release);
+    clear_marker_retry_backoff();
 }
 
 fn mark_audit_incomplete_at_or_log(path: &Path) -> bool {
@@ -450,31 +472,30 @@ mod queue_coverage_tests {
             assert!(recover_audit_logger(&link).is_err());
         }
 
-        handle_spawn_result::<()>(Err(io::Error::other("spawn")));
         let poisoned = std::sync::Mutex::new(None);
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _guard = poisoned.lock().expect("lock");
             panic!("poison local mutex");
         }));
-        let mut marked = false;
-        assert!(
-            lock_or_handle_poison(&poisoned, AuditEventType::SecurityAudit, "res", || {
-                marked = true;
-            })
-            .is_none()
-        );
-        assert!(marked);
+        static POISON_MARKED: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
+        POISON_MARKED.store(false, std::sync::atomic::Ordering::SeqCst);
         record_into_global(
             &poisoned,
             AuditEventType::SecurityAudit,
             AuditSeverity::Warning,
             "res",
             "poisoned logger drop",
-            || {},
+            || POISON_MARKED.store(true, std::sync::atomic::Ordering::SeqCst),
         );
-        let mut drain_marked = false;
-        let drain_err = finish_drain_join(Err(io::Error::other("join")), || drain_marked = true);
-        assert!(drain_err.is_err());
-        assert!(drain_marked);
+        assert!(POISON_MARKED.load(std::sync::atomic::Ordering::SeqCst));
+
+        // Verify nonblocking marker retry backoff suppresses immediate repeated writes.
+        clear_marker_retry_backoff();
+        assert!(!marker_retry_backed_off(std::time::Instant::now()));
+        record_marker_retry_backoff(std::time::Duration::from_mins(1));
+        assert!(marker_retry_backed_off(std::time::Instant::now()));
+        clear_marker_retry_backoff();
+        assert!(!marker_retry_backed_off(std::time::Instant::now()));
     }
 }
