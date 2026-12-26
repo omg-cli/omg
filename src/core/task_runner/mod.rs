@@ -767,6 +767,9 @@ mod coverage_tests {
             let make_bin = bin_dir.join("make");
             fs::write(&make_bin, "#!/bin/sh\nprintf \"%s\" \"$1\" > made\n").expect("write make");
             fs::set_permissions(&make_bin, fs::Permissions::from_mode(0o755)).expect("chmod make");
+            let node_bin = bin_dir.join("node");
+            fs::write(&node_bin, "#!/bin/sh\nexit 0\n").expect("write node");
+            fs::set_permissions(&node_bin, fs::Permissions::from_mode(0o755)).expect("chmod node");
             temp_env::with_var("PATH", Some(bin_dir.as_os_str()), || {
                 run_task_in(&fallback_dir, "custom", &[]).expect("Makefile fallback succeeds");
             });

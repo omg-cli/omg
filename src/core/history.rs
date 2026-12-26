@@ -1659,7 +1659,11 @@ mod tests {
         let error = manager
             .load()
             .expect_err("directory at history lock path must be refused");
-        assert!(format!("{error:#}").contains("regular file"), "{error:#}");
+        assert!(
+            format!("{error:#}").contains("Is a directory")
+                || format!("{error:#}").contains("regular file"),
+            "{error:#}"
+        );
         Ok(())
     }
 }

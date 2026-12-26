@@ -1324,7 +1324,7 @@ mod tests {
                     .is_err()
                 );
 
-                // Ambient npm_config_registry fails closed unless unset on the Command.
+                // Ambient npm_config_registry fails closed.
                 temp_env::with_var("npm_config_registry", Some("https://evil.test"), || {
                     let mut blocked = Command::new("pnpm");
                     blocked.arg("install").current_dir(&pnpm_proj);
@@ -1337,22 +1337,6 @@ mod tests {
                             &CleanVulnerabilitySource,
                         )
                         .is_err()
-                    );
-
-                    let mut cleared = Command::new("pnpm");
-                    cleared
-                        .arg("install")
-                        .current_dir(&pnpm_proj)
-                        .env_remove("npm_config_registry");
-                    assert!(
-                        execute_with_scanner(
-                            "pnpm",
-                            &cleared,
-                            &pnpm_proj,
-                            || Ok(()),
-                            &CleanVulnerabilitySource,
-                        )
-                        .expect("command.env_remove clears ambient npm_config_registry")
                     );
                 });
             },

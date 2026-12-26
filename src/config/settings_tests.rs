@@ -572,6 +572,12 @@ fn load_rejects_dangling_config_symlink() {
         return;
     }
     let dir = tempfile::tempdir().expect("temp dir");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
+            .expect("private temp dir");
+    }
     let cfg_dir = dir.path().join("omg");
     std::fs::create_dir_all(&cfg_dir).expect("create config dir");
     let dangling = cfg_dir.join("config.toml");
@@ -580,6 +586,7 @@ fn load_rejects_dangling_config_symlink() {
     temp_env::with_vars(
         [
             ("OMG_CONFIG_DIR", Some(cfg_dir.as_os_str())),
+            ("OMG_DATA_DIR", Some(dir.path().as_os_str())),
             ("OMG_NATIVE_TEST_DATA_DIR", Some("1".as_ref())),
             ("XDG_CONFIG_HOME", Some(dir.path().as_os_str())),
         ],
