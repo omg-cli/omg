@@ -421,7 +421,8 @@ mod version_request_tests {
         .expect("mark rg");
 
         // Rust toolchain with valid version dir but missing bin/ is skipped.
-        let rust_v = data.path().join("versions/rust/1.80.0");
+        let rust_spec = RustToolchainSpec::parse("1.80.0").expect("valid rust spec");
+        let rust_v = data.path().join("versions/rust").join(rust_spec.name());
         fs::create_dir_all(&rust_v).expect("create rust version dir");
         fs::write(rust_v.join(".omg-install-complete"), b"1.80.0\n").expect("mark rust");
 
