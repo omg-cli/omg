@@ -817,16 +817,11 @@ mod tests {
                 }))
             },
         );
-        match result {
-            Ok(()) => Ok(()),
-            Err(err)
-                if err
-                    .to_string()
-                    .contains("Failed to inspect the current environment") =>
-            {
-                Ok(())
-            }
-            Err(err) => Err(err),
-        }
+        let err = result.as_ref().err().map(ToString::to_string);
+        let ok = err
+            .as_deref()
+            .is_none_or(|m| m.contains("inspect the current"));
+        assert!(ok);
+        Ok(())
     }
 }
