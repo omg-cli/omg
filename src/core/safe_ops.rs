@@ -46,9 +46,11 @@ pub fn validate_path_syntax<P: AsRef<Path>>(path: P) -> Result<PathBuf> {
     Ok(path.to_path_buf())
 }
 
-/// Read a UTF-8 regular file through a single `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`
-/// descriptor, rejecting symlinks, non-regular files (FIFOs, devices, directories),
-/// and files exceeding `max_bytes`. Returns `Ok(None)` when the path does not exist.
+/// Read a bounded UTF-8 regular file without following symlinks.
+///
+/// Uses a single `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` descriptor, rejecting
+/// symlinks, non-regular files (FIFOs, devices, directories), and files
+/// exceeding `max_bytes`. Returns `Ok(None)` when the path does not exist.
 pub fn read_bounded_regular_file(
     path: &Path,
     max_bytes: u64,
@@ -147,9 +149,11 @@ pub(crate) fn read_bounded_regular_file_with_owner(
     Ok(Some(content))
 }
 
-/// Apply optional Unix permissions (masked to `0o777` so set-id/sticky bits can
-/// never propagate), sync the staged temporary file, atomically rename it onto
-/// `path`, and sync the parent directory for crash durability.
+/// Sync and atomically persist a staged temporary file onto `path`.
+///
+/// Applies optional Unix permissions masked to `0o777` (so set-id/sticky bits
+/// can never propagate), syncs the staged file, atomically renames it onto
+/// `path`, and syncs the parent directory for crash durability.
 pub fn atomic_persist_temp(
     temporary: tempfile::NamedTempFile,
     path: &Path,

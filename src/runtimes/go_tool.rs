@@ -1060,8 +1060,8 @@ assert code == 0 and b'1 passed; 0 failed' in transcript, transcript.decode(erro
         );
 
         let failing_script = readonly_script.replace(
-            r#"'build -mod=readonly')"#,
-            r#"'build -mod=readonly') echo 'controlled build error' >&2; exit 99;"#,
+            r"'build -mod=readonly')",
+            r"'build -mod=readonly') echo 'controlled build error' >&2; exit 99;",
         );
         let (fail_owner, fail_data, fail_stage) = fixtures::fixture("go", "go", &failing_script)?;
         fixtures::go_source(&fail_data, "root", "example.com/tool", "v1.2.3")?;
