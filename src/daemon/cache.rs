@@ -1,7 +1,7 @@
 //! In-memory package cache with LRU eviction
 
 use std::hash::Hash;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use moka::policy::EvictionPolicy;
@@ -117,14 +117,19 @@ enum CachedExplicit {
 pub struct PackageCache {
     /// Search results cache: query -> packages (Arc for cheap cloning)
     cache: Cache<String, Arc<Vec<PackageInfo>>>,
-    /// Debian search results cache: query -> package info (Arc for cheap cloning)
-    debian_cache: Cache<String, Arc<Vec<PackageInfo>>>,
+    /// Lazily initialized Debian search results cache: avoids instantiating a
+    /// 64 MiB-budgeted `moka` sub-cache unless `DebianSearch` is actually used.
+    debian_cache: OnceLock<Cache<String, Arc<Vec<PackageInfo>>>>,
     /// Detailed info cache: pkgname -> info (Arc for cheap cloning)
     detailed_cache: Cache<String, Arc<DetailedPackageInfo>>,
     /// Negative cache for missing package info
     info_miss_cache: Cache<String, ()>,
     /// Maximum cache size
     max_size: usize,
+    /// Byte budget derived from `max_size` for lazily initialized search caches
+    byte_capacity: u64,
+    /// Search-cache TTL retained for lazy `debian_cache` initialization
+    ttl: Duration,
     status_ttl: Duration,
     /// System status cache - uses &'static str keys to avoid allocation
     system_status: Cache<&'static str, CachedStatus>,
@@ -150,10 +155,12 @@ impl PackageCache {
 
         Self {
             cache: build_search_cache(byte_capacity, ttl),
-            debian_cache: build_search_cache(byte_capacity, ttl),
+            debian_cache: OnceLock::new(),
             detailed_cache: build_detailed_cache(byte_capacity, ttl),
             info_miss_cache: build_cache(capacity, ttl),
             max_size,
+            byte_capacity,
+            ttl,
             status_ttl,
             system_status: build_cache(1, status_ttl),
             explicit: build_cache(1, status_ttl),
@@ -260,12 +267,14 @@ impl PackageCache {
     #[inline]
     #[must_use]
     pub fn get_debian(&self, query: &str) -> Option<Arc<Vec<PackageInfo>>> {
-        self.debian_cache.get(query)
+        self.debian_cache.get()?.get(query)
     }
 
     /// Store Arc'd Debian search results in cache (avoids double-wrapping).
     pub fn insert_debian_arc(&self, query: String, packages: Arc<Vec<PackageInfo>>) {
-        self.debian_cache.insert(query, packages);
+        self.debian_cache
+            .get_or_init(|| build_search_cache(self.byte_capacity, self.ttl))
+            .insert(query, packages);
     }
 
     /// Approximate live entry count across all sub-caches without forcing
@@ -276,10 +285,11 @@ impl PackageCache {
     /// locks on every health check.
     #[must_use]
     pub fn approx_stats(&self) -> CacheStats {
+        let debian_entries = self.debian_cache.get().map_or(0, Cache::entry_count);
         let total = self
             .cache
             .entry_count()
-            .saturating_add(self.debian_cache.entry_count())
+            .saturating_add(debian_entries)
             .saturating_add(self.detailed_cache.entry_count())
             .saturating_add(self.info_miss_cache.entry_count())
             .saturating_add(self.system_status.entry_count())
@@ -309,7 +319,9 @@ impl PackageCache {
     /// callers can then call [`Self::sync`] after releasing outer locks.
     pub fn invalidate_all(&self) {
         self.cache.invalidate_all();
-        self.debian_cache.invalidate_all();
+        if let Some(debian_cache) = self.debian_cache.get() {
+            debian_cache.invalidate_all();
+        }
         self.detailed_cache.invalidate_all();
         self.info_miss_cache.invalidate_all();
         self.system_status.invalidate_all();
@@ -328,7 +340,9 @@ impl PackageCache {
     /// reflects completed writes and invalidations.
     pub fn sync(&self) {
         self.cache.run_pending_tasks();
-        self.debian_cache.run_pending_tasks();
+        if let Some(debian_cache) = self.debian_cache.get() {
+            debian_cache.run_pending_tasks();
+        }
         self.detailed_cache.run_pending_tasks();
         self.info_miss_cache.run_pending_tasks();
         self.system_status.run_pending_tasks();
@@ -374,15 +388,59 @@ pub struct CacheStats {
     pub max_size: usize,
 }
 
+/// Default status-cache TTL in seconds: covers `STATUS_REFRESH_INTERVAL` (5 min)
+/// plus `STATUS_CACHE_TTL_GRACE` (1 min) so cached status does not expire while
+/// the periodic background refresh is running.
+pub(super) const DEFAULT_STATUS_TTL_SECS: u64 = super::server::STATUS_REFRESH_INTERVAL.as_secs()
+    + super::server::STATUS_CACHE_TTL_GRACE.as_secs();
+
 impl Default for PackageCache {
     fn default() -> Self {
-        // 1000 entries, 5 minute TTL for search results
-        // Status cache: 2 minutes (frequent operations are fast with ALPM caching)
-        // This reduces unnecessary status refreshes while still feeling responsive
-        Self::new_with_ttls(1000, 300, 120)
+        // 1000 entries, 5 minute TTL for search results.
+        // Status cache TTL covers the 5-minute background refresh cadence plus
+        // grace so cached status remains warm between scheduled refreshes.
+        Self::new_with_ttls(1000, 300, DEFAULT_STATUS_TTL_SECS)
     }
 }
 
 #[cfg(test)]
 #[path = "cache_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod lazy_debian_tests {
+    use super::*;
+    use crate::daemon::protocol::WirePackageSource;
+
+    #[test]
+    fn debian_cache_is_lazily_allocated_and_default_status_ttl_covers_refresh_cadence() {
+        let cache = PackageCache::default();
+        assert_eq!(
+            cache.status_ttl(),
+            Duration::from_secs(DEFAULT_STATUS_TTL_SECS)
+        );
+        assert!(cache.debian_cache.get().is_none());
+        assert!(cache.get_debian("vim").is_none());
+        assert_eq!(cache.stats().size, 0);
+        cache.clear();
+        assert!(cache.debian_cache.get().is_none());
+
+        cache.insert_debian_arc(
+            "vim".to_string(),
+            Arc::new(vec![PackageInfo {
+                name: "vim".to_string(),
+                version: "9.1".to_string(),
+                description: "editor".to_string(),
+                source: WirePackageSource::Apt,
+            }]),
+        );
+        assert!(cache.debian_cache.get().is_some());
+        assert_eq!(cache.stats().size, 1);
+        let cached = cache.get_debian("vim").expect("cached Debian search hit");
+        assert_eq!(cached.len(), 1);
+        assert_eq!(cached[0].name, "vim");
+        cache.clear();
+        assert_eq!(cache.stats().size, 0);
+        assert!(cache.get_debian("vim").is_none());
+    }
+}

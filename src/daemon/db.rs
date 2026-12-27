@@ -10,6 +10,8 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime};
 
 use super::protocol::StatusResult;
@@ -48,9 +50,22 @@ struct PersistedStatus {
     status: StatusResult,
 }
 
+struct PersistentCacheSync {
+    /// Serializes reads against writes and invalidations of `status-cache.json`
+    /// so concurrent readers never observe an in-flight invalidation or rewrite.
+    io_lock: RwLock<()>,
+    /// Monotonically incremented synchronously in memory whenever caches are
+    /// invalidated (before the blocking filesystem unlink completes).
+    invalidation_epoch: AtomicU64,
+    /// Highest invalidation epoch reconciled on disk (by `invalidate_status`
+    /// or a fresh `set_status` / `set_status_for_epoch`).
+    disk_epoch: AtomicU64,
+}
+
 #[derive(Clone)]
 pub(crate) struct PersistentCache {
     path: PathBuf,
+    sync: Arc<PersistentCacheSync>,
 }
 
 impl PersistentCache {
@@ -58,7 +73,23 @@ impl PersistentCache {
         std::fs::create_dir_all(dir)?;
         Ok(Self {
             path: dir.join("status-cache.json"),
+            sync: Arc::new(PersistentCacheSync {
+                io_lock: RwLock::new(()),
+                invalidation_epoch: AtomicU64::new(0),
+                disk_epoch: AtomicU64::new(0),
+            }),
         })
+    }
+
+    /// Mark any on-disk snapshot stale immediately in memory before the
+    /// blocking filesystem unlink runs. Returns the new invalidation epoch.
+    pub(crate) fn mark_invalidated(&self) -> u64 {
+        self.sync.invalidation_epoch.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    fn has_pending_invalidation(&self) -> bool {
+        self.sync.invalidation_epoch.load(Ordering::Acquire)
+            != self.sync.disk_epoch.load(Ordering::Acquire)
     }
 
     pub(crate) fn get_status(&self, max_age: Duration) -> Result<Option<StatusResult>> {
@@ -66,11 +97,17 @@ impl PersistentCache {
     }
 
     fn get_status_at(&self, max_age: Duration, now: SystemTime) -> Result<Option<StatusResult>> {
+        let _guard = super::state::read_lock(&self.sync.io_lock);
+        if self.has_pending_invalidation() {
+            return Ok(None);
+        }
         Ok(self
             .read_snapshot()?
             .filter(|snapshot| {
-                now.duration_since(snapshot.published_at)
-                    .is_ok_and(|age| age < max_age)
+                !self.has_pending_invalidation()
+                    && now
+                        .duration_since(snapshot.published_at)
+                        .is_ok_and(|age| age < max_age)
             })
             .map(|snapshot| snapshot.status))
     }
@@ -144,7 +181,7 @@ impl PersistentCache {
         Ok(())
     }
 
-    pub(crate) fn set_status(&self, status: &StatusResult) -> Result<()> {
+    fn write_status_locked(&self, status: &StatusResult, epoch: u64) -> Result<()> {
         // Preserve snapshots written by newer schema versions while allowing
         // corrupt or legacy files to be replaced cleanly.
         self.ensure_not_future_format()?;
@@ -156,7 +193,34 @@ impl PersistentCache {
         let content =
             serde_json::to_vec(&persisted).context("Failed to serialize daemon status cache")?;
         crate::core::safe_ops::atomic_write_file_sync(&self.path, content)
-            .with_context(|| format!("Failed to write {}", self.path.display()))
+            .with_context(|| format!("Failed to write {}", self.path.display()))?;
+        self.sync.disk_epoch.store(epoch, Ordering::Release);
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_status(&self, status: &StatusResult) -> Result<()> {
+        let _guard = super::state::write_lock(&self.sync.io_lock);
+        let epoch = self.sync.invalidation_epoch.load(Ordering::Acquire);
+        self.write_status_locked(status, epoch)
+    }
+
+    /// Persist `status` only if no invalidation occurred after `expected_epoch`.
+    ///
+    /// Serialized with [`Self::get_status`] and [`Self::invalidate_status`] by
+    /// `io_lock`, preventing a stale write from resurrecting or validating an
+    /// outdated snapshot after a concurrent cache clear or index replacement.
+    pub(crate) fn set_status_for_epoch(
+        &self,
+        status: &StatusResult,
+        expected_epoch: u64,
+    ) -> Result<bool> {
+        let _guard = super::state::write_lock(&self.sync.io_lock);
+        if self.sync.invalidation_epoch.load(Ordering::Acquire) != expected_epoch {
+            return Ok(false);
+        }
+        self.write_status_locked(status, expected_epoch)?;
+        Ok(true)
     }
 
     /// Invalidate the persisted snapshot (best-effort).
@@ -166,6 +230,8 @@ impl PersistentCache {
     /// remaining TTL. Forward-version snapshots are left untouched; corrupt
     /// files are removed so the cache cannot remain wedged.
     pub(crate) fn invalidate_status(&self) {
+        let _guard = super::state::write_lock(&self.sync.io_lock);
+        let target_epoch = self.sync.invalidation_epoch.load(Ordering::Acquire);
         if let Err(error) = self.ensure_not_future_format() {
             tracing::warn!("Refusing to delete unsupported status cache: {error}");
             return;
@@ -177,6 +243,8 @@ impl PersistentCache {
                 "Could not remove stale daemon status cache {}: {error}",
                 self.path.display()
             );
+        } else {
+            self.sync.disk_epoch.store(target_epoch, Ordering::Release);
         }
     }
 }
@@ -309,6 +377,85 @@ mod tests {
         );
         cache.invalidate_status();
         assert!(cache.get_status(ttl)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn pending_invalidation_hides_stale_disk_snapshot_and_blocks_stale_epoch_writes() -> Result<()>
+    {
+        let directory = tempfile::tempdir()?;
+        let cache = PersistentCache::new(directory.path())?;
+        let ttl = Duration::from_mins(6);
+
+        cache.set_status(&status())?;
+        assert!(cache.get_status(ttl)?.is_some());
+
+        let epoch = cache.mark_invalidated();
+        assert_eq!(epoch, 1);
+        assert!(cache.path.exists());
+        assert!(
+            cache.get_status(ttl)?.is_none(),
+            "reader must not observe an invalidated snapshot before the disk unlink finishes"
+        );
+        assert!(
+            !cache.set_status_for_epoch(&status(), 0)?,
+            "stale epoch writer must not overwrite or revalidate a newer invalidation epoch"
+        );
+        assert!(cache.get_status(ttl)?.is_none());
+
+        cache.invalidate_status();
+        assert!(!cache.path.exists());
+        assert!(cache.get_status(ttl)?.is_none());
+
+        assert!(cache.set_status_for_epoch(&status(), epoch)?);
+        assert_eq!(
+            cache
+                .get_status(ttl)?
+                .context("fresh epoch snapshot")?
+                .total_packages,
+            42
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn cloned_persistent_cache_serializes_reads_behind_in_flight_invalidation() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let cache = PersistentCache::new(directory.path())?;
+        cache.set_status(&status())?;
+        let reader_cache = cache.clone();
+
+        let write_guard = super::super::state::write_lock(&cache.sync.io_lock);
+        let read_result = std::thread::scope(|scope| -> Result<Option<StatusResult>> {
+            let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(0);
+            let reader = scope.spawn(move || {
+                ready_tx.send(()).expect("notify main thread");
+                reader_cache.get_status(Duration::from_mins(6))
+            });
+            ready_rx.recv().expect("reader thread started");
+            std::fs::remove_file(&cache.path)?;
+            drop(write_guard);
+            reader.join().expect("reader thread completed")
+        })?;
+        assert!(
+            read_result.is_none(),
+            "reader must serialize behind the writer lock and observe post-invalidation state"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn write_failure_surfaces_path_context_when_parent_directory_is_missing() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let mut cache = PersistentCache::new(directory.path())?;
+        cache.path = PathBuf::new();
+        let error = cache
+            .set_status(&status())
+            .expect_err("writing to an empty path must fail");
+        assert!(
+            error.to_string().contains("Failed to write"),
+            "unexpected error: {error:#}"
+        );
         Ok(())
     }
 }

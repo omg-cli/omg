@@ -1631,76 +1631,147 @@ mod tests {
     }
 
     #[serial_test::serial]
-    #[tokio::test]
-    async fn tracking_and_sync_helpers_cover_empty_locked_and_endpoint_paths() {
+    #[test]
+    fn tracking_and_sync_helpers_cover_empty_locked_and_endpoint_paths() {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
-        update_tracked_stats(
-            || None,
-            UsageStats::check_achievements,
-            UsageStats::save,
-            "none-test",
-        );
+        let update_calls = std::cell::Cell::new(0_u32);
+        let save_calls = std::cell::Cell::new(0_u32);
+        let saved_sbom = std::cell::Cell::new(0_u64);
+        let unlocked_security_first = std::cell::Cell::new(false);
+        let apply_update = |stats: &mut UsageStats| {
+            update_calls.set(update_calls.get() + 1);
+            stats.sbom_generated += 1;
+        };
+        let failing_save = |stats: &UsageStats| -> Result<()> {
+            save_calls.set(save_calls.get() + 1);
+            saved_sbom.set(stats.sbom_generated);
+            unlocked_security_first.set(stats.achievements.contains(&Achievement::SecurityFirst));
+            Err(anyhow::anyhow!("save failed"))
+        };
+
+        update_tracked_stats(|| None, apply_update, failing_save, "none-test");
+        assert_eq!(update_calls.get(), 0);
+        assert_eq!(save_calls.get(), 0);
+
         update_tracked_stats(
             || Some(UsageStats::default()),
-            |s| s.sbom_generated += 1,
-            |_| Err(anyhow::anyhow!("save failed")),
+            apply_update,
+            failing_save,
             "err-test",
         );
+        assert_eq!(update_calls.get(), 1);
+        assert_eq!(save_calls.get(), 1);
+        assert_eq!(saved_sbom.get(), 1);
+        assert!(unlocked_security_first.get());
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build runtime");
 
         let mut due = UsageStats {
             last_sync: 0,
             total_commands: 1,
             ..UsageStats::default()
         };
-        {
-            let _held = USAGE_SYNC_LOCK.lock().await;
-            maybe_sync_background_for(Some(due.clone()));
-        }
-        temp_env::with_var("OMG_TEST_MODE", Some("1"), || {
-            maybe_sync_background_for(Some(due.clone()));
-        });
-        tokio::task::yield_now().await;
+        assert!(due.needs_sync());
+        assert!(due.needs_immediate_sync());
 
-        let fresh = UsageStats {
-            last_sync: jiff::Timestamp::now().as_second(),
-            ..UsageStats::default()
-        };
-        sync_usage_now_for(Some(fresh)).await;
+        // Outside a Tokio runtime, maybe_sync_background_for defers cleanly
+        // without acquiring USAGE_SYNC_LOCK.
+        maybe_sync_background_for(Some(due.clone()));
+        assert!(USAGE_SYNC_LOCK.try_lock().is_ok());
 
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind loopback");
-        let addr = listener.local_addr().expect("addr");
-        let server = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.expect("accept");
-            let mut buf = [0u8; 4096];
-            let _ = stream.read(&mut buf).await.expect("read req");
-            stream
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
-                .await
-                .expect("write resp");
+        runtime.block_on(async {
+            {
+                let held = USAGE_SYNC_LOCK.lock().await;
+                maybe_sync_background_for(Some(due.clone()));
+                drop(held);
+            }
+            assert!(
+                USAGE_SYNC_LOCK.try_lock().is_ok(),
+                "contended maybe_sync_background_for must not spawn a background task"
+            );
+
+            let fresh = UsageStats {
+                last_sync: jiff::Timestamp::now().as_second(),
+                ..UsageStats::default()
+            };
+            assert!(!fresh.needs_sync());
+            assert!(!fresh.needs_immediate_sync());
+            sync_usage_now_for(Some(fresh)).await;
+            assert!(USAGE_SYNC_LOCK.try_lock().is_ok());
         });
-        let dir = lock_fixture_tempdir();
-        *REPORT_USAGE_ENDPOINT_OVERRIDE
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-            Some(format!("http://{addr}/usage"));
-        let sync_res = due
-            .sync_with_consent_at(true, dir.path().join("usage.json"))
-            .await;
-        *REPORT_USAGE_ENDPOINT_OVERRIDE
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-        assert_eq!(
-            UsageStats::report_usage_endpoint().as_ref(),
-            crate::core::service_api::REPORT_USAGE
+
+        // Keep opt-out active across the full lifetime of the spawned sync task
+        // and drain it deterministically via USAGE_SYNC_LOCK.
+        temp_env::with_vars(
+            [("OMG_TEST_MODE", Some("1")), ("OMG_TELEMETRY", Some("off"))],
+            || {
+                runtime.block_on(async {
+                    maybe_sync_background_for(Some(due.clone()));
+                    assert!(
+                        USAGE_SYNC_LOCK.try_lock().is_err(),
+                        "uncontended maybe_sync_background_for must hold USAGE_SYNC_LOCK in spawned task"
+                    );
+                    drop(USAGE_SYNC_LOCK.lock().await);
+                    assert!(USAGE_SYNC_LOCK.try_lock().is_ok());
+                });
+            },
         );
-        server.await.expect("server done");
-        sync_res.expect("loopback usage sync succeeds");
-        due.sync_with_consent_at(false, dir.path().join("usage.json"))
-            .await
-            .expect("disabled sync_with_consent_at is a no-op");
+
+        let dir = lock_fixture_tempdir();
+        let usage_path = dir.path().join("usage.json");
+        due.save_to(&usage_path).expect("seed usage file");
+
+        runtime.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind loopback");
+            let addr = listener.local_addr().expect("addr");
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.expect("accept");
+                let mut buf = [0u8; 4096];
+                let read = stream.read(&mut buf).await.expect("read req");
+                assert!(read > 0, "usage sync must send a non-empty HTTP request");
+                let request = String::from_utf8_lossy(&buf[..read]).into_owned();
+                stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                    .await
+                    .expect("write resp");
+                request
+            });
+            *REPORT_USAGE_ENDPOINT_OVERRIDE
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                Some(format!("http://{addr}/usage"));
+            let sync_res = due.sync_with_consent_at(true, usage_path.clone()).await;
+            *REPORT_USAGE_ENDPOINT_OVERRIDE
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            assert_eq!(
+                UsageStats::report_usage_endpoint().as_ref(),
+                crate::core::service_api::REPORT_USAGE
+            );
+            let request = server.await.expect("server done");
+            assert!(
+                request.starts_with("POST /usage "),
+                "unexpected request line: {request}"
+            );
+            sync_res.expect("loopback usage sync succeeds");
+            assert_eq!(due.last_synced_commands, 1);
+            assert!(due.last_sync > 0);
+            let persisted = UsageStats::load_from(&usage_path).expect("reload synced usage");
+            assert_eq!(persisted.last_synced_commands, 1);
+            assert_eq!(persisted.last_sync, due.last_sync);
+
+            let synced_at = due.last_sync;
+            due.sync_with_consent_at(false, usage_path)
+                .await
+                .expect("disabled sync_with_consent_at is a no-op");
+            assert_eq!(due.last_sync, synced_at);
+        });
     }
 
     #[serial_test::serial]

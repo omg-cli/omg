@@ -905,10 +905,22 @@ mod coverage_tests {
 
     #[test]
     fn validate_config_path_handles_relative_and_absolute_with_base() -> Result<()> {
-        let _ = validate_config_path(Path::new("subdir"), "pkgdest");
+        let cwd = std::env::current_dir()?;
+        let expected_ok =
+            validate_config_path_with_base(Path::new("subdir"), &cwd, "pkgdest").is_ok();
+        let actual_ok = validate_config_path(Path::new("subdir"), "pkgdest").is_ok();
+        assert_eq!(
+            actual_ok, expected_ok,
+            "relative validate_config_path must match current_dir resolution"
+        );
 
         let dir = tempfile::tempdir()?;
         validate_config_path_with_base(dir.path(), Path::new("/"), "pkgdest")?;
+        validate_config_path_with_base(Path::new("subdir"), dir.path(), "pkgdest")?;
+        let rejected =
+            validate_config_path_with_base(Path::new("subdir"), Path::new("/etc"), "pkgdest")
+                .expect_err("relative path under disallowed base must be rejected");
+        assert!(rejected.to_string().contains("must be under"));
         Ok(())
     }
 }

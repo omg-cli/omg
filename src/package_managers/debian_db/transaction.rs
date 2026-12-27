@@ -8,7 +8,7 @@
 
 #[cfg(any(test, not(unix)))]
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use anyhow::{Context, Result};
 
@@ -19,14 +19,6 @@ use super::resolver::ResolutionResult;
 pub enum TransactionState {
     /// Transaction created but not started
     Pending,
-    /// Downloading packages
-    Downloading,
-    /// Configuring packages
-    Configuring,
-    /// Transaction completed successfully
-    Completed,
-    /// Transaction failed and rolled back
-    RolledBack,
 }
 
 /// Reject any pending dpkg update journal fragments under `updates_path`.
@@ -154,14 +146,8 @@ pub struct PackageAction {
     pub name: String,
     /// Version
     pub version: String,
-    /// Local .deb file path (after download)
-    pub deb_path: Option<PathBuf>,
-    /// Download URL
-    pub url: Option<String>,
     /// Size in bytes
     pub size: u64,
-    /// SHA256 hash (if known from repository metadata)
-    pub sha256: Option<String>,
 }
 
 impl Transaction {
@@ -174,10 +160,7 @@ impl Transaction {
             .map(|name| PackageAction {
                 name,
                 version: String::new(),
-                deb_path: None,
-                url: None,
                 size: 0,
-                sha256: None,
             })
             .collect();
 
@@ -187,10 +170,7 @@ impl Transaction {
             .map(|(name, _old, new)| PackageAction {
                 name,
                 version: new,
-                deb_path: None,
-                url: None,
                 size: 0,
-                sha256: None,
             })
             .collect();
 
@@ -200,10 +180,7 @@ impl Transaction {
             .map(|name| PackageAction {
                 name,
                 version: String::new(),
-                deb_path: None,
-                url: None,
                 size: 0,
-                sha256: None,
             })
             .collect();
 
@@ -224,18 +201,6 @@ impl Transaction {
             to_remove: Vec::new(),
             to_upgrade: Vec::new(),
         }
-    }
-
-    /// Add a package to remove
-    pub fn add_remove(&mut self, name: String) {
-        self.to_remove.push(PackageAction {
-            name,
-            version: String::new(),
-            deb_path: None,
-            url: None,
-            size: 0,
-            sha256: None,
-        });
     }
 
     /// Get the total download size.
@@ -373,12 +338,10 @@ mod tests {
     }
 
     #[test]
-    fn transaction_default_add_remove_and_dry_run_summary() {
-        let mut tx = Transaction::default();
+    fn transaction_default_from_resolution_and_dry_run_summary() {
+        let tx = Transaction::default();
         assert_eq!(tx.state, TransactionState::Pending);
         assert_eq!(tx.package_count(), 0);
-        tx.add_remove("obsolete".to_string());
-        assert_eq!(tx.package_count(), 1);
         assert_eq!(tx.total_download_size(), 0);
 
         let resolution = ResolutionResult {
@@ -395,6 +358,15 @@ mod tests {
         assert!(rendered.contains("1 to upgrade, 1 newly installed, 1 to remove."));
 
         let planned = Transaction::from_resolution(resolution);
+        assert_eq!(planned.state, TransactionState::Pending);
+        assert_eq!(planned.to_install.len(), 1);
+        assert_eq!(planned.to_install[0].name, "jq");
+        assert_eq!(planned.to_upgrade.len(), 1);
+        assert_eq!(planned.to_upgrade[0].name, "curl");
+        assert_eq!(planned.to_upgrade[0].version, "2.0");
+        assert_eq!(planned.to_remove.len(), 1);
+        assert_eq!(planned.to_remove[0].name, "obsolete");
         assert_eq!(planned.package_count(), 3);
+        assert_eq!(planned.total_download_size(), 0);
     }
 }

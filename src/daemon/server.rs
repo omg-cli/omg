@@ -24,7 +24,11 @@ use crate::core::security::{AuditEventType, AuditSeverity, audit_log_nonblocking
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Status refresh interval (5 minutes)
-const STATUS_REFRESH_INTERVAL: Duration = Duration::from_mins(5);
+pub(super) const STATUS_REFRESH_INTERVAL: Duration = Duration::from_mins(5);
+
+/// Grace window added above [`STATUS_REFRESH_INTERVAL`] so cached status
+/// snapshots remain warm while a scheduled background refresh is in flight.
+pub(super) const STATUS_CACHE_TTL_GRACE: Duration = Duration::from_mins(1);
 
 /// Memory cleanup interval (30 minutes) - matches mmap TTL
 const MEMORY_CLEANUP_INTERVAL: Duration = Duration::from_mins(30);
@@ -198,7 +202,7 @@ fn persist_status_if_current(
     });
     if updated {
         state.with_current_disk_cache_at(index, cache_gen, || {
-            if let Err(error) = state.persistent.set_status(res_arc) {
+            if let Err(error) = state.persistent.set_status_for_epoch(res_arc, cache_gen) {
                 tracing::warn!("Failed to persist status cache: {error}");
             }
         });
@@ -525,6 +529,10 @@ async fn run_with_status_path(
                     crate::package_managers::debian_db::cleanup_expired_mmaps();
                     last_cleanup = tokio::time::Instant::now();
                 }
+                #[cfg(test)]
+                state_worker
+                    .maintenance_cycles
+                    .send_modify(|cycles| *cycles += 1);
             }
             }
         }
@@ -1161,6 +1169,18 @@ mod tests {
         Ok((directory, state, source, socket, server))
     }
 
+    async fn wait_for_initial_maintenance(state: &DaemonState) -> Result<()> {
+        let mut maintenance = state.maintenance_cycles.subscribe();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            maintenance.wait_for(|&cycles| cycles >= 1),
+        )
+        .await
+        .context("initial maintenance did not finish")?
+        .context("maintenance completion channel closed")?;
+        Ok(())
+    }
+
     #[tokio::test]
     #[serial_test::serial]
     async fn daemon_watchdog_detects_removed_socket_during_initial_scan() -> Result<()> {
@@ -1169,7 +1189,8 @@ mod tests {
         tokio::time::pause();
         std::fs::remove_file(&socket)?;
         tokio::time::advance(SOCKET_HEALTH_CHECK_INTERVAL + Duration::from_secs(1)).await;
-        let outcome = tokio::time::timeout(Duration::from_secs(2), &mut server).await;
+        tokio::time::resume();
+        let outcome = tokio::time::timeout(Duration::from_secs(5), &mut server).await;
         server.abort();
         let error = outcome
             .context("socket watchdog waited for the held security scan")??
@@ -1189,14 +1210,10 @@ mod tests {
             crate::package_managers::pacman_db::AlpmCatalogEpoch::UNIX_EPOCH,
         );
         source.resume.notify_one();
-        let complete = tokio::time::timeout(Duration::from_secs(5), async {
-            while state.cache.get("git").is_none() {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await;
+        let complete = wait_for_initial_maintenance(&state).await;
         server.abort();
-        complete.context("initial maintenance did not finish")?;
+        let _ = server.await;
+        complete?;
         assert!(
             state.cache.get_status().is_none(),
             "old inventory must not be freshly cached"
@@ -1220,21 +1237,15 @@ mod tests {
             .fail_scan
             .store(true, std::sync::atomic::Ordering::Release);
         source.resume.notify_one();
-        let result = tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                if let Some(status) = state
-                    .cache
-                    .get_status()
-                    .filter(|status| !status.vulnerabilities_scanned)
-                {
-                    break status;
-                }
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await;
+        let complete = wait_for_initial_maintenance(&state).await;
         server.abort();
-        let status = result.expect("failed refresh must publish the previous count as stale");
+        let _ = server.await;
+        complete?;
+        let status = state
+            .cache
+            .get_status()
+            .filter(|status| !status.vulnerabilities_scanned)
+            .expect("failed refresh must publish the previous count as stale");
         assert_eq!(status.security_vulnerabilities, 3);
         assert_eq!(status.scanned_vulnerability_summary(), None);
         assert_eq!(status.security_unknown_packages, None);
@@ -1249,15 +1260,10 @@ mod tests {
             .fail_scan
             .store(true, std::sync::atomic::Ordering::Release);
         source.resume.notify_one();
-        let complete = tokio::time::timeout(Duration::from_secs(5), async {
-            while state.cache.get("git").is_none() {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await;
+        let complete = wait_for_initial_maintenance(&state).await;
         server.abort();
         let exit = server.await;
-        complete.context("initial maintenance did not finish after the controlled scan error")?;
+        complete?;
         assert!(
             matches!(&exit, Err(error) if error.is_cancelled()),
             "daemon exited before fixture cleanup: {exit:?}"
@@ -1819,8 +1825,10 @@ mod tests {
                 socket,
                 fast_status.clone(),
             ));
-            let result = tokio::time::timeout(Duration::from_secs(4), async {
-                backend.started.notified().await;
+            let result: Result<()> = async {
+                tokio::time::timeout(Duration::from_secs(5), backend.started.notified())
+                    .await
+                    .context("background status refresh did not reach package manager")?;
                 if stale {
                     state.replace_index(
                         super::super::index::PackageIndex::empty(),
@@ -1829,15 +1837,16 @@ mod tests {
                     );
                 }
                 backend.resume.notify_one();
-                while state.cache.get_explicit().is_none() {
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                }
-            })
+                wait_for_initial_maintenance(&state).await
+            }
             .await;
             task.abort();
             let _ = task.await;
-            result
-                .context("fast-status refresh must complete before prewarming explicit packages")?;
+            result?;
+            assert!(
+                state.cache.get_explicit().is_some(),
+                "initial maintenance must prewarm explicit packages after fast-status refresh"
+            );
             if stale {
                 assert!(
                     !fast_status.exists(),
@@ -1936,6 +1945,16 @@ mod tests {
             STATUS_REFRESH_INTERVAL,
             Duration::from_secs(crate::core::fast_status::FAST_STATUS_FRESHNESS_SECS),
             "FastStatus TTL must equal the daemon writer interval"
+        );
+    }
+
+    #[test]
+    fn status_cache_ttl_covers_background_refresh_cadence_with_grace() {
+        let cache = super::super::cache::PackageCache::default();
+        let ttl = cache.status_ttl();
+        assert!(
+            ttl >= STATUS_REFRESH_INTERVAL + STATUS_CACHE_TTL_GRACE,
+            "status cache TTL {ttl:?} must cover STATUS_REFRESH_INTERVAL ({STATUS_REFRESH_INTERVAL:?}) + grace ({STATUS_CACHE_TTL_GRACE:?})",
         );
     }
 
@@ -2124,21 +2143,19 @@ mod tests {
             socket_path,
             directory.path().join("omg.status"),
         ));
-        let warmed = tokio::time::timeout(Duration::from_secs(5), async {
-            while !PREWARM_SEARCH_QUERIES
-                .iter()
-                .all(|query| state.cache.get(query).is_some())
-            {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await;
+        let warmed = wait_for_initial_maintenance(&state).await;
         server.abort();
         let cancelled = server
             .await
             .expect_err("test stops the live isolated server");
         assert!(cancelled.is_cancelled());
-        warmed.context("search cache warming must continue after explicit inventory failure")?;
+        warmed?;
+        assert!(
+            PREWARM_SEARCH_QUERIES
+                .iter()
+                .all(|query| state.cache.get(query).is_some()),
+            "search cache warming must continue after explicit inventory failure"
+        );
         assert!(state.cache.get_explicit().is_none());
         assert!(state.cache.get_explicit_count().is_none());
         let response = handle_request(
@@ -2195,21 +2212,17 @@ mod tests {
             fast_status_path.clone(),
         ));
 
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        loop {
-            if fast_status_path.is_file()
-                && PREWARM_SEARCH_QUERIES
-                    .iter()
-                    .all(|query| state.cache.get(query).is_some())
-            {
-                break;
-            }
-            if tokio::time::Instant::now() >= deadline {
-                server.abort();
-                anyhow::bail!("startup did not publish fast status and prewarm all common queries");
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
+        wait_for_initial_maintenance(&state).await?;
+        assert!(
+            fast_status_path.is_file(),
+            "startup must publish fast status before completing initial maintenance"
+        );
+        assert!(
+            PREWARM_SEARCH_QUERIES
+                .iter()
+                .all(|query| state.cache.get(query).is_some()),
+            "startup must prewarm all common queries"
+        );
         assert!(
             state.cache.get("").is_none(),
             "empty queries are short-circuited and must not occupy cache capacity"
@@ -2234,6 +2247,7 @@ mod tests {
         })
         .await;
         server.abort();
+        let _ = server.await;
         let frame = response.context("timed out waiting for prewarmed IPC search")??;
         let (_, payload) = crate::daemon::protocol::split_frame(&frame)?;
         let response: Response = bitcode::deserialize(payload)?;
@@ -2484,11 +2498,15 @@ mod tests {
         use super::super::protocol::{encode_frame, split_frame};
 
         let dir = tempfile::tempdir().expect("tempdir");
+        // Use `Explicit` rather than `Status` so `handle_request` avoids
+        // `spawn_blocking` (`cached_status`) while `start_paused = true` is
+        // active; otherwise Tokio's auto-advance can fire `handler_deadline`
+        // before the mock backend reaches its pause gate.
         let backend = Arc::new(PausedInfoBackend {
             inner: crate::package_managers::mock::MockPackageManager::new_in("arch", dir.path()),
             started: tokio::sync::Notify::new(),
             resume: tokio::sync::Notify::new(),
-            lookup: PausedLookup::Status,
+            lookup: PausedLookup::Explicit,
         });
         let state = Arc::new(
             DaemonState::new_isolated(
@@ -2498,6 +2516,12 @@ mod tests {
             )
             .expect("state"),
         );
+
+        // Advance past `handler_deadline` (`REQUEST_TIMEOUT - 1s`) while
+        // preserving a deterministic non-zero flush window before
+        // `request_deadline`.
+        let handler_timeout_step =
+            super::REQUEST_TIMEOUT.saturating_sub(Duration::from_millis(500));
 
         // 1. Request times out and delivers timeout error envelope to client.
         let (client_stream, server_stream) = tokio::net::UnixStream::pair().expect("pair");
@@ -2514,10 +2538,10 @@ mod tests {
             Duration::from_mins(1),
             cancel.clone(),
         ));
-        let req = encode_frame(&Request::Status { id: 101 }).expect("encode");
+        let req = encode_frame(&Request::Explicit { id: 101 }).expect("encode");
         client.send(req.into()).await.expect("send");
         backend.started.notified().await;
-        tokio::time::advance(super::REQUEST_TIMEOUT).await;
+        tokio::time::advance(handler_timeout_step).await;
         let reply_bytes = client.next().await.expect("frame").expect("ok");
         let (_, payload) = split_frame(&reply_bytes).expect("split");
         let reply: Response = bitcode::deserialize(payload).expect("decode");
@@ -2546,11 +2570,11 @@ mod tests {
             Duration::from_mins(1),
             cancel.clone(),
         ));
-        let req = encode_frame(&Request::Status { id: 102 }).expect("encode");
+        let req = encode_frame(&Request::Explicit { id: 102 }).expect("encode");
         client.send(req.into()).await.expect("send");
         backend.started.notified().await;
         drop(client);
-        tokio::time::advance(super::REQUEST_TIMEOUT).await;
+        tokio::time::advance(handler_timeout_step).await;
         server_task
             .await
             .expect("join")
@@ -2570,7 +2594,7 @@ mod tests {
             Duration::from_mins(1),
             cancel,
         ));
-        let req = encode_frame(&Request::Status { id: 103 }).expect("encode");
+        let req = encode_frame(&Request::Explicit { id: 103 }).expect("encode");
         client.send(req.into()).await.expect("send");
         backend.started.notified().await;
         drop(client);

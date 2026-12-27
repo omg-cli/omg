@@ -118,18 +118,6 @@ pub struct PgpVerifier {
 const MAX_DETACHED_SIG_BYTES: usize = 256 * 1024;
 const MAX_DETACHED_SIG_PACKETS: usize = 16;
 
-fn system_keyring_path() -> Option<&'static str> {
-    match crate::core::env::distro::detect_distro() {
-        crate::core::env::distro::Distro::Debian | crate::core::env::distro::Distro::Ubuntu => {
-            Some("/usr/share/keyrings/debian-archive-keyring.gpg")
-        }
-        crate::core::env::distro::Distro::Fedora => Some("/etc/pki/rpm-gpg/RPM-GPG-KEY-fedora"),
-        crate::core::env::distro::Distro::Arch => Some("/usr/share/pacman/keyrings/archlinux.gpg"),
-        // Fail closed on unknown distros instead of trusting another distro's keyring (CWE-295).
-        crate::core::env::distro::Distro::MacOS | crate::core::env::distro::Distro::Unknown => None,
-    }
-}
-
 fn visit_detached_signatures<F>(
     sig_bytes: &[u8],
     map_parse_err: impl Fn(anyhow::Error) -> PgpError,
@@ -160,15 +148,6 @@ where
 }
 
 impl PgpVerifier {
-    /// Load the distro keyring. Platforms without a default keyring get an
-    /// empty trusted set; verify then fails with [`PgpError::NoValidSignature`].
-    pub fn new() -> Result<Self, PgpError> {
-        match system_keyring_path() {
-            None => Ok(Self::empty()),
-            Some(path) => Self::from_keyring(path),
-        }
-    }
-
     /// Empty trusted set. Every verify fails closed until certs are loaded.
     #[must_use]
     pub fn empty() -> Self {
@@ -1662,24 +1641,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial_test::serial]
-    fn system_keyring_path_and_open_regular_nofollow_cover_distros_and_directories() {
-        for (distro, expected) in [
-            ("arch", Some("/usr/share/pacman/keyrings/archlinux.gpg")),
-            ("macos", None),
-            ("unknown", None),
-        ] {
-            temp_env::with_vars(
-                [
-                    ("OMG_TEST_MODE", Some("1")),
-                    ("OMG_TEST_DISTRO", Some(distro)),
-                ],
-                || {
-                    assert_eq!(system_keyring_path(), expected);
-                },
-            );
-        }
-
+    fn open_regular_nofollow_and_require_detached_signature_files_reject_non_regular_files() {
         let dir = tempfile::tempdir().expect("tempdir");
         let err = super::super::npm::open_regular_nofollow(dir.path())
             .expect_err("directory must be rejected");
@@ -1836,7 +1798,5 @@ pub(crate) mod tests {
             PgpVerifier::from_keyring(&oversized),
             Err(PgpError::KeyringOpen { ref source, .. }) if source.to_string().contains("16 MiB")
         ));
-        let _ = PgpVerifier::empty();
-        let _ = PgpVerifier::new();
     }
 }

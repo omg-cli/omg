@@ -6,10 +6,13 @@ use crate::cli::{CliContext, EnterpriseCommands, EnterprisePolicyCommands, Local
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+#[cfg(test)]
 use std::fs;
 use std::path::Path;
 
-use crate::cli::security::spreadsheet_safe_cell;
+use crate::cli::security::{
+    create_safe_audit_export_dir, ensure_safe_audit_export_dir, spreadsheet_safe_cell,
+};
 use crate::core::license;
 #[cfg(feature = "arch")]
 use crate::core::security::policy::{
@@ -115,17 +118,6 @@ async fn reports_with(
     Ok(())
 }
 
-fn ensure_safe_audit_export_dir(output: &str) -> Result<()> {
-    if let Ok(meta) = fs::symlink_metadata(output) {
-        anyhow::ensure!(
-            meta.is_dir() && !meta.file_type().is_symlink(),
-            "Refusing to export audit evidence into non-directory or symlinked path: {}",
-            crate::cli::style::sanitize_terminal_text(output)
-        );
-    }
-    Ok(())
-}
-
 /// Export audit evidence for compliance
 pub fn audit_export(
     format: &str,
@@ -140,7 +132,8 @@ pub fn audit_export(
     {
         anyhow::bail!("Invalid compliance export input: {error}");
     }
-    ensure_safe_audit_export_dir(output)?;
+    let output_path = Path::new(output);
+    ensure_safe_audit_export_dir(output_path)?;
 
     if !ctx.json {
         let msg = format!("Exporting {format} audit evidence...");
@@ -161,7 +154,7 @@ pub fn audit_export(
         ("installed-packages.csv", installed_csv),
         ("sbom-inventory.json", sbom_json),
     ];
-    fs::create_dir_all(output)?;
+    create_safe_audit_export_dir(output_path)?;
 
     let mut raw_file_list = vec![];
     let mut safe_file_list = vec![];
@@ -531,14 +524,25 @@ fn generate_audit_export_limitations(period_label: &str) -> Result<String> {
 }
 
 fn generate_change_log_json() -> Result<String> {
-    let logger = crate::core::security::audit::AuditLogger::new()
-        .context("Failed to open audit log for enterprise export")?;
-    let entries = match logger.get_recent(CHANGE_LOG_LIMIT) {
-        Ok(entries) => entries,
-        Err(error) if error.is_not_found() => Vec::new(),
-        Err(error) => {
-            return Err(error).context("Failed to read audit log entries for enterprise export");
-        }
+    generate_change_log_json_with(|| {
+        crate::core::security::audit::AuditLogger::open_existing()
+            .context("Failed to open audit log for enterprise export")
+    })
+}
+
+fn generate_change_log_json_with(
+    open: impl FnOnce() -> Result<Option<crate::core::security::audit::AuditLogger>>,
+) -> Result<String> {
+    let entries = match open()? {
+        Some(logger) => match logger.get_recent(CHANGE_LOG_LIMIT) {
+            Ok(entries) => entries,
+            Err(error) if error.is_not_found() => Vec::new(),
+            Err(error) => {
+                return Err(error)
+                    .context("Failed to read audit log entries for enterprise export");
+            }
+        },
+        None => Vec::new(),
     };
     serde_json::to_string(&entries).context("Failed to serialize audit log entries")
 }
@@ -1044,15 +1048,31 @@ mod tests {
 
         #[cfg(unix)]
         {
-            let target_dir = dir.path().join("real-out");
+            use std::os::unix::fs::PermissionsExt as _;
+
+            let root = fs::canonicalize(dir.path()).expect("canonical dir");
+            let target_dir = root.join("real-out");
             fs::create_dir(&target_dir).expect("mkdir real-out");
-            let sym_out = dir.path().join("sym-out");
+            let sym_out = root.join("sym-out");
             std::os::unix::fs::symlink(&target_dir, &sym_out).expect("symlink out");
-            ensure_safe_audit_export_dir(target_dir.to_str().expect("utf8"))
-                .expect("real directory must be accepted");
-            let err = ensure_safe_audit_export_dir(sym_out.to_str().expect("utf8"))
+            ensure_safe_audit_export_dir(&target_dir).expect("real directory must be accepted");
+            let err = ensure_safe_audit_export_dir(&sym_out)
                 .expect_err("symlinked audit export target must be rejected");
             assert!(err.to_string().contains("symlinked"));
+            let nested_err = create_safe_audit_export_dir(&sym_out.join("nested"))
+                .expect_err("symlinked ancestor must be rejected");
+            assert!(nested_err.to_string().contains("symlinked"));
+
+            let private_out = root.join("private-out");
+            create_safe_audit_export_dir(&private_out).expect("private dir created");
+            assert_eq!(
+                fs::metadata(&private_out)
+                    .expect("metadata")
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o700
+            );
         }
 
         let export_dir = dir.path().join("soc2-export");
@@ -1181,5 +1201,65 @@ mod tests {
             "soc2-export-json",
             &CliContext { json: true },
         );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn generate_change_log_json_uses_open_existing_and_handles_all_logger_states() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
+        }
+
+        temp_env::with_vars(
+            [
+                ("OMG_DATA_DIR", Some(dir.path().to_str().expect("utf8"))),
+                ("OMG_NATIVE_TEST_DATA_DIR", Some("1")),
+            ],
+            || -> Result<()> {
+                let json = generate_change_log_json()?;
+                assert!(json.starts_with('['));
+                assert!(
+                    !dir.path().join("audit").exists(),
+                    "enterprise change-log read must not create audit directory"
+                );
+                Ok(())
+            },
+        )
+        .expect("change log json without audit dir");
+
+        assert_eq!(generate_change_log_json_with(|| Ok(None))?, "[]");
+
+        let vanished_dir = dir.path().join("vanished");
+        let vanished_logger =
+            crate::core::security::audit::AuditLogger::new_in(vanished_dir.join("audit.jsonl"))?;
+        fs::remove_dir_all(&vanished_dir)?;
+        assert_eq!(
+            generate_change_log_json_with(|| Ok(Some(vanished_logger)))?,
+            "[]"
+        );
+
+        let log_path = dir.path().join("present/audit.jsonl");
+        let mut logger = crate::core::security::audit::AuditLogger::new_in(&log_path)?;
+        logger
+            .log(
+                crate::core::security::audit::AuditEventType::ConfigChanged,
+                crate::core::security::AuditSeverity::Info,
+                "policy",
+                "updated",
+            )
+            .expect("log change");
+        let populated = generate_change_log_json_with(|| Ok(Some(logger)))?;
+        assert!(populated.contains("updated"));
+
+        let dir_as_log = dir.path().join("broken/audit.jsonl");
+        let broken_logger = crate::core::security::audit::AuditLogger::new_in(&dir_as_log)?;
+        fs::create_dir(&dir_as_log)?;
+        let err = generate_change_log_json_with(|| Ok(Some(broken_logger)))
+            .expect_err("non-NotFound audit read error must propagate");
+        assert!(err.to_string().contains("Failed to read audit log entries"));
+        Ok(())
     }
 }

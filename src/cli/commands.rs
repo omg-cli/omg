@@ -263,10 +263,6 @@ fn complete_installed_tools(
 }
 
 /// Get installed package names for remove completion
-#[allow(
-    clippy::needless_return,
-    reason = "additive backend feature branches return before compiled fallbacks"
-)]
 fn get_installed_package_names() -> Result<Vec<String>> {
     let backend = crate::package_managers::resolve_backend()?;
     if matches!(
@@ -293,13 +289,9 @@ fn get_installed_package_names() -> Result<Vec<String>> {
 
     #[cfg(feature = "arch")]
     {
-        #[allow(
-            clippy::needless_return,
-            reason = "required when additive backend features compile later fallback blocks"
-        )]
-        return crate::package_managers::list_installed_fast()
+        crate::package_managers::list_installed_fast()
             .map(|installed| installed.into_iter().map(|pkg| pkg.name).collect())
-            .context("Failed to list installed packages for completion");
+            .context("Failed to list installed packages for completion")
     }
 
     #[cfg(all(
@@ -307,9 +299,9 @@ fn get_installed_package_names() -> Result<Vec<String>> {
         not(feature = "arch")
     ))]
     {
-        return crate::package_managers::debian_db::list_installed_fast()
+        crate::package_managers::debian_db::list_installed_fast()
             .map(|installed| installed.into_iter().map(|pkg| pkg.name).collect())
-            .context("Failed to list installed packages for completion");
+            .context("Failed to list installed packages for completion")
     }
 
     #[cfg(not(any(feature = "arch", feature = "debian", feature = "debian-pure")))]
@@ -317,10 +309,6 @@ fn get_installed_package_names() -> Result<Vec<String>> {
 }
 
 /// Read the complete local catalog, not a capped daemon search result.
-#[allow(
-    clippy::needless_return,
-    reason = "additive backend feature branches return before compiled fallbacks"
-)]
 fn official_package_names() -> Result<Vec<String>> {
     let backend = crate::package_managers::resolve_backend()?;
     anyhow::ensure!(
@@ -344,12 +332,15 @@ fn official_package_names() -> Result<Vec<String>> {
     }
 
     #[cfg(feature = "arch")]
-    return crate::package_managers::alpm_direct::list_all_package_names()
-        .context("Failed to list official package names for completion");
+    {
+        crate::package_managers::alpm_direct::list_all_package_names()
+            .context("Failed to list official package names for completion")
+    }
 
     #[cfg(all(feature = "debian", not(feature = "arch")))]
-    return apt_list_all_package_names()
-        .context("Failed to list official package names for completion");
+    {
+        apt_list_all_package_names().context("Failed to list official package names for completion")
+    }
 
     #[cfg(all(
         feature = "debian-pure",
@@ -357,9 +348,9 @@ fn official_package_names() -> Result<Vec<String>> {
         not(feature = "debian")
     ))]
     {
-        return crate::package_managers::debian_db::search_fast("")
+        crate::package_managers::debian_db::search_fast("")
             .map(|packages| packages.into_iter().map(|pkg| pkg.name).collect())
-            .context("Failed to list official package names for completion");
+            .context("Failed to list official package names for completion")
     }
 
     #[cfg(not(any(feature = "arch", feature = "debian", feature = "debian-pure")))]
@@ -1544,9 +1535,12 @@ fn prompt_rollback_selection(entries: &[crate::core::history::Transaction]) -> R
         .map_err(anyhow::Error::from)
 }
 
-#[allow(
-    clippy::unused_async,
-    reason = "feature-gated implementations await while fallback builds do not"
+#[cfg_attr(
+    not(any(feature = "arch", feature = "debian")),
+    expect(
+        clippy::unused_async,
+        reason = "Arch and Debian rollback branches await while fallback builds do not"
+    )
 )]
 async fn rollback_with_aur_rebuild(
     id: Option<String>,
@@ -1615,8 +1609,10 @@ async fn rollback_with_aur_rebuild(
         }
         RollbackAction::Restore {
             official: packages,
-            #[cfg_attr(not(feature = "arch"), allow(unused_variables))]
+            #[cfg(any(feature = "arch", feature = "debian"))]
             rebuild_from_aur,
+            #[cfg(not(any(feature = "arch", feature = "debian")))]
+                rebuild_from_aur: _,
         } => {
             #[cfg(any(feature = "debian", feature = "debian-pure"))]
             if backend == crate::package_managers::Backend::Debian {
@@ -2862,5 +2858,58 @@ mod tests {
             },
         );
         server.join().expect("server thread");
+    }
+
+    #[cfg(all(unix, feature = "arch"))]
+    #[test]
+    fn arch_package_name_completions_read_private_alpm_database() -> Result<()> {
+        const NAME: &str =
+            "cli::commands::tests::arch_package_name_completions_read_private_alpm_database";
+        let _ = (!crate::config::Settings::rerun_test_unprivileged(NAME)
+            && !crate::core::testing::run_isolated_test(NAME))
+        .then(|| -> Result<()> {
+            let directory = tempfile::tempdir()?;
+            let root = directory.path().join("root");
+            let database = root.join("var/lib/pacman");
+            let local = database.join("local");
+            let sync = database.join("sync");
+            std::fs::create_dir_all(local.join("pacman-1.0-1"))?;
+            std::fs::create_dir_all(&sync)?;
+            std::fs::write(local.join("ALPM_DB_VERSION"), "9\n")?;
+            let desc = "%NAME%\npacman\n\n%VERSION%\n1.0-1\n\n%DESC%\nfixture\n\n%ARCH%\nx86_64\n\n%REASON%\n0\n";
+            std::fs::write(local.join("pacman-1.0-1/desc"), desc)?;
+            let config = directory.path().join("pacman.conf");
+            std::fs::write(&config, "[options]\nSigLevel = Never\n")?;
+
+            struct OverrideGuard;
+            impl Drop for OverrideGuard {
+                fn drop(&mut self) {
+                    crate::core::paths::reset_test_overrides();
+                }
+            }
+            let _guard = OverrideGuard;
+            crate::core::paths::set_test_overrides(Some(root), Some(database));
+
+            temp_env::with_vars(
+                [
+                    ("OMG_TEST_MODE", None::<&std::ffi::OsStr>),
+                    ("OMG_PACMAN_CONF", Some(config.as_os_str())),
+                    ("OMG_PACMAN_LOCAL_DIR", None),
+                    ("OMG_PACMAN_SYNC_DIR", None),
+                    ("OMG_CONFIG_DIR", Some(directory.path().as_os_str())),
+                ],
+                || -> Result<()> {
+                    assert_eq!(
+                        crate::package_managers::resolve_backend().ok(),
+                        Some(crate::package_managers::Backend::Arch)
+                    );
+                    assert_eq!(get_installed_package_names()?, ["pacman"]);
+                    assert_eq!(official_package_names()?, ["pacman"]);
+                    Ok(())
+                },
+            )
+        })
+        .transpose()?;
+        Ok(())
     }
 }

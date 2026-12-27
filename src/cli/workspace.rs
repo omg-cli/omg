@@ -15,6 +15,8 @@ use crate::cli::style;
 
 /// Workspace configuration file name
 const WORKSPACE_FILE: &str = "omg-workspace.toml";
+const MAX_WORKSPACE_FILE_BYTES: u64 = 1024 * 1024;
+const MAX_LOCKFILE_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Workspace configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -54,12 +56,20 @@ impl Default for Workspace {
 impl Workspace {
     /// Load workspace from file
     pub fn load() -> Result<Self> {
-        if !Path::new(WORKSPACE_FILE).exists() {
-            anyhow::bail!("No workspace found. Run 'omg workspace init' first.");
-        }
+        Self::load_from(Path::new(WORKSPACE_FILE))
+    }
 
-        let content =
-            fs::read_to_string(WORKSPACE_FILE).context("Failed to read workspace file")?;
+    fn load_from(path: &Path) -> Result<Self> {
+        let Some(content) = crate::core::env::files::read_optional_utf8(
+            path,
+            "workspace file",
+            MAX_WORKSPACE_FILE_BYTES,
+        )
+        .context("Failed to read workspace file")?
+        else {
+            anyhow::bail!("No workspace found. Run 'omg workspace init' first.");
+        };
+
         toml::from_str(&content).context("Failed to parse workspace file")
     }
 
@@ -530,14 +540,17 @@ fn confirm_repo_command_with(
         style::arrow("→"),
         consent_text(custom_cmd)
     );
+    if crate::core::privilege::get_yes_flag() {
+        return Ok(());
+    }
     // Fail closed without a terminal: a planted workspace file must not
     // auto-execute in CI. Only an explicit --yes opts in.
-    if !attended && !crate::core::privilege::get_yes_flag() {
+    if !attended {
         anyhow::bail!(
             "Refusing to run '{command}' from the workspace file in '{path}' without an interactive terminal (re-run with --yes to allow it explicitly)"
         );
     }
-    if attended && !prompt(consent_prompt(command, path))? {
+    if !prompt(consent_prompt(command, path))? {
         anyhow::bail!("Cancelled '{command}' in '{path}'");
     }
     Ok(())
@@ -655,6 +668,14 @@ pub fn diff(branch: &str) -> Result<()> {
     diff_workspace(&Workspace::load()?, branch)
 }
 
+fn count_untracked_lockfile_lines(lock_path: &Path) -> Result<usize> {
+    Ok(
+        crate::core::env::files::read_optional_utf8(lock_path, "lockfile", MAX_LOCKFILE_BYTES)
+            .context("Failed to read untracked lockfile")?
+            .map_or(0, |content| content.lines().count()),
+    )
+}
+
 fn diff_workspace(workspace: &Workspace, branch: &str) -> Result<()> {
     println!(
         "{} Comparing workspace environments vs {}\n",
@@ -676,8 +697,7 @@ fn diff_workspace(workspace: &Workspace, branch: &str) -> Result<()> {
             if !lock_path.exists() {
                 println!("  {}", style::dim("No omg.lock file"));
             } else if is_untracked_lockfile(Path::new(&project.path))? {
-                let added = std::fs::read_to_string(&lock_path)
-                    .map_or(0, |content| content.lines().count());
+                let added = count_untracked_lockfile_lines(&lock_path)?;
                 println!(
                     "  {} +{} lines, -0 lines (untracked)",
                     style::warning("Changes:"),
@@ -1498,6 +1518,101 @@ mod tests {
                 .map(String::as_str),
             Some("golangci-lint run")
         );
+        Ok(())
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn repo_defined_command_honors_yes_without_prompting_on_tty() -> Result<()> {
+        let _guard = YesFlagGuard(crate::core::privilege::get_yes_flag());
+        crate::core::privilege::set_yes_flag(true);
+
+        let mut commands = BTreeMap::new();
+        commands.insert("build".to_string(), "true".to_string());
+        let entry = WorkspaceProject {
+            path: ".".to_string(),
+            depends_on: Vec::new(),
+            commands,
+        };
+
+        let prompt_calls = std::cell::Cell::new(0usize);
+        let ask = |_: String| -> dialoguer::Result<bool> {
+            prompt_calls.set(prompt_calls.get() + 1);
+            Ok(false)
+        };
+        confirm_repo_command_with(&entry, "build", true, ask)
+            .expect("--yes must bypass interactive confirmation even on a TTY");
+        assert_eq!(prompt_calls.get(), 0);
+
+        crate::core::privilege::set_yes_flag(false);
+        assert!(confirm_repo_command_with(&entry, "build", true, ask).is_err());
+        assert_eq!(prompt_calls.get(), 1);
+        Ok(())
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn workspace_and_lockfile_reads_enforce_regular_files_and_size_bounds() -> Result<()> {
+        struct CwdGuard(PathBuf);
+        impl Drop for CwdGuard {
+            fn drop(&mut self) {
+                let _ = std::env::set_current_dir(&self.0);
+            }
+        }
+
+        let dir = tempfile::tempdir()?;
+        let original_cwd = std::env::current_dir()?;
+        std::env::set_current_dir(dir.path())?;
+        let _cwd = CwdGuard(original_cwd);
+
+        let missing_err = Workspace::load().expect_err("missing workspace must fail");
+        assert!(missing_err.to_string().contains("No workspace found"));
+
+        let saved = Workspace {
+            name: "demo".to_string(),
+            ..Default::default()
+        };
+        saved.save()?;
+        let loaded = Workspace::load()?;
+        assert_eq!(loaded.name, "demo");
+
+        let oversized_ws = dir.path().join("oversized-workspace.toml");
+        fs::File::create(&oversized_ws)?.set_len(MAX_WORKSPACE_FILE_BYTES + 1)?;
+        let ws_limit_err = Workspace::load_from(&oversized_ws)
+            .expect_err("oversized workspace file must be rejected");
+        assert!(
+            ws_limit_err
+                .to_string()
+                .contains("Failed to read workspace file")
+        );
+
+        let missing_lock = dir.path().join("missing.lock");
+        assert_eq!(count_untracked_lockfile_lines(&missing_lock)?, 0);
+
+        let lock_file = dir.path().join("omg.lock");
+        fs::write(&lock_file, "a = 1\nb = 2\n")?;
+        assert_eq!(count_untracked_lockfile_lines(&lock_file)?, 2);
+
+        let oversized_lock = dir.path().join("oversized.lock");
+        fs::File::create(&oversized_lock)?.set_len(MAX_LOCKFILE_BYTES + 1)?;
+        let lock_limit_err = count_untracked_lockfile_lines(&oversized_lock)
+            .expect_err("oversized lockfile must be rejected");
+        assert!(
+            lock_limit_err
+                .to_string()
+                .contains("Failed to read untracked lockfile")
+        );
+
+        #[cfg(unix)]
+        {
+            let ws_link = dir.path().join("ws-link.toml");
+            std::os::unix::fs::symlink(dir.path().join(WORKSPACE_FILE), &ws_link)?;
+            assert!(Workspace::load_from(&ws_link).is_err());
+
+            let lock_link = dir.path().join("lock-link");
+            std::os::unix::fs::symlink(&lock_file, &lock_link)?;
+            assert!(count_untracked_lockfile_lines(&lock_link).is_err());
+        }
         Ok(())
     }
 }
