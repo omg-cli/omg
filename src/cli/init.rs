@@ -1709,7 +1709,7 @@ mod tests {
     fn run_interactive_executes_full_wizard_flow_with_scripted_menus() {
         const NAME: &str =
             "cli::init::tests::run_interactive_executes_full_wizard_flow_with_scripted_menus";
-        if !Settings::rerun_test_unprivileged(NAME) {
+        let _ = (!Settings::rerun_test_unprivileged(NAME)).then(|| {
             assert!(
                 !crate::core::is_root(),
                 "interactive init fixture must run as an ordinary user"
@@ -1758,6 +1758,6 @@ mod tests {
                         std::string::ToString::to_string,
                     )
                 });
-        }
+        });
     }
 }

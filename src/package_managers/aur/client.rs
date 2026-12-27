@@ -12284,11 +12284,13 @@ finally:
         std::fs::write(
             host_checkout.join("PKGBUILD"),
             b"pkgname=demo\npkgver=1\npkgrel=1\n",
-        )?;
+        )
+        .expect("write PKGBUILD");
         std::fs::write(
             host_checkout.join(".SRCINFO"),
             b"pkgbase = demo\n\tpkgver = 1\n\tpkgrel = 1\npkgname = demo\n",
-        )?;
+        )
+        .expect("write .SRCINFO");
         let helper = host_checkout.join("helper.sh");
         std::fs::write(&helper, b"#!/bin/sh\necho ok\n")?;
         std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755))?;
@@ -12391,7 +12393,8 @@ finally:
         std::fs::write(
             build1.path().join("PKGBUILD"),
             b"pkgname=demo\npkgver=999\n",
-        )?;
+        )
+        .expect("tamper build1 PKGBUILD");
         std::fs::write(build1.path().join("extra.txt"), b"leaked")?;
         std::fs::create_dir_all(build1.path().join("smuggled-empty-dir"))?;
 
@@ -12430,11 +12433,13 @@ finally:
                 std::fs::write(
                     checkout.join("PKGBUILD"),
                     b"pkgname=demo\npkgver=1\npkgrel=1\n",
-                )?;
+                )
+                .expect("write checkout PKGBUILD");
                 std::fs::write(
                     checkout.join(".SRCINFO"),
                     b"pkgbase = demo\npkgver = 1\npkgrel = 1\narch = any\ninstall = demo.install\npkgname = demo\n",
-                )?;
+                )
+                .expect("write checkout .SRCINFO");
                 let hook = "post_install() { :; }\n";
                 std::fs::write(checkout.join("demo.install"), hook)?;
                 let source = ReviewedSource::capture(&checkout)?;

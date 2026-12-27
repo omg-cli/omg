@@ -7521,7 +7521,8 @@ mod tests {
                 keyring.display(),
                 fixture.directory.path().display()
             ),
-        )?;
+        )
+        .expect("write pacman-required.conf");
 
         struct Restore;
         impl Drop for Restore {
@@ -7583,7 +7584,8 @@ mod tests {
                     &opt_config,
                     TransactionPolicy::Standard,
                     &disallow_aur,
-                )?;
+                )
+                .expect("prepare local archive");
                 assert!(
                     prepared.1.is_empty(),
                     "direct local archives must not require AUR artifact inspection"
@@ -7595,17 +7597,20 @@ mod tests {
                     std::slice::from_ref(&archive_str),
                     None,
                     None,
-                )?;
+                )
+                .expect("local advisory batch");
                 assert_eq!(local_batch.len(), 1);
                 assert_eq!(
                     local_batch[0].package.origin,
                     crate::package_managers::types::SecurityOrigin::LocalArchive
                 );
-                disallow_aur.check_source(
-                    &local_batch[0].package.name,
-                    &local_batch[0].package.origin,
-                    Some("MIT"),
-                )?;
+                disallow_aur
+                    .check_source(
+                        &local_batch[0].package.name,
+                        &local_batch[0].package.origin,
+                        Some("MIT"),
+                    )
+                    .expect("local archive allowed when allow_aur=false");
 
                 let aur_batch = super::prepared_advisory_packages(
                     prepared.0,
@@ -7614,7 +7619,8 @@ mod tests {
                     std::slice::from_ref(&archive_str),
                     None,
                     None,
-                )?;
+                )
+                .expect("aur advisory batch");
                 assert_eq!(
                     aur_batch[0].package.origin,
                     crate::package_managers::types::SecurityOrigin::AurArchive
@@ -7662,7 +7668,8 @@ mod tests {
                     &current_policy,
                     &tx.1,
                     &mut tx.2,
-                )?;
+                )
+                .expect("commit local archive reason");
                 drop(tx);
                 assert_eq!(
                     alpm_commit.localdb().pkg("local-reason-pkg")?.reason(),
