@@ -2169,6 +2169,7 @@ fn walk_safe_audit_export_dir(output: &std::path::Path, create: bool) -> Result<
     use std::path::Component;
 
     let mut current = std::path::PathBuf::new();
+    let mut missing = false;
     for component in output.components() {
         match component {
             Component::Prefix(_) | Component::RootDir => {
@@ -2185,13 +2186,18 @@ fn walk_safe_audit_export_dir(output: &std::path::Path, create: bool) -> Result<
             Component::Normal(part) => current.push(part),
         }
 
+        if missing && !create {
+            continue;
+        }
         match std::fs::symlink_metadata(&current) {
             Ok(meta) => verify_audit_export_dir_entry(&current, &meta)?,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                if !create {
-                    return Ok(());
+                if create {
+                    create_private_dir(&current)
+                        .context("Failed to create audit export directory")?;
+                } else {
+                    missing = true;
                 }
-                create_private_dir(&current).context("Failed to create audit export directory")?;
             }
             Err(error) => {
                 return Err(error).context("Failed to inspect audit export path");
@@ -4080,9 +4086,9 @@ mod tests {
     fn compliance_export_dir_guard_rejects_files_and_symlinks() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let root = std::fs::canonicalize(dir.path())?;
-        let new_subdir = root.join("fresh");
+        let new_subdir = root.join("fresh/nested");
         assert!(ensure_safe_audit_export_dir(&new_subdir).is_ok());
-        assert!(!new_subdir.exists());
+        assert!(!root.join("fresh").exists());
         assert!(ensure_safe_audit_export_dir(&root).is_ok());
         assert!(
             ensure_safe_audit_export_dir(std::path::Path::new("./nonexistent-rel-audit")).is_ok()

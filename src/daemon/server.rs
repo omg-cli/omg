@@ -2520,7 +2520,8 @@ mod tests {
         // Advance past `handler_deadline` (`REQUEST_TIMEOUT - 1s`) while
         // preserving a deterministic non-zero flush window before
         // `request_deadline`.
-        let handler_timeout_step = super::REQUEST_TIMEOUT - Duration::from_millis(500);
+        let handler_timeout_step =
+            super::REQUEST_TIMEOUT.saturating_sub(Duration::from_millis(500));
 
         // 1. Request times out and delivers timeout error envelope to client.
         let (client_stream, server_stream) = tokio::net::UnixStream::pair().expect("pair");
