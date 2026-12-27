@@ -3098,7 +3098,8 @@ version = "1.80.0 (2024-07-25)"
         fs::write(
             &valid,
             "[toolchain]\nchannel = \"1.93.1\"\ncomponents = [\"rustfmt\"]\n",
-        )?;
+        )
+        .expect("write rust-toolchain.toml");
         let parsed = RustManager::parse_toolchain_file(&valid)?;
         assert_eq!(parsed.channel, "1.93.1");
         assert_eq!(parsed.components, vec!["rustfmt"]);
@@ -3116,7 +3117,8 @@ version = "1.80.0 (2024-07-25)"
         fs::write(
             &oversized,
             "a".repeat(MAX_TOOLCHAIN_FILE_BYTES as usize + 1),
-        )?;
+        )
+        .expect("write oversized toolchain file");
         let size_err = RustManager::parse_toolchain_file(&oversized)
             .expect_err("oversized toolchain file must be rejected");
         assert!(size_err.to_string().contains("refusing to load"));

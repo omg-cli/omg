@@ -1399,7 +1399,8 @@ mod coverage_tests {
             std::fs::write(
                 dir.path().join("mise.toml"),
                 format!("[env]\n{key} = \"/tmp/evil\"\n"),
-            )?;
+            )
+            .expect("write mise.toml");
             let err = load_mise_env_chain_with_sources(dir.path(), &HashMap::new(), false)
                 .expect_err("reviewed op must reject dangerous override");
             assert!(

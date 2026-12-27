@@ -4725,7 +4725,8 @@ esac
             fs::write(
                 venv.join("pyvenv.cfg"),
                 format!("executable = {}\n", base_python.display()),
-            )?;
+            )
+            .expect("write pyvenv.cfg");
             for cli in ["python-dotenv", "pydocstyle", "pipx"] {
                 let path = bin.join(cli);
                 fs::write(&path, b"#!/bin/sh\necho cli\n")?;
@@ -4802,7 +4803,8 @@ esac
             fs::write(
                 &script,
                 format!("#!{}/bin/python\nprint('ok')\n", staging.display()),
-            )?;
+            )
+            .expect("write entry point");
             fs::set_permissions(&script, fs::Permissions::from_mode(special_mode))?;
         }
 
@@ -4977,11 +4979,13 @@ esac
         fs::write(
             npm_dir.join(SECURITY_RECEIPT_FILE),
             br#"{"manager":"npm","package":"@scope/pkg@1.2.3"}"#,
-        )?;
+        )
+        .expect("write npm receipt");
         fs::write(
             go_dir.join(SECURITY_RECEIPT_FILE),
             br#"{"manager":"go","package":"github.com/a/b@v1.0.0"}"#,
-        )?;
+        )
+        .expect("write go receipt");
 
         for query in ["@scope/pkg", "@scope/pkg@1.2.3", "@scope__pkg"] {
             assert_eq!(

@@ -1132,7 +1132,8 @@ printf '{}'
             fs::write(
                 cargo_dir.join(file_name),
                 b"[source.crates-io]\nreplace-with='private'\n",
-            )?;
+            )
+            .expect("write cargo config");
             let err = reject_config(&project).expect_err("case-variant .cargo config must fail");
             assert!(
                 err.to_string().contains("configuration-free"),

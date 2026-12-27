@@ -1041,7 +1041,8 @@ assert code == 0 and b'1 passed; 0 failed' in transcript, transcript.decode(erro
             &owner.path().join("tools"),
             source,
             &crate::runtimes::security::RuntimeSecurity::fixture(),
-        )?;
+        )
+        .expect("install reviewed go tool");
         capability.verify(&stage)?;
         assert!(
             !stage.join(".manager-home").exists(),
