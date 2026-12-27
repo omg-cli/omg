@@ -1535,9 +1535,18 @@ mod tests {
             commands,
         };
 
-        confirm_repo_command_with(&entry, "build", true, |_| {
-            panic!("--yes must bypass interactive confirmation even on a TTY");
-        })?;
+        let prompt_calls = std::cell::Cell::new(0usize);
+        let ask = |_: String| -> dialoguer::Result<bool> {
+            prompt_calls.set(prompt_calls.get() + 1);
+            Ok(false)
+        };
+        confirm_repo_command_with(&entry, "build", true, ask)
+            .expect("--yes must bypass interactive confirmation even on a TTY");
+        assert_eq!(prompt_calls.get(), 0);
+
+        crate::core::privilege::set_yes_flag(false);
+        assert!(confirm_repo_command_with(&entry, "build", true, ask).is_err());
+        assert_eq!(prompt_calls.get(), 1);
         Ok(())
     }
 

@@ -4173,12 +4173,14 @@ mod tests {
 
         let log_path = dir.path().join("audit.jsonl");
         let mut logger = AuditLogger::new_in(&log_path)?;
-        logger.log(
-            crate::core::security::audit::AuditEventType::ConfigChanged,
-            AuditSeverity::Info,
-            "cfg",
-            "initial",
-        )?;
+        logger
+            .log(
+                crate::core::security::audit::AuditEventType::ConfigChanged,
+                AuditSeverity::Info,
+                "cfg",
+                "initial",
+            )
+            .expect("log audit entry");
         let (valid_report, entries) = collect_export_audit_evidence(&marker, || Ok(Some(logger)))?;
         assert!(valid_report.is_valid());
         assert_eq!(valid_report.total_entries, 1);
@@ -4252,7 +4254,8 @@ mod tests {
                     Some("2026-Q1".to_string()),
                     "nested/soc2-export",
                     &json_ctx,
-                ))?;
+                ))
+                .expect("export compliance");
 
                 let export_dir = work_dir.path().join("nested/soc2-export");
                 assert!(export_dir.is_dir());
@@ -4267,7 +4270,8 @@ mod tests {
                 assert_eq!(std::fs::read_dir(&export_dir)?.count(), 4);
                 Ok(())
             },
-        )?;
+        )
+        .expect("open existing audit without creating dir");
         Ok(())
     }
 

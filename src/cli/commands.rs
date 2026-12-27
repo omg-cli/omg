@@ -2865,54 +2865,51 @@ mod tests {
     fn arch_package_name_completions_read_private_alpm_database() -> Result<()> {
         const NAME: &str =
             "cli::commands::tests::arch_package_name_completions_read_private_alpm_database";
-        if crate::config::Settings::rerun_test_unprivileged(NAME) {
-            return Ok(());
-        }
-        if crate::core::testing::run_isolated_test(NAME) {
-            return Ok(());
-        }
+        let _ = (!crate::config::Settings::rerun_test_unprivileged(NAME)
+            && !crate::core::testing::run_isolated_test(NAME))
+        .then(|| -> Result<()> {
+            let directory = tempfile::tempdir()?;
+            let root = directory.path().join("root");
+            let database = root.join("var/lib/pacman");
+            let local = database.join("local");
+            let sync = database.join("sync");
+            std::fs::create_dir_all(local.join("pacman-1.0-1"))?;
+            std::fs::create_dir_all(&sync)?;
+            std::fs::write(local.join("ALPM_DB_VERSION"), "9\n")?;
+            let desc = "%NAME%\npacman\n\n%VERSION%\n1.0-1\n\n%DESC%\nfixture\n\n%ARCH%\nx86_64\n\n%REASON%\n0\n";
+            std::fs::write(local.join("pacman-1.0-1/desc"), desc)?;
+            let config = directory.path().join("pacman.conf");
+            std::fs::write(&config, "[options]\nSigLevel = Never\n")?;
 
-        let directory = tempfile::tempdir()?;
-        let root = directory.path().join("root");
-        let database = root.join("var/lib/pacman");
-        let local = database.join("local");
-        let sync = database.join("sync");
-        std::fs::create_dir_all(local.join("pacman-1.0-1"))?;
-        std::fs::create_dir_all(&sync)?;
-        std::fs::write(local.join("ALPM_DB_VERSION"), "9\n")?;
-        std::fs::write(
-            local.join("pacman-1.0-1/desc"),
-            "%NAME%\npacman\n\n%VERSION%\n1.0-1\n\n%DESC%\nfixture\n\n%ARCH%\nx86_64\n\n%REASON%\n0\n",
-        )?;
-        let config = directory.path().join("pacman.conf");
-        std::fs::write(&config, "[options]\nSigLevel = Never\n")?;
-
-        struct OverrideGuard;
-        impl Drop for OverrideGuard {
-            fn drop(&mut self) {
-                crate::core::paths::reset_test_overrides();
+            struct OverrideGuard;
+            impl Drop for OverrideGuard {
+                fn drop(&mut self) {
+                    crate::core::paths::reset_test_overrides();
+                }
             }
-        }
-        let _guard = OverrideGuard;
-        crate::core::paths::set_test_overrides(Some(root), Some(database));
+            let _guard = OverrideGuard;
+            crate::core::paths::set_test_overrides(Some(root), Some(database));
 
-        temp_env::with_vars(
-            [
-                ("OMG_TEST_MODE", None::<&std::ffi::OsStr>),
-                ("OMG_PACMAN_CONF", Some(config.as_os_str())),
-                ("OMG_PACMAN_LOCAL_DIR", None),
-                ("OMG_PACMAN_SYNC_DIR", None),
-                ("OMG_CONFIG_DIR", Some(directory.path().as_os_str())),
-            ],
-            || -> Result<()> {
-                if crate::package_managers::resolve_backend().ok()
-                    == Some(crate::package_managers::Backend::Arch)
-                {
+            temp_env::with_vars(
+                [
+                    ("OMG_TEST_MODE", None::<&std::ffi::OsStr>),
+                    ("OMG_PACMAN_CONF", Some(config.as_os_str())),
+                    ("OMG_PACMAN_LOCAL_DIR", None),
+                    ("OMG_PACMAN_SYNC_DIR", None),
+                    ("OMG_CONFIG_DIR", Some(directory.path().as_os_str())),
+                ],
+                || -> Result<()> {
+                    assert_eq!(
+                        crate::package_managers::resolve_backend().ok(),
+                        Some(crate::package_managers::Backend::Arch)
+                    );
                     assert_eq!(get_installed_package_names()?, ["pacman"]);
                     assert_eq!(official_package_names()?, ["pacman"]);
-                }
-                Ok(())
-            },
-        )
+                    Ok(())
+                },
+            )
+        })
+        .transpose()?;
+        Ok(())
     }
 }

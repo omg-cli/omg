@@ -1227,7 +1227,8 @@ mod tests {
                 );
                 Ok(())
             },
-        )?;
+        )
+        .expect("change log json without audit dir");
 
         assert_eq!(generate_change_log_json_with(|| Ok(None))?, "[]");
 
@@ -1242,12 +1243,14 @@ mod tests {
 
         let log_path = dir.path().join("present/audit.jsonl");
         let mut logger = crate::core::security::audit::AuditLogger::new_in(&log_path)?;
-        logger.log(
-            crate::core::security::audit::AuditEventType::ConfigChanged,
-            crate::core::security::AuditSeverity::Info,
-            "policy",
-            "updated",
-        )?;
+        logger
+            .log(
+                crate::core::security::audit::AuditEventType::ConfigChanged,
+                crate::core::security::AuditSeverity::Info,
+                "policy",
+                "updated",
+            )
+            .expect("log change");
         let populated = generate_change_log_json_with(|| Ok(Some(logger)))?;
         assert!(populated.contains("updated"));
 
