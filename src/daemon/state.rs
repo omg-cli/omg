@@ -283,6 +283,10 @@ pub struct DaemonState {
     pub(super) rate_limiter: Arc<RateLimiter<NotKeyed, InMemoryState, DefaultClock>>,
     pub(super) start_time: std::time::Instant,
     background_worker_failures: AtomicU64,
+    #[cfg(test)]
+    pub(super) maintenance_cycles: tokio::sync::watch::Sender<u64>,
+    #[cfg(test)]
+    heal_lock_wait_notify: Arc<tokio::sync::Notify>,
 }
 
 fn log_disk_cache_invalidation_outcome(outcome: Result<(), tokio::task::JoinError>) {
@@ -372,6 +376,7 @@ impl DaemonState {
 
     fn clear_memory_caches_locked(&self) {
         self.cache_generation.fetch_add(1, Ordering::AcqRel);
+        self.persistent.mark_invalidated();
         // Per `moka` docs, `invalidate_all()` advances the invalidation
         // watermark synchronously; defer `moka::sync()` (`run_pending_tasks`)
         // until after releasing the `index` write lock.
@@ -822,6 +827,8 @@ impl DaemonState {
         if !enabled || !needs_heal().await? {
             return Ok(());
         }
+        #[cfg(test)]
+        self.heal_lock_wait_notify.notify_waiters();
         let refresh_guard = Arc::clone(&self.refresh_lock).lock_owned().await;
         if !needs_heal().await? {
             return Ok(());
@@ -1059,6 +1066,10 @@ impl DaemonState {
             rate_limiter,
             start_time: std::time::Instant::now(),
             background_worker_failures: AtomicU64::new(0),
+            #[cfg(test)]
+            maintenance_cycles: tokio::sync::watch::channel(0).0,
+            #[cfg(test)]
+            heal_lock_wait_notify: Arc::new(tokio::sync::Notify::new()),
         }
     }
 
@@ -1244,10 +1255,18 @@ mod tests {
         let held = Arc::clone(&state.refresh_lock).lock_owned().await;
         let live_epoch = crate::package_managers::pacman_db::AlpmCatalogEpoch::observe()
             .expect("live ALPM epoch");
+        let waiting_for_lock = state.heal_lock_wait_notify.notified();
+        tokio::pin!(waiting_for_lock);
+        assert!(
+            !waiting_for_lock.as_mut().enable(),
+            "notify_waiters must not leave a pre-stored permit"
+        );
         let state_healer = Arc::clone(&state);
         let waiter =
             tokio::spawn(async move { state_healer.heal_index_if_catalog_changed().await });
-        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), waiting_for_lock)
+            .await
+            .expect("healer must complete first catalog check before waiting on refresh_lock");
         write_lock(&state.index).epoch = live_epoch;
         drop(held);
         waiter
@@ -1363,5 +1382,52 @@ mod tests {
             log_disk_cache_invalidation_outcome(Ok(()));
             log_disk_cache_invalidation_outcome(Err(panic_err));
         });
+    }
+
+    #[test]
+    fn default_state_aligns_status_ttl_and_hides_stale_disk_snapshot_on_memory_clear() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = isolated_state(dir.path());
+        assert!(
+            state.cache.status_ttl()
+                >= super::super::server::STATUS_REFRESH_INTERVAL
+                    + super::super::server::STATUS_CACHE_TTL_GRACE
+        );
+
+        let snapshot =
+            super::super::status_policy::status_snapshot(12, 5, 1, 2, vec![], Some((0, 0))).0;
+        state
+            .persistent
+            .set_status(&snapshot)
+            .expect("persist snapshot");
+        assert!(
+            state
+                .persistent
+                .get_status(state.cache.status_ttl())
+                .expect("read persisted snapshot")
+                .is_some()
+        );
+
+        state.replace_observed_index_memory(
+            PackageIndex::empty(),
+            None,
+            #[cfg(feature = "arch")]
+            crate::package_managers::pacman_db::AlpmCatalogEpoch::UNIX_EPOCH,
+        );
+        assert!(
+            dir.path().join("status-cache.json").is_file(),
+            "disk unlink has not run yet"
+        );
+        assert!(
+            state
+                .persistent
+                .get_status(state.cache.status_ttl())
+                .expect("post-invalidation read")
+                .is_none(),
+            "memory invalidation must hide pre-refresh disk snapshot immediately"
+        );
+
+        state.clear_disk_caches();
+        assert!(!dir.path().join("status-cache.json").exists());
     }
 }

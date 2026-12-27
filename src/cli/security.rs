@@ -13,17 +13,6 @@ fn write_private_export(path: &std::path::Path, contents: &[u8]) -> Result<()> {
         .with_context(|| format!("Failed to write security export to {}", path.display()))
 }
 
-fn parse_audit_severity(sev: &str) -> Result<AuditSeverity> {
-    match sev.to_lowercase().as_str() {
-        "debug" => Ok(AuditSeverity::Debug),
-        "info" => Ok(AuditSeverity::Info),
-        "warning" | "warn" => Ok(AuditSeverity::Warning),
-        "error" => Ok(AuditSeverity::Error),
-        "critical" => Ok(AuditSeverity::Critical),
-        _ => anyhow::bail!("Invalid severity: {sev}"),
-    }
-}
-
 fn audit_severity_from_arg(severity: AuditLogSeverity) -> AuditSeverity {
     match severity {
         AuditLogSeverity::Debug => AuditSeverity::Debug,
@@ -655,15 +644,15 @@ fn mark_inventory_only(sbom: &mut crate::core::security::Sbom) -> Result<()> {
     Ok(())
 }
 
-/// View audit log entries
-pub fn view_audit_log(
-    limit: Option<usize>,
-    severity_filter: Option<&str>,
-    export: Option<String>,
-    ctx: &CliContext,
-) -> Result<()> {
-    let parsed_severity = severity_filter.map(parse_audit_severity).transpose()?;
-    view_audit_log_typed(limit, parsed_severity, export, ctx)
+fn read_existing_audit_entries(
+    limit: usize,
+    severity_filter: Option<AuditSeverity>,
+    open: impl FnOnce() -> Result<Option<AuditLogger>>,
+) -> Result<(Vec<crate::core::security::audit::AuditEntry>, usize)> {
+    let Some(logger) = open()? else {
+        return Ok((Vec::new(), 0));
+    };
+    read_audit_entries(&logger, limit, severity_filter)
 }
 
 fn view_audit_log_typed(
@@ -673,8 +662,10 @@ fn view_audit_log_typed(
     ctx: &CliContext,
 ) -> Result<()> {
     let effective_limit = limit.unwrap_or_else(|| if export.is_some() { usize::MAX } else { 20 });
-    let logger = AuditLogger::new().context("Failed to open audit log")?;
-    let (entries, total_matching) = read_audit_entries(&logger, effective_limit, severity_filter)?;
+    let (entries, total_matching) =
+        read_existing_audit_entries(effective_limit, severity_filter, || {
+            AuditLogger::open_existing().context("Failed to open audit log")
+        })?;
 
     if let Some(export_path) = export {
         if !ctx.json {
@@ -1379,17 +1370,6 @@ pub(crate) fn spreadsheet_safe_cell(value: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
-fn parse_license_format(format: &str) -> Result<LicenseOutputFormat> {
-    match format {
-        "table" => Ok(LicenseOutputFormat::Table),
-        "json" => Ok(LicenseOutputFormat::Json),
-        "csv" => Ok(LicenseOutputFormat::Csv),
-        other => {
-            anyhow::bail!("Unsupported output format '{other}'. Valid formats: table, json, csv")
-        }
-    }
-}
-
 fn serialize_license_rows(format: LicenseOutputFormat, rows: &[LicenseRow]) -> Result<Vec<u8>> {
     match format {
         LicenseOutputFormat::Json => {
@@ -1492,18 +1472,6 @@ fn summarize_license_rows(rows: &[LicenseRow]) -> LicenseSummaryCounts {
         }
     }
     counts
-}
-
-/// Scan for software license compliance
-pub fn scan_licenses(
-    format: &str,
-    export: Option<String>,
-    filter: Option<String>,
-    check_policy: bool,
-    ctx: &CliContext,
-) -> Result<()> {
-    let format = parse_license_format(format)?;
-    scan_licenses_typed(format, export, filter, check_policy, ctx)
 }
 
 fn scan_licenses_typed(
@@ -1839,17 +1807,6 @@ fn remediation_findings(
     (applicable, possible)
 }
 
-/// Remediate applicable vulnerability findings by upgrading packages.
-pub async fn fix_vulnerabilities(
-    dry_run: bool,
-    yes: bool,
-    min_severity: &str,
-    ctx: &CliContext,
-) -> Result<()> {
-    let min_sev = parse_min_severity(min_severity)?;
-    fix_vulnerabilities_typed(dry_run, yes, min_sev, ctx).await
-}
-
 #[cfg_attr(
     not(feature = "arch"),
     expect(
@@ -2119,19 +2076,6 @@ where
     Ok(())
 }
 
-fn parse_min_severity(min_severity: &str) -> Result<crate::core::security::scan::MinimumSeverity> {
-    match min_severity.to_ascii_lowercase().as_str() {
-        "critical" => Ok(crate::core::security::scan::MinimumSeverity::Critical),
-        "high" => Ok(crate::core::security::scan::MinimumSeverity::High),
-        "medium" => Ok(crate::core::security::scan::MinimumSeverity::Medium),
-        "low" => Ok(crate::core::security::scan::MinimumSeverity::Low),
-        other => anyhow::bail!(
-            "Invalid minimum severity '{}': expected one of low, medium, high, critical",
-            style::sanitize_terminal_text(other)
-        ),
-    }
-}
-
 #[cfg(any(feature = "arch", test))]
 async fn apply_security_updates(
     backend: &dyn crate::package_managers::PackageManager,
@@ -2200,15 +2144,69 @@ pub(crate) fn validate_compliance_export_inputs(
     validate_compliance_period_and_output(period, output)
 }
 
-fn ensure_safe_audit_export_dir(output: &std::path::Path) -> Result<()> {
-    if let Ok(meta) = std::fs::symlink_metadata(output) {
-        anyhow::ensure!(
-            meta.is_dir() && !meta.file_type().is_symlink(),
-            "Refusing to export audit evidence into non-directory or symlinked path: {}",
-            style::sanitize_terminal_text(&output.display().to_string())
-        );
+fn create_private_dir(path: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new().mode(0o700).create(path)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::DirBuilder::new().create(path)
+    }
+}
+
+fn verify_audit_export_dir_entry(path: &std::path::Path, meta: &std::fs::Metadata) -> Result<()> {
+    anyhow::ensure!(
+        meta.is_dir() && !meta.file_type().is_symlink(),
+        "Refusing to export audit evidence into non-directory or symlinked path: {}",
+        style::sanitize_terminal_text(&path.display().to_string())
+    );
+    Ok(())
+}
+
+fn walk_safe_audit_export_dir(output: &std::path::Path, create: bool) -> Result<()> {
+    use std::path::Component;
+
+    let mut current = std::path::PathBuf::new();
+    for component in output.components() {
+        match component {
+            Component::Prefix(_) | Component::RootDir => {
+                current.push(component.as_os_str());
+                continue;
+            }
+            Component::CurDir => continue,
+            Component::ParentDir => {
+                anyhow::bail!(
+                    "Refusing parent traversal in audit export path: {}",
+                    style::sanitize_terminal_text(&output.display().to_string())
+                );
+            }
+            Component::Normal(part) => current.push(part),
+        }
+
+        match std::fs::symlink_metadata(&current) {
+            Ok(meta) => verify_audit_export_dir_entry(&current, &meta)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                if !create {
+                    return Ok(());
+                }
+                create_private_dir(&current).context("Failed to create audit export directory")?;
+            }
+            Err(error) => {
+                return Err(error).context("Failed to inspect audit export path");
+            }
+        }
     }
     Ok(())
+}
+
+pub(crate) fn ensure_safe_audit_export_dir(output: &std::path::Path) -> Result<()> {
+    walk_safe_audit_export_dir(output, false)
+}
+
+pub(crate) fn create_safe_audit_export_dir(output: &std::path::Path) -> Result<()> {
+    walk_safe_audit_export_dir(output, true)
 }
 
 #[cfg(any(feature = "arch", test))]
@@ -2247,15 +2245,41 @@ fn verify_export_audit_integrity(
     }
 }
 
-/// Export compliance evidence for audit frameworks
-pub async fn export_compliance(
-    framework: &str,
-    period: Option<String>,
-    output: &str,
-    ctx: &CliContext,
-) -> Result<()> {
-    let framework = parse_compliance_framework(framework)?;
-    export_compliance_typed(framework, period, output, ctx).await
+fn collect_export_audit_evidence(
+    incomplete_marker: &std::path::Path,
+    open: impl FnOnce() -> Result<Option<AuditLogger>>,
+) -> Result<(
+    crate::core::security::audit::AuditIntegrityReport,
+    Vec<crate::core::security::audit::AuditEntry>,
+)> {
+    let Some(logger) = open()? else {
+        crate::core::security::audit::ensure_complete_collection(incomplete_marker)
+            .context("Cannot export compliance evidence: audit collection is incomplete")?;
+        return Ok((
+            crate::core::security::audit::AuditIntegrityReport {
+                total_entries: 0,
+                valid_entries: 0,
+                chain_valid: true,
+                first_invalid_entry: None,
+                log_path: crate::core::paths::data_dir().join("audit/audit.jsonl"),
+            },
+            Vec::new(),
+        ));
+    };
+    logger
+        .ensure_complete_collection()
+        .context("Cannot export compliance evidence: audit collection is incomplete")?;
+    let integrity = verify_export_audit_integrity(&logger)?;
+    anyhow::ensure!(
+        integrity.is_valid(),
+        "Cannot export compliance evidence: audit log integrity check failed (valid {}/{}, chain_valid={}, first_invalid={:?})",
+        integrity.valid_entries,
+        integrity.total_entries,
+        integrity.chain_valid,
+        integrity.first_invalid_entry
+    );
+    let (entries, _) = read_audit_entries(&logger, 1000, None)?;
+    Ok((integrity, entries))
 }
 
 async fn export_compliance_typed(
@@ -2294,20 +2318,10 @@ async fn export_compliance_typed(
 
     // 1. Audit log (fail closed on incomplete collection or broken chain;
     // treat an absent audit.jsonl on a fresh system as valid empty).
-    let logger = AuditLogger::new().context("Failed to open audit log for compliance export")?;
-    logger
-        .ensure_complete_collection()
-        .context("Cannot export compliance evidence: audit collection is incomplete")?;
-    let integrity = verify_export_audit_integrity(&logger)?;
-    anyhow::ensure!(
-        integrity.is_valid(),
-        "Cannot export compliance evidence: audit log integrity check failed (valid {}/{}, chain_valid={}, first_invalid={:?})",
-        integrity.valid_entries,
-        integrity.total_entries,
-        integrity.chain_valid,
-        integrity.first_invalid_entry
-    );
-    let (entries, _) = read_audit_entries(&logger, 1000, None)?;
+    let incomplete_marker = crate::core::paths::data_dir().join("audit/incomplete");
+    let (integrity, entries) = collect_export_audit_evidence(&incomplete_marker, || {
+        AuditLogger::open_existing().context("Failed to open audit log for compliance export")
+    })?;
     let audit_json = serde_json::to_vec_pretty(&entries)?;
 
     // 2 & 3. Vulnerability scan and SBOM from one consistent native assessment
@@ -2338,8 +2352,7 @@ async fn export_compliance_typed(
     let config_json = serde_json::to_vec_pretty(&config_snapshot)?;
 
     // All evidence validated and serialized; now create output_dir and write.
-    ensure_safe_audit_export_dir(&output_dir)?;
-    std::fs::create_dir_all(&output_dir)?;
+    create_safe_audit_export_dir(&output_dir)?;
 
     let log_path = output_dir.join(format!("audit-log-{export_id}.json"));
     write_private_export(&log_path, &audit_json)?;
@@ -3384,15 +3397,6 @@ mod tests {
     }
 
     #[test]
-    fn parse_min_severity_rejects_unknown_values() {
-        for valid in ["low", "medium", "high", "critical", "HIGH", "Medium"] {
-            assert!(parse_min_severity(valid).is_ok(), "{valid}");
-        }
-        let err = parse_min_severity("bogus").expect_err("unknown severity must fail closed");
-        assert!(err.to_string().contains("Invalid minimum severity"));
-    }
-
-    #[test]
     fn csv_cells_neutralize_spreadsheet_formulas() {
         assert_eq!(spreadsheet_safe_cell("=cmd()"), "'=cmd()");
         assert_eq!(spreadsheet_safe_cell("+1"), "'+1");
@@ -3661,9 +3665,14 @@ mod tests {
     #[cfg(not(feature = "arch"))]
     #[tokio::test]
     async fn auto_fix_without_arch_fails_before_scanning() {
-        let error = fix_vulnerabilities(true, true, "high", &CliContext { json: false })
-            .await
-            .expect_err("unsupported backend must fail before scanning");
+        let error = fix_vulnerabilities_typed(
+            true,
+            true,
+            crate::core::security::scan::MinimumSeverity::High,
+            &CliContext { json: false },
+        )
+        .await
+        .expect_err("unsupported backend must fail before scanning");
         assert!(
             error.to_string().contains("without the Arch backend"),
             "got: {error}"
@@ -3782,7 +3791,7 @@ mod tests {
     async fn export_compliance_rejects_unimplemented_framework_without_creating_dir() {
         let rel = format!("target/tmp-compliance-test-{}", std::process::id());
         let ctx = crate::cli::CliContext { json: false };
-        let err = export_compliance("iso27001", None, &rel, &ctx)
+        let err = export_compliance_typed(ComplianceFramework::Iso27001, None, &rel, &ctx)
             .await
             .expect_err("unimplemented framework must fail");
         assert!(err.to_string().contains("not implemented"));
@@ -4070,26 +4079,189 @@ mod tests {
     #[test]
     fn compliance_export_dir_guard_rejects_files_and_symlinks() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let new_subdir = dir.path().join("fresh");
+        let root = std::fs::canonicalize(dir.path())?;
+        let new_subdir = root.join("fresh");
         assert!(ensure_safe_audit_export_dir(&new_subdir).is_ok());
-        assert!(ensure_safe_audit_export_dir(dir.path()).is_ok());
+        assert!(!new_subdir.exists());
+        assert!(ensure_safe_audit_export_dir(&root).is_ok());
+        assert!(
+            ensure_safe_audit_export_dir(std::path::Path::new("./nonexistent-rel-audit")).is_ok()
+        );
 
-        let file_path = dir.path().join("regular-file");
+        let traversal_err = ensure_safe_audit_export_dir(std::path::Path::new("a/../b"))
+            .expect_err("parent traversal must be rejected");
+        assert!(traversal_err.to_string().contains("parent traversal"));
+
+        let file_path = root.join("regular-file");
         std::fs::write(&file_path, b"x")?;
         let err = ensure_safe_audit_export_dir(&file_path)
             .expect_err("regular file must not be accepted as export dir");
         assert!(err.to_string().contains("non-directory or symlinked path"));
+        let nested_under_file = ensure_safe_audit_export_dir(&file_path.join("nested"))
+            .expect_err("regular file ancestor must be rejected");
+        assert!(
+            nested_under_file
+                .to_string()
+                .contains("non-directory or symlinked path")
+        );
+
+        let too_long = root.join("a".repeat(300));
+        let err = ensure_safe_audit_export_dir(&too_long)
+            .expect_err("non-NotFound symlink_metadata error must propagate");
+        assert!(
+            err.to_string()
+                .contains("Failed to inspect audit export path")
+        );
+
+        let created = root.join("private-parent/private-child");
+        create_safe_audit_export_dir(&created)?;
+        assert!(created.is_dir());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            for created_dir in [root.join("private-parent"), created] {
+                assert_eq!(
+                    std::fs::metadata(&created_dir)?.permissions().mode() & 0o777,
+                    0o700
+                );
+            }
+        }
 
         #[cfg(unix)]
         {
-            let target = dir.path().join("real-dir");
+            let target = root.join("real-dir");
             std::fs::create_dir(&target)?;
-            let link = dir.path().join("link-dir");
+            let link = root.join("link-dir");
             std::os::unix::fs::symlink(&target, &link)?;
             let err =
                 ensure_safe_audit_export_dir(&link).expect_err("symlinked dir must be rejected");
             assert!(err.to_string().contains("non-directory or symlinked path"));
+            let nested_err = create_safe_audit_export_dir(&link.join("nested/export"))
+                .expect_err("symlinked ancestor must be rejected before creating subdirs");
+            assert!(
+                nested_err
+                    .to_string()
+                    .contains("non-directory or symlinked path")
+            );
+            assert!(!target.join("nested").exists());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn collect_export_audit_evidence_handles_absent_valid_incomplete_and_tampered_logs()
+    -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let marker = dir.path().join("incomplete");
+
+        let (empty_report, empty_entries) = collect_export_audit_evidence(&marker, || Ok(None))?;
+        assert!(empty_report.is_valid());
+        assert_eq!(empty_report.total_entries, 0);
+        assert!(empty_entries.is_empty());
+
+        std::fs::write(&marker, b"incomplete")?;
+        let incomplete_err = collect_export_audit_evidence(&marker, || Ok(None))
+            .expect_err("absent log with incomplete marker must fail closed");
+        assert!(incomplete_err.to_string().contains("incomplete"));
+        std::fs::remove_file(&marker)?;
+
+        let log_path = dir.path().join("audit.jsonl");
+        let mut logger = AuditLogger::new_in(&log_path)?;
+        logger.log(
+            crate::core::security::audit::AuditEventType::ConfigChanged,
+            AuditSeverity::Info,
+            "cfg",
+            "initial",
+        )?;
+        let (valid_report, entries) = collect_export_audit_evidence(&marker, || Ok(Some(logger)))?;
+        assert!(valid_report.is_valid());
+        assert_eq!(valid_report.total_entries, 1);
+        assert_eq!(entries.len(), 1);
+
+        let contents = std::fs::read_to_string(&log_path)?;
+        std::fs::write(&log_path, contents.replace("initial", "tampered"))?;
+        let tampered_logger = AuditLogger::new_in(&log_path)?;
+        let integrity_err = collect_export_audit_evidence(&marker, || Ok(Some(tampered_logger)))
+            .expect_err("tampered audit log must fail compliance export");
+        assert!(integrity_err.to_string().contains("integrity check failed"));
+        Ok(())
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn export_compliance_and_view_audit_log_open_existing_without_creating_audit_dir() -> Result<()>
+    {
+        struct CwdGuard(std::path::PathBuf);
+        impl Drop for CwdGuard {
+            fn drop(&mut self) {
+                let _ = std::env::set_current_dir(&self.0);
+            }
+        }
+
+        let data_dir = tempfile::tempdir()?;
+        let config_dir = tempfile::tempdir()?;
+        let work_dir = tempfile::tempdir()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(data_dir.path(), std::fs::Permissions::from_mode(0o700))?;
+            std::fs::set_permissions(config_dir.path(), std::fs::Permissions::from_mode(0o700))?;
+        }
+
+        let original_cwd = std::env::current_dir()?;
+        std::env::set_current_dir(work_dir.path())?;
+        let _cwd_guard = CwdGuard(original_cwd);
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let human_ctx = CliContext { json: false };
+        let json_ctx = CliContext { json: true };
+
+        let (empty_entries, empty_total) = read_existing_audit_entries(20, None, || Ok(None))?;
+        assert!(empty_entries.is_empty() && empty_total == 0);
+
+        temp_env::with_vars(
+            [
+                ("OMG_TEST_MODE", Some("1")),
+                (
+                    "OMG_DATA_DIR",
+                    Some(data_dir.path().to_str().expect("utf8")),
+                ),
+                (
+                    "OMG_CONFIG_DIR",
+                    Some(config_dir.path().to_str().expect("utf8")),
+                ),
+            ],
+            || -> Result<()> {
+                view_audit_log_typed(None, None, None, &human_ctx)?;
+                view_audit_log_typed(None, None, None, &json_ctx)?;
+                assert!(
+                    !data_dir.path().join("audit").exists(),
+                    "read-only audit log view must not create audit directory"
+                );
+
+                rt.block_on(export_compliance_typed(
+                    ComplianceFramework::Soc2,
+                    Some("2026-Q1".to_string()),
+                    "nested/soc2-export",
+                    &json_ctx,
+                ))?;
+
+                let export_dir = work_dir.path().join("nested/soc2-export");
+                assert!(export_dir.is_dir());
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    assert_eq!(
+                        std::fs::metadata(&export_dir)?.permissions().mode() & 0o777,
+                        0o700
+                    );
+                }
+                assert_eq!(std::fs::read_dir(&export_dir)?.count(), 4);
+                Ok(())
+            },
+        )?;
         Ok(())
     }
 
@@ -4107,8 +4279,6 @@ mod tests {
         ] {
             assert_eq!(audit_severity_from_arg(arg), expected);
         }
-        assert_eq!(parse_audit_severity("warn")?, AuditSeverity::Warning);
-        assert!(parse_audit_severity("invalid").is_err());
 
         assert!(matches!(
             min_severity_from_arg(VulnerabilitySeverity::Low),
@@ -4126,15 +4296,6 @@ mod tests {
             min_severity_from_arg(VulnerabilitySeverity::Critical),
             MinimumSeverity::Critical
         ));
-
-        for (raw, expected) in [
-            ("table", LicenseOutputFormat::Table),
-            ("json", LicenseOutputFormat::Json),
-            ("csv", LicenseOutputFormat::Csv),
-        ] {
-            assert_eq!(parse_license_format(raw)?, expected);
-        }
-        assert!(parse_license_format("xml").is_err());
 
         for (raw, expected) in [
             ("soc2", ComplianceFramework::Soc2),
@@ -4431,14 +4592,9 @@ mod tests {
         assert!(res.is_ok());
         assert!(applied.lock().unwrap().is_empty());
 
-        // Public entry point validates severity and fails fast in JSON mode without --dry-run/--yes.
+        // Typed entry point fails fast in JSON mode without --dry-run/--yes.
         assert!(
-            fix_vulnerabilities(false, false, "invalid", &json_ctx)
-                .await
-                .is_err()
-        );
-        assert!(
-            fix_vulnerabilities(false, false, "high", &json_ctx)
+            fix_vulnerabilities_typed(false, false, MinimumSeverity::High, &json_ctx)
                 .await
                 .is_err()
         );
@@ -4484,8 +4640,8 @@ mod tests {
         let human_ctx = CliContext { json: false };
         let json_ctx = CliContext { json: true };
 
-        assert!(scan_licenses("xml", None, None, false, &human_ctx).is_err());
-        let entry_res = scan_licenses("table", None, None, false, &json_ctx);
+        let entry_res =
+            scan_licenses_typed(LicenseOutputFormat::Table, None, None, false, &json_ctx);
         #[cfg(not(feature = "arch"))]
         assert!(entry_res.is_err());
         #[cfg(feature = "arch")]
@@ -4654,15 +4810,15 @@ mod tests {
             );
 
             let csv_str = audit_csv.to_string_lossy().into_owned();
-            assert!(view_audit_log(Some(5), None, Some(csv_str), &json_ctx).is_ok());
+            assert!(view_audit_log_typed(Some(5), None, Some(csv_str), &json_ctx).is_ok());
             let csv_text = std::fs::read_to_string(&audit_csv)?;
             assert!(csv_text.contains("'+formula"));
             assert!(csv_text.contains("'=cmd()"));
 
             let json_str = audit_json.to_string_lossy().into_owned();
-            assert!(view_audit_log(Some(5), None, Some(json_str), &human_ctx).is_ok());
-            assert!(view_audit_log(Some(5), None, None, &json_ctx).is_ok());
-            assert!(view_audit_log(Some(1), None, None, &human_ctx).is_ok());
+            assert!(view_audit_log_typed(Some(5), None, Some(json_str), &human_ctx).is_ok());
+            assert!(view_audit_log_typed(Some(5), None, None, &json_ctx).is_ok());
+            assert!(view_audit_log_typed(Some(1), None, None, &human_ctx).is_ok());
             assert!(format_audit_log_summary(1, 5).contains("Showing 1 of 5 entries"));
 
             let vanished_dir = dir.path().join("vanished-audit");

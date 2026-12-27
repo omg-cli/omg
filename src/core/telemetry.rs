@@ -2176,7 +2176,7 @@ mod tests {
     async fn flush_queue_at_covers_poison_noop_and_persist_errors() {
         let dir = tempfile::tempdir().expect("temp dir");
 
-        // Unpersisted event confirmed sent: nothing to remove or append on disk.
+        // Unpersisted event confirmed sent: removed from memory, nothing to write on disk.
         let mut noop_q = EventQueue::default();
         noop_q.push(overlap_event(1));
         let noop_q = Mutex::new(noop_q);
@@ -2187,6 +2187,7 @@ mod tests {
             || true,
         )
         .await;
+        assert!(noop_q.lock().expect("noop queue lock").events.is_empty());
         assert!(!dir.path().join("unused.json").exists());
 
         // Poisoned queue lock after Ok send and after Err send.
@@ -2199,11 +2200,15 @@ mod tests {
                 &q,
                 Some(dir.path().join("poison.json")),
                 |_| async move {
-                    let _ = std::thread::spawn(move || {
+                    let join_result = std::thread::spawn(move || {
                         let _guard = q_poison.lock().expect("lock to poison");
                         panic!("poison queue during flush");
                     })
                     .join();
+                    assert!(
+                        join_result.is_err(),
+                        "helper thread must panic to poison mutex"
+                    );
                     if succeed {
                         Ok(())
                     } else {
@@ -2213,9 +2218,19 @@ mod tests {
                 || true,
             )
             .await;
+            assert!(q.is_poisoned(), "queue mutex must remain poisoned");
+            assert!(
+                !dir.path().join("poison.json").exists(),
+                "poisoned queue must bail before persisting"
+            );
+            let retained = q
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .snapshot();
+            assert_eq!(overlap_event_ids(&retained), vec![2]);
         }
 
-        // Persist failure (ENOTDIR) exercises Ok(Err(error)) warning path.
+        // Persist failure (ENOTDIR / unwritable parent) exercises Ok(Err(error)) warning path.
         let blocker = dir.path().join("blocker");
         std::fs::write(&blocker, b"x").expect("write blocker");
         let mut err_q = EventQueue::default();
@@ -2228,8 +2243,17 @@ mod tests {
             || true,
         )
         .await;
+        let unpersisted = {
+            let guard = err_q.lock().expect("err queue lock");
+            assert_eq!(overlap_event_ids(&guard.snapshot()), vec![3]);
+            assert!(guard.persisted_snapshot().is_empty());
+            let unpersisted = guard.unpersisted_snapshot();
+            assert_eq!(overlap_event_ids(&unpersisted), vec![3]);
+            unpersisted
+        };
+        assert_eq!(std::fs::read(&blocker).expect("blocker intact"), b"x");
 
-        // JoinError exercises Err(join_error) warning path.
+        // JoinError exercises Err(join_error) warning path without marking events persisted.
         let join_err = tokio::task::spawn_blocking(|| -> Result<()> {
             panic!("simulated persist join error");
         })
@@ -2237,9 +2261,12 @@ mod tests {
         assert!(join_err.is_err());
         handle_persist_result(
             &err_q,
-            &[],
+            &unpersisted,
             "Failed to preserve telemetry queue after send failure",
             join_err,
         );
+        let guard = err_q.lock().expect("err queue lock after join error");
+        assert!(guard.persisted_snapshot().is_empty());
+        assert_eq!(overlap_event_ids(&guard.unpersisted_snapshot()), vec![3]);
     }
 }

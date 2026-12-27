@@ -1,11 +1,4 @@
 //! Typed, Charm-inspired progress lanes.
-#![cfg_attr(
-    not(all(feature = "arch", feature = "debian-pure")),
-    allow(
-        dead_code,
-        reason = "some lane variants and helpers are feature-gated to Arch/Debian backends"
-    )
-)]
 //!
 //! Every unit of work is a [`ProgressTask`] created from a [`TaskSpec`]. Lanes
 //! join the process-wide registry owned by [`crate::cli::modern_ui`], so an
@@ -32,6 +25,7 @@ pub(crate) enum TaskKind {
     /// pending lane renders as a spinner until the total is known.
     Bytes { total: Option<u64> },
     /// Countable steps.
+    #[cfg(feature = "arch")]
     Items { total: u64 },
 }
 
@@ -39,6 +33,7 @@ pub(crate) enum TaskKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Accent {
     Network,
+    #[cfg(feature = "arch")]
     Database,
     System,
 }
@@ -63,12 +58,14 @@ const TICKS_ASCII: &str = "-\\|/";
 const BAR_CHARS_UNICODE: &str = "█▓▒░ ";
 const BAR_CHARS_ASCII: &str = "=>- ";
 const BYTES_FIGURES: &str = "{bytes}/{total_bytes} {eta}";
+#[cfg(feature = "arch")]
 const ITEMS_FIGURES: &str = "{pos}/{len}";
 const STEADY_TICK: Duration = Duration::from_millis(80);
 
 fn accent_color(accent: Accent) -> &'static str {
     match accent {
         Accent::Network => "cyan",
+        #[cfg(feature = "arch")]
         Accent::Database => "blue",
         Accent::System => "green",
     }
@@ -148,6 +145,7 @@ fn spinner_base(template: &str) -> ProgressStyle {
 struct Inner {
     bar: Mutex<Option<ProgressBar>>,
     label: String,
+    #[cfg(feature = "arch")]
     accent: Accent,
     mode: OutputMode,
     started: Instant,
@@ -207,6 +205,7 @@ impl ProgressTask {
                     bar
                 }
             },
+            #[cfg(feature = "arch")]
             TaskKind::Items { total } => {
                 let bar = hidden_bar(*total);
                 bar.set_style(meter_style(spec.accent, ITEMS_FIGURES));
@@ -222,6 +221,7 @@ impl ProgressTask {
             inner: Arc::new(Inner {
                 bar: Mutex::new(Some(bar)),
                 label,
+                #[cfg(feature = "arch")]
                 accent: spec.accent,
                 mode,
                 started: Instant::now(),
@@ -240,6 +240,7 @@ impl ProgressTask {
 
     /// Set or promote the total of a byte lane. A lane created without a total
     /// switches from the pending spinner to a determinate meter here.
+    #[cfg(feature = "arch")]
     pub(crate) fn set_total(&self, total: Option<u64>) {
         let Some(total) = total.filter(|&size| size > 0) else {
             return;
@@ -270,6 +271,7 @@ impl ProgressTask {
 
     /// Clear the lane without printing a durable result line, for callers that
     /// report the outcome through their own summary lines.
+    #[cfg(feature = "arch")]
     pub(crate) fn clear(&self) {
         let taken = lock_bar(&self.inner).take();
         if let Some(bar) = taken {
@@ -390,6 +392,21 @@ mod tests {
 
     #[test]
     #[serial]
+    fn set_position_and_inc_update_byte_lane_progress() {
+        modern_ui::configure_output(0, false);
+        let task = ProgressTask::start(&spec("dl", TaskKind::Bytes { total: Some(100) }));
+        let bar = lock_bar(&task.inner).clone().expect("lane exists");
+        assert_eq!(bar.length(), Some(100));
+        task.set_position(40);
+        assert_eq!(bar.position(), 40);
+        task.inc(10);
+        assert_eq!(bar.position(), 50);
+        modern_ui::configure_output(0, false);
+    }
+
+    #[cfg(feature = "arch")]
+    #[test]
+    #[serial]
     fn late_total_promotes_a_pending_bytes_lane() {
         modern_ui::configure_output(0, false);
         let task = ProgressTask::start(&spec("dl", TaskKind::Bytes { total: None }));
@@ -408,6 +425,24 @@ mod tests {
         modern_ui::configure_output(0, false);
     }
 
+    #[cfg(feature = "arch")]
+    #[test]
+    #[serial]
+    fn items_lane_database_accent_and_clear_work_on_arch() {
+        modern_ui::configure_output(0, false);
+        let task = ProgressTask::start(&TaskSpec {
+            label: "sync".to_string(),
+            kind: TaskKind::Items { total: 3 },
+            accent: Accent::Database,
+        });
+        let bar = lock_bar(&task.inner).clone().expect("lane exists");
+        assert_eq!(bar.length(), Some(3));
+        task.clear();
+        assert!(lock_bar(&task.inner).is_none());
+        assert!(bar.is_finished());
+        modern_ui::configure_output(0, false);
+    }
+
     #[test]
     #[serial]
     fn finish_is_once_across_clones() {
@@ -417,7 +452,7 @@ mod tests {
             return;
         }
         let completion = modern_ui::tests::recording_completion_terminal();
-        let task = ProgressTask::start(&spec("db", TaskKind::Items { total: 3 }));
+        let task = ProgressTask::start(&spec("db", TaskKind::Bytes { total: Some(3) }));
         let clone = task.clone();
         let bar = lock_bar(&task.inner).clone().expect("lane exists");
 
@@ -452,7 +487,7 @@ mod tests {
     #[serial]
     fn dropping_the_last_unfinished_clone_clears_the_lane() {
         modern_ui::configure_output(0, false);
-        let task = ProgressTask::start(&spec("db", TaskKind::Items { total: 3 }));
+        let task = ProgressTask::start(&spec("db", TaskKind::Bytes { total: Some(3) }));
         let clone = task.clone();
         let bar = lock_bar(&task.inner).clone().expect("lane exists");
 
@@ -471,17 +506,23 @@ mod tests {
 
     #[test]
     fn all_lane_templates_are_valid_indicatif_templates() {
-        let accents = [Accent::Network, Accent::Database, Accent::System];
+        let accents = [
+            Accent::Network,
+            #[cfg(feature = "arch")]
+            Accent::Database,
+            Accent::System,
+        ];
         for accent in accents {
             for colored in [true, false] {
                 ProgressStyle::with_template(&spinner_template(accent, colored))
                     .expect("spinner template");
                 ProgressStyle::with_template(&pending_bytes_template(accent, colored))
                     .expect("pending bytes template");
-                for figures in [BYTES_FIGURES, ITEMS_FIGURES] {
-                    ProgressStyle::with_template(&meter_template(accent, figures, colored))
-                        .expect("meter template");
-                }
+                ProgressStyle::with_template(&meter_template(accent, BYTES_FIGURES, colored))
+                    .expect("bytes meter template");
+                #[cfg(feature = "arch")]
+                ProgressStyle::with_template(&meter_template(accent, ITEMS_FIGURES, colored))
+                    .expect("items meter template");
             }
         }
     }

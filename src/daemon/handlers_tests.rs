@@ -2833,3 +2833,36 @@ async fn validation_failures_do_not_increment_search_or_info_request_metrics() {
     assert_eq!(after.search_requests, before.search_requests);
     assert_eq!(after.info_requests, before.info_requests);
 }
+
+#[tokio::test]
+async fn handle_status_never_reads_disk_snapshot_after_memory_invalidation() -> anyhow::Result<()> {
+    let (directory, state) = isolated_state();
+    let stale =
+        super::super::status_policy::status_snapshot(777, 100, 5, 10, vec![], Some((7, 0))).0;
+    state.persistent.set_status(&stale)?;
+    assert!(directory.path().join("status-cache.json").is_file());
+
+    // Simulate the window between memory invalidation and the blocking disk
+    // unlink during `clear_all_caches` or `rebuild_production_index`.
+    state.persistent.mark_invalidated();
+    assert!(
+        directory.path().join("status-cache.json").is_file(),
+        "stale snapshot file still exists before the blocking unlink runs"
+    );
+
+    let response = handle_status(Arc::clone(&state), 85).await;
+    assert!(
+        matches!(
+            response,
+            Response::Success {
+                id: 85,
+                result: ResponseResult::Status(ref live),
+            } if live.total_packages == 0 && !live.vulnerabilities_scanned
+        ),
+        "handle_status must fall back to live counts instead of stale disk cache: {response:?}"
+    );
+
+    state.persistent.invalidate_status();
+    assert!(!directory.path().join("status-cache.json").exists());
+    Ok(())
+}

@@ -64,7 +64,7 @@ fn package_snapshot_survives_external_overwrite_and_truncation() -> Result<()> {
     assert_eq!(DebianMmapIndex::open(&path)?.generation(), 42);
     writer.set_len(0)?;
     assert_eq!(index.generation(), 41);
-    assert!(index.packages()?.is_empty());
+    assert!(index.packages().is_empty());
     assert!(DebianMmapIndex::open(&path).is_err());
     Ok(())
 }
@@ -77,7 +77,6 @@ fn fst_snapshot_survives_external_overwrite_and_truncation() -> Result<()> {
     let replacement = Map::from_iter([("demo", 2)])?.into_fst().into_inner();
     assert_eq!(bytes.len(), replacement.len());
     fs::write(&path, &bytes)?;
-    fs::write(path.with_added_extension("gen"), b"41")?;
     let mut writer = fs::OpenOptions::new().write(true).open(&path)?;
     let index = FstIndex::open(&path)?;
     assert_eq!(index.map.get("demo"), Some(1));
@@ -99,7 +98,6 @@ fn fst_rejects_different_mapping_with_the_same_timestamp() -> Result<()> {
     builder.insert("bash", 0)?;
     builder.insert("zsh", 1)?;
     fs::write(&fst_path, builder.into_inner()?)?;
-    fs::write(directory.path().join("index.fst.gen"), b"42")?;
     let fst = FstIndex::open(&fst_path)?;
 
     let mut index = DebianPackageIndex::new();
@@ -253,115 +251,17 @@ impl Drop for EnvVarGuard {
     }
 }
 
-/// Application-cold readers, warm OS page cache; not a disk-cold benchmark.
-/// Uses owned buffers; earlier mmap measurements do not describe this reader.
-#[test]
-#[ignore = "benchmark"]
-fn snapshot_load_benchmark() -> Result<()> {
-    for count in [10_000, 50_000] {
-        let directory = tempfile::tempdir()?;
-        let mut index = DebianPackageIndex::new();
-        index.updated_at = 42;
-        let description = "Synthetic package metadata for snapshot loading. ".repeat(6);
-        for number in 0..count {
-            index.add_package(parse_paragraph_str(&format!(
-                "Package: fixture-{number:06}\nVersion: 1.2.3-1\nArchitecture: amd64\nDescription: {description}\nDepends: libc6 (>= 2.34), libgcc-s1, zlib1g\nFilename: pool/main/f/fixture-{number:06}.deb\nInstalled-Size: 1024\nSize: 524288\n",
-            ), "main", "stable", "fixture")?);
-        }
-        let raw = rkyv::to_bytes::<rkyv::rancor::Error>(&index)?;
-        let mut compressed = b"ODXI".to_vec();
-        compressed.extend_from_slice(&2_u32.to_le_bytes());
-        compressed.extend_from_slice(&lz4_flex::compress_prepend_size(&raw));
-        let mmap_path = directory.path().join("index.mmap");
-        let legacy_path = directory.path().join("index.lz4");
-        fs::write(&mmap_path, &raw)?;
-        fs::write(&legacy_path, &compressed)?;
-        let raw_bytes = raw.len();
-        let compressed_bytes = compressed.len();
-        drop((raw, compressed, index));
-
-        let measure = |legacy: bool| -> Result<u128> {
-            let start = std::time::Instant::now();
-            let (index, mapped) = if legacy {
-                // Compare redundant LZ4 decoding plus an owned archive
-                // snapshot against deriving both views from one snapshot.
-                let index = {
-                    let framed = fs::read(&legacy_path)?;
-                    anyhow::ensure!(
-                        framed.get(..8) == Some(b"ODXI\x02\x00\x00\x00"),
-                        "fixture header"
-                    );
-                    let bytes = lz4_flex::decompress_size_prepended(&framed[8..])?;
-                    rkyv::from_bytes::<DebianPackageIndex, rkyv::rancor::Error>(&bytes)?
-                };
-                let mapped = DebianMmapIndex::open(&mmap_path)?;
-                anyhow::ensure!(
-                    mapped.generation() == index.updated_at,
-                    "fixture generation"
-                );
-                (index, mapped)
-            } else {
-                let mapped = DebianMmapIndex::open(&mmap_path)?;
-                (mapped.deserialize()?, mapped)
-            };
-            assert_eq!(index.packages.len(), count);
-            assert_eq!(
-                index
-                    .get("fixture-000000")
-                    .context("fixture lookup")?
-                    .version,
-                "1.2.3-1"
-            );
-            let mut cache = DebianIndexCache::default();
-            hydrate_index_cache(&mut cache, index, HashMap::new());
-            // Include destruction in both timings; prevent dead-code removal.
-            drop(std::hint::black_box((cache, mapped)));
-            Ok(start.elapsed().as_micros())
-        };
-        measure(true)?;
-        measure(false)?;
-        let mut legacy_us = Vec::new();
-        let mut snapshot_us = Vec::new();
-        for sample in 0..7 {
-            if sample % 2 == 0 {
-                legacy_us.push(measure(true)?);
-                snapshot_us.push(measure(false)?);
-            } else {
-                snapshot_us.push(measure(false)?);
-                legacy_us.push(measure(true)?);
-            }
-        }
-        println!(
-            "SNAPSHOT_BENCH {}",
-            serde_json::json!({
-                "packages": count, "raw_bytes": raw_bytes, "compressed_bytes": compressed_bytes,
-                "legacy_us": legacy_us, "snapshot_us": snapshot_us,
-                "cache_state": "fresh readers; warm OS page cache; one warmup per path",
-                "storage": "owned bounded buffers; not mmap",
-            })
-        );
-    }
-    Ok(())
-}
-
 #[test]
 fn native_and_mmap_views_use_the_same_snapshot() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let mut index = DebianPackageIndex::new();
     index.updated_at = 42;
     index.add_package(parse_paragraph_str(
-        "Package: demo\nVersion: 1\nArchitecture: amd64\nDescription: fixture\n",
+        "Package: demo\nVersion: 2\nArchitecture: amd64\nDescription: fixture\n",
         "main",
         "stable",
         "fixture",
     )?);
-    let old_bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&index)?;
-    let mut legacy = b"ODXI".to_vec();
-    legacy.extend_from_slice(&2_u32.to_le_bytes());
-    legacy.extend_from_slice(&lz4_flex::compress_prepend_size(&old_bytes));
-    let legacy_path = directory.path().join("debian_index_v8.lz4");
-    fs::write(&legacy_path, &legacy)?;
-    index.packages[0].version = "2".to_string();
     let path = directory.path().join("debian_index_v8.mmap");
     let mut pending = tempfile::NamedTempFile::new_in(directory.path())?;
     std::io::Write::write_all(
@@ -404,11 +304,6 @@ fn native_and_mmap_views_use_the_same_snapshot() -> Result<()> {
             .context("retained package")?
             .version,
         "2"
-    );
-    assert_eq!(
-        fs::read(&legacy_path)?,
-        legacy,
-        "legacy duplicates remain untouched"
     );
     Ok(())
 }
@@ -471,7 +366,7 @@ fn empty_snapshot_deserializes_without_becoming_a_cache_miss() -> Result<()> {
     )?;
     let mapped = DebianMmapIndex::open(&path)?;
     assert!(mapped.deserialize()?.packages.is_empty());
-    assert!(mapped.packages()?.is_empty());
+    assert!(mapped.packages().is_empty());
     Ok(())
 }
 
@@ -552,7 +447,7 @@ fn disk_cache_rejects_removed_package_lists() -> Result<()> {
     use std::time::{Duration, UNIX_EPOCH};
 
     let directory = tempfile::tempdir()?;
-    for extension in ["lz4", "mmap", "fst"] {
+    for extension in ["mmap", "fst"] {
         let lists = directory.path().join(extension);
         fs::create_dir(&lists)?;
         let kept = lists.join("kept_dists_stable_main_binary-amd64_Packages");
@@ -770,20 +665,6 @@ fn test_mmap_index_packages_corrupted() {
     let result = DebianMmapIndex::open(&test_file);
 
     assert!(result.is_err(), "Should reject a corrupted archive at open");
-}
-
-#[test]
-fn test_clean_package_cache_test_mode() {
-    if crate::core::testing::run_isolated_test(
-        "package_managers::debian_db::db::tests::test_clean_package_cache_test_mode",
-    ) {
-        return;
-    }
-    let _guard = EnvVarGuard::set("OMG_TEST_MODE", "1");
-
-    let result = clean_package_cache().unwrap();
-    assert_eq!(result.0, 5); // files removed
-    assert_eq!(result.1, 50_000_000); // bytes freed
 }
 
 #[test]
@@ -1583,49 +1464,6 @@ fn parse_packages_file_sync_accepts_sha256_checked_xz() {
 }
 
 #[test]
-fn remove_deb_files_missing_dir_is_empty() {
-    let (removed, freed) = remove_deb_files(Path::new("/no/such/apt/archives"))
-        .expect("missing APT cache directory is empty");
-    assert_eq!(removed, 0);
-    assert_eq!(freed, 0);
-}
-
-#[test]
-fn remove_deb_files_deletes_deb_and_skips_other_files() {
-    let dir = tempfile::TempDir::new().expect("temp dir");
-    let deb = dir.path().join("foo.deb");
-    let other = dir.path().join("keep.txt");
-    std::fs::write(&deb, b"deb").expect("deb file");
-    std::fs::write(&other, b"keep").expect("non-deb file");
-    let (removed, freed) = remove_deb_files(dir.path()).expect("cache cleanup");
-    assert_eq!(removed, 1);
-    assert_eq!(freed, 3);
-    assert!(!deb.exists());
-    assert!(other.exists());
-}
-
-#[test]
-fn remove_deb_files_unlinks_symlinks_without_counting_their_targets() {
-    let dir = tempfile::TempDir::new().expect("temp dir");
-    let target = dir.path().join("target");
-    let link = dir.path().join("cached.deb");
-    std::fs::write(&target, b"large target contents").expect("target");
-    std::os::unix::fs::symlink(&target, &link).expect("cache symlink");
-    let link_size = std::fs::symlink_metadata(&link)
-        .expect("link metadata")
-        .len();
-
-    let (removed, freed) = remove_deb_files(dir.path()).expect("cache cleanup");
-    assert_eq!(removed, 1);
-    assert_eq!(freed, link_size);
-    assert!(std::fs::symlink_metadata(&link).is_err());
-    assert!(
-        target.exists(),
-        "cleanup must not remove the symlink target"
-    );
-}
-
-#[test]
 fn loaded_index_cache_populates_all_derived_search_state() {
     let mut index = DebianPackageIndex::new();
     index.add_package(DebianPackage {
@@ -1681,7 +1519,6 @@ fn search_results_follow_status_without_rebuilding_repository() -> Result<()> {
     let mut builder = fst::MapBuilder::memory();
     builder.insert("bash", 0)?;
     fs::write(&fst_path, builder.into_inner()?)?;
-    fs::write(fst_path.with_added_extension("gen"), b"0")?;
     let fst = FstIndex::open(&fst_path)?;
 
     for (status, expected) in [
@@ -2118,4 +1955,79 @@ fn update_candidate_for_package_handles_upgrade_equal_downgrade_and_foreign_arch
             "20250101".to_string()
         ))
     );
+}
+
+#[test]
+#[serial_test::serial]
+fn get_updates_from_mmap_reports_unavailable_and_finds_best_upgrades() -> Result<()> {
+    struct MmapCacheGuard(Option<DebianMmapIndex>);
+    impl Drop for MmapCacheGuard {
+        fn drop(&mut self) {
+            *crate::core::sync::write_cache(&DEBIAN_MMAP_INDEX) = self.0.take();
+        }
+    }
+
+    let _guard = MmapCacheGuard(crate::core::sync::write_cache(&DEBIAN_MMAP_INDEX).take());
+    let host_arch = debian_arch();
+    let foreign_arch = if host_arch == "i386" { "amd64" } else { "i386" };
+    let installed = AHashMap::from([
+        (("libssl", host_arch), "3.0.10-1"),
+        (("libssl", foreign_arch), "3.0.9-1"),
+        (("ca-certs", "all"), "20240101"),
+    ]);
+
+    let err = get_updates_from_mmap(&installed)
+        .expect_err("unloaded mmap index must fail instead of returning empty updates");
+    assert!(
+        err.to_string().contains("Mmap index not available"),
+        "{err}"
+    );
+
+    let mut index = DebianPackageIndex::new();
+    for (name, arch, version) in [
+        ("libssl", host_arch, "3.0.10-1"),
+        ("libssl", host_arch, "3.0.11-1"),
+        ("libssl", host_arch, "3.0.12-1"),
+        ("libssl", foreign_arch, "3.0.13-1"),
+        ("ca-certs", "all", "20250101"),
+    ] {
+        index.add_package(parse_paragraph_str(
+            &format!(
+                "Package: {name}\nVersion: {version}\nArchitecture: {arch}\nDescription: fixture\n"
+            ),
+            "main",
+            "stable",
+            "fixture",
+        )?);
+    }
+
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("index.mmap");
+    fs::write(&path, rkyv::to_bytes::<rkyv::rancor::Error>(&index)?)?;
+    let mapped = DebianMmapIndex::open(&path)?;
+    assert_eq!(mapped.packages().len(), 5);
+    *crate::core::sync::write_cache(&DEBIAN_MMAP_INDEX) = Some(mapped);
+
+    let updates = get_updates_from_mmap(&installed)?;
+    assert_eq!(
+        updates,
+        [
+            (
+                "ca-certs".to_string(),
+                "20240101".to_string(),
+                "20250101".to_string(),
+            ),
+            (
+                "libssl".to_string(),
+                "3.0.10-1".to_string(),
+                "3.0.12-1".to_string(),
+            ),
+            (
+                format!("libssl:{foreign_arch}"),
+                "3.0.9-1".to_string(),
+                "3.0.13-1".to_string(),
+            ),
+        ]
+    );
+    Ok(())
 }

@@ -511,13 +511,15 @@ impl DebianMmapIndex {
     }
 
     /// Access all archived packages without deserializing the index.
-    pub fn packages(&self) -> Result<&rkyv::vec::ArchivedVec<rkyv::Archived<DebianPackage>>> {
-        Ok(&self.archive().packages)
+    #[must_use]
+    pub fn packages(&self) -> &rkyv::vec::ArchivedVec<rkyv::Archived<DebianPackage>> {
+        &self.archive().packages
     }
 
     /// Recorded build time (`updated_at`), in seconds. This metadata is not
     /// a unique snapshot identity or a publication token.
-    pub fn generation(&self) -> i64 {
+    #[cfg(test)]
+    fn generation(&self) -> i64 {
         i64::from(self.archive().updated_at)
     }
 
@@ -616,8 +618,9 @@ impl DebianPackageIndex {
     }
 
     /// All indexed packages in insertion order.
+    #[cfg(test)]
     #[must_use]
-    pub fn packages(&self) -> &[DebianPackage] {
+    fn packages(&self) -> &[DebianPackage] {
         &self.packages
     }
 
@@ -1286,13 +1289,6 @@ pub fn cleanup_expired_mmaps() {
     }
 }
 
-/// Check if the mmap index is available (avoids loading full index into memory)
-#[must_use]
-pub fn is_mmap_available() -> bool {
-    let guard = crate::core::sync::read_cache(&DEBIAN_MMAP_INDEX);
-    guard.is_some()
-}
-
 /// Compare a single available package against the installed map and return
 /// `(selector, installed_version, available_version)` when it is an upgrade.
 pub(crate) fn update_candidate_for_package(
@@ -1322,7 +1318,7 @@ pub(crate) fn update_candidate_for_package(
 ///
 /// # Errors
 /// Fails when the mmap index is not loaded (call [`ensure_mmap_loaded`]
-/// first) or the archived index fails validation.
+/// first).
 pub fn get_updates_from_mmap(
     installed_map: &AHashMap<(&str, &str), &str>,
 ) -> Result<Vec<(String, String, String)>> {
@@ -1333,7 +1329,7 @@ pub fn get_updates_from_mmap(
 
     mmap.touch();
 
-    let packages = mmap.packages()?;
+    let packages = mmap.packages();
     let host_arch = debian_arch();
 
     let updates: Vec<(String, String, String)> = packages
@@ -1371,62 +1367,6 @@ pub(crate) fn best_update_versions(
         .collect();
     updates.sort_unstable_by(|left, right| left.0.cmp(&right.0));
     updates
-}
-
-/// Clean the APT package cache at `/var/cache/apt/archives/`
-///
-/// Removes all `.deb` files from:
-/// - `/var/cache/apt/archives/`
-/// - `/var/cache/apt/archives/partial/`
-///
-/// Returns `(files_removed, bytes_freed)`
-pub fn clean_package_cache() -> Result<(usize, u64)> {
-    if crate::core::paths::test_mode() {
-        return Ok((5, 50_000_000)); // 5 files, 50 MB
-    }
-
-    let cache_dir = Path::new("/var/cache/apt/archives");
-    let (removed_main, freed_main) = remove_deb_files(cache_dir)?;
-    let (removed_partial, freed_partial) = remove_deb_files(&cache_dir.join("partial"))?;
-    Ok((removed_main + removed_partial, freed_main + freed_partial))
-}
-
-fn remove_deb_files(dir: &Path) -> Result<(usize, u64)> {
-    let entries = match fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok((0, 0)),
-        Err(error) => {
-            return Err(error)
-                .with_context(|| format!("Failed to read APT cache directory {}", dir.display()));
-        }
-    };
-
-    let mut removed = 0;
-    let mut freed = 0u64;
-    for entry in entries {
-        let path = entry
-            .with_context(|| format!("Failed to read APT cache directory {}", dir.display()))?
-            .path();
-        let Some(filename) = path.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        if !filename
-            .rsplit_once('.')
-            .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("deb"))
-        {
-            continue;
-        }
-        let meta = fs::symlink_metadata(&path)
-            .with_context(|| format!("Failed to inspect APT cache entry {}", path.display()))?;
-        if !meta.file_type().is_file() && !meta.file_type().is_symlink() {
-            continue;
-        }
-        fs::remove_file(&path)
-            .with_context(|| format!("Failed to remove APT cache file {}", path.display()))?;
-        freed += meta.len();
-        removed += 1;
-    }
-    Ok((removed, freed))
 }
 
 #[cfg(test)]

@@ -24,18 +24,16 @@ pub mod resolver;
 pub mod transaction;
 
 pub use db::{
-    DebianMmapIndex, DebianPackage, DebianPackageIndex, DpkgPackageEntry, clean_package_cache,
-    cleanup_expired_mmaps, debian_arch, ensure_index_loaded, ensure_mmap_loaded,
-    get_all_packages_with_sizes, get_counts_fast, get_detailed_arch_candidates,
-    get_detailed_best_candidates, get_detailed_packages, get_info_fast, get_installed_info_fast,
-    get_package_dependencies, get_package_size, get_package_size_tree, get_package_version,
-    get_updates_from_mmap, is_installed_fast, is_mmap_available, is_package_auto_installed,
+    DebianPackage, DpkgPackageEntry, cleanup_expired_mmaps, debian_arch, ensure_index_loaded,
+    ensure_mmap_loaded, get_all_packages_with_sizes, get_counts_fast, get_detailed_best_candidates,
+    get_detailed_packages, get_info_fast, get_package_dependencies, get_package_size_tree,
+    get_package_version, get_updates_from_mmap, is_installed_fast, is_package_auto_installed,
     list_explicit_fast, list_installed_fast, list_orphans_fast, lookup_package_dependencies,
     search_fast,
 };
 
 pub use resolver::{DependencyResolver, ResolutionResult, compare_versions};
-pub use transaction::{PackageAction, Transaction, TransactionState};
+pub use transaction::{Transaction, TransactionState};
 
 /// Fast status may omit orphans/updates. A failed accurate query must not
 /// look like zero orphans and zero updates.

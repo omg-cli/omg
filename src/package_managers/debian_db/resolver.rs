@@ -19,33 +19,32 @@ use std::collections::{HashMap, HashSet};
 
 use anyhow::{Context, Result};
 
-use super::{
-    DebianPackage, DpkgPackageEntry, debian_arch, get_detailed_arch_candidates, list_installed_fast,
-};
+use super::db::get_detailed_arch_candidates;
+use super::{DebianPackage, DpkgPackageEntry, debian_arch, list_installed_fast};
 
 /// A dependency specification parsed from the Depends: field
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Dependency {
+struct Dependency {
     /// Package name
-    pub name: String,
+    name: String,
     /// Version constraint (optional)
-    pub version_constraint: Option<VersionConstraint>,
+    version_constraint: Option<VersionConstraint>,
     /// Alternative dependencies (for "pkg1 | pkg2" syntax)
-    pub alternatives: Vec<Dependency>,
+    alternatives: Vec<Dependency>,
 }
 
 /// Version constraint types
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct VersionConstraint {
+struct VersionConstraint {
     /// Comparison operator
-    pub op: VersionOp,
+    op: VersionOp,
     /// Version string
-    pub version: String,
+    version: String,
 }
 
 /// Version comparison operators
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum VersionOp {
+enum VersionOp {
     /// Exactly equal (=)
     Eq,
     /// Greater than or equal (>=)
@@ -390,18 +389,18 @@ impl DependencyResolver {
         let mut error_msg = format!("Cannot satisfy dependency: {}", dep.name);
         if !dep.alternatives.is_empty() {
             let alt_names: Vec<_> = dep.alternatives.iter().map(|a| a.name.as_str()).collect();
-            expect_infallible(write!(
+            let _ = write!(
                 &mut error_msg,
                 "\n  Tried alternatives: {}",
                 alt_names.join(", ")
-            ));
+            );
         }
         if let Some(constraint) = &dep.version_constraint {
-            expect_infallible(write!(
+            let _ = write!(
                 &mut error_msg,
                 " (version: {:?} {})",
                 constraint.op, constraint.version
-            ));
+            );
         }
         error_msg.push_str(
             "\n💡 This dependency is not available in any enabled repository.\n\
@@ -621,11 +620,6 @@ impl DependencyResolver {
         );
         result
     }
-}
-
-/// `write!` into a `String` cannot fail; surface the invariant explicitly.
-fn expect_infallible(result: std::fmt::Result) {
-    result.expect("invariant: write! to a String cannot fail");
 }
 
 /// First up-to-3 characters of `name`, safe on multi-byte UTF-8 input.
@@ -1367,5 +1361,26 @@ mod tests {
             compare_versions("1.0001-1", "1.1-1"),
             std::cmp::Ordering::Equal
         );
+    }
+
+    #[test]
+    fn unsatisfied_dependency_error_lists_alternatives_and_version_constraint() {
+        let mut app = test_package("app", "1.0", &["missing-primary (>= 2.0) | missing-alt"]);
+        app.architecture = "all".to_string();
+        let mut resolver = DependencyResolver::from_state(vec![app], vec![]);
+        resolver.add_package("app").expect("known package");
+        let error = resolver
+            .resolve()
+            .expect_err("unsatisfied dependency must fail");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("Cannot satisfy dependency: missing-primary"),
+            "{message}"
+        );
+        assert!(
+            message.contains("Tried alternatives: missing-alt"),
+            "{message}"
+        );
+        assert!(message.contains("Ge 2.0"), "{message}");
     }
 }
