@@ -212,12 +212,23 @@ fn run_native_why(project: &TestProject, args: &[&str]) -> CommandResult {
 mod why_contracts {
     use super::*;
 
+    /// Keep native Arch `why` contracts running on Arch containers without
+    /// `--ignored`, while announcing a machine-readable `[omg-skip]` marker on
+    /// non-Arch or root hosts so unexecuted tests never mask as silent passes.
+    fn require_native_arch_why_fixture() -> bool {
+        if native_arch_fixture_available() {
+            return true;
+        }
+        common::report_skip("requires native Arch ALPM host and an ordinary UID");
+        false
+    }
+
     /// Contract: querying a package that is not installed exits non-zero and
     /// names both the cause ("is not installed") and the remedy
     /// ("Try 'omg search'").
     #[test]
     fn uninstalled_package_fails_naming_cause_and_remedy() {
-        if !native_arch_fixture_available() {
+        if !require_native_arch_why_fixture() {
             return;
         }
         let project = TestProject::new();
@@ -243,7 +254,7 @@ mod why_contracts {
     /// installed or not, and assesses removal safety as a user decision.
     #[test]
     fn explicit_package_reports_reason_dependencies_and_safety() {
-        if !native_arch_fixture_available() {
+        if !require_native_arch_why_fixture() {
             return;
         }
         let project = TestProject::new();
@@ -289,7 +300,7 @@ mod why_contracts {
     /// as an orphan that can be removed, with safety YES.
     #[test]
     fn orphan_dependency_is_flagged_safe_to_remove() {
-        if !native_arch_fixture_available() {
+        if !require_native_arch_why_fixture() {
             return;
         }
         let project = TestProject::new();
@@ -322,7 +333,7 @@ mod why_contracts {
     /// the target package, and flips the safety verdict to NO.
     #[test]
     fn required_by_card_shows_dependent_and_dependency_path() {
-        if !native_arch_fixture_available() {
+        if !require_native_arch_why_fixture() {
             return;
         }
         let project = TestProject::new();
@@ -366,7 +377,7 @@ mod why_contracts {
     /// warns against removal with exact counts.
     #[test]
     fn reverse_lists_dependents_with_safety_warning() {
-        if !native_arch_fixture_available() {
+        if !require_native_arch_why_fixture() {
             return;
         }
         let project = TestProject::new();
@@ -419,7 +430,7 @@ mod why_contracts {
     /// verdict rather than failing.
     #[test]
     fn reverse_without_dependents_is_safe() {
-        if !native_arch_fixture_available() {
+        if !require_native_arch_why_fixture() {
             return;
         }
         let project = TestProject::new();

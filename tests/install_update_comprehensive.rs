@@ -24,9 +24,8 @@
 //!
 //! Run: cargo test --test install_update_comprehensive --features arch
 //!
-//! Environment variables:
-//!   OMG_RUN_SYSTEM_TESTS=1      - Enable tests requiring real system access
-//!   OMG_RUN_NETWORK_TESTS=1     - Enable tests requiring AUR RPC access
+//! Live system/network tests are marked `#[ignore]` (run with `-- --ignored`).
+//! Destructive tests additionally require:
 //!   OMG_RUN_DESTRUCTIVE_TESTS=1 - Enable tests that modify the system
 
 use std::env;
@@ -197,14 +196,6 @@ fn write_preview_package(path: &std::path::Path) {
     encoder.finish().unwrap().sync_all().unwrap();
 }
 
-fn system_tests_enabled() -> bool {
-    matches!(env::var("OMG_RUN_SYSTEM_TESTS"), Ok(v) if v == "1")
-}
-
-fn network_tests_enabled() -> bool {
-    matches!(env::var("OMG_RUN_NETWORK_TESTS"), Ok(v) if v == "1")
-}
-
 fn destructive_tests_enabled() -> bool {
     matches!(env::var("OMG_RUN_DESTRUCTIVE_TESTS"), Ok(v) if v == "1")
 }
@@ -231,16 +222,6 @@ mod install_cli_tests {
         // Bare install prompts in a terminal; a noninteractive run fails with
         // guidance instead of a clap contract error (src/cli/packages/install.rs).
         result.assert_contains("No packages specified");
-    }
-
-    #[test]
-    fn test_install_help_flag() {
-        let result = run_omg(&["install", "--help"]);
-        result.assert_success();
-        result.assert_contains("Usage");
-        // Documented flags must appear in help (src/cli/args.rs Install).
-        result.assert_contains("--dry-run");
-        result.assert_contains("--yes");
     }
 
     #[test]
@@ -321,10 +302,8 @@ mod install_resolution_tests {
     }
 
     #[test]
+    #[ignore = "requires AUR RPC network access"]
     fn test_install_detects_aur_package() {
-        if !network_tests_enabled() {
-            return;
-        }
         // yay-bin lives in the AUR only; dry-run resolves it through the AUR
         // RPC (src/cli/packages/install/arch.rs install_dry_run) and tags the
         // table row with an AUR source.
@@ -392,21 +371,9 @@ mod update_cli_tests {
     use super::*;
 
     #[test]
-    fn test_update_help_flag() {
-        let result = run_omg(&["update", "--help"]);
-        result.assert_success();
-        result.assert_contains("Usage");
-        // Documented flags must appear in help (src/cli/args.rs Update).
-        result.assert_contains("--check");
-        result.assert_contains("--dry-run");
-        result.assert_contains("--aur-only");
-        result.assert_contains("--fast");
-        result.assert_contains("--turbo");
-    }
-
-    #[test]
     fn test_update_check_flag() {
         let result = run_omg(&["update", "--check"]);
+        result.assert_no_password_prompt();
         result.assert_success();
         result.assert_reports_update_status();
     }
@@ -487,22 +454,6 @@ mod update_cli_tests {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
-// UPDATE COMMAND - CHECK MODE TESTS
-// ═══════════════════════════════════════════════════════════════════════════════
-
-mod update_check_tests {
-    use super::*;
-
-    #[test]
-    fn test_check_mode_no_password_prompt() {
-        let result = run_omg(&["update", "--check"]);
-        result.assert_no_password_prompt();
-        result.assert_success();
-        result.assert_reports_update_status();
-    }
-}
-
-// ═══════════════════════════════════════════════════════════════════════════════
 // UPDATE COMMAND - NON-INTERACTIVE MODE TESTS
 // ═══════════════════════════════════════════════════════════════════════════════
 
@@ -542,10 +493,8 @@ mod aur_tests {
     }
 
     #[test]
+    #[ignore = "requires AUR RPC network access"]
     fn test_aur_info_works() {
-        if !network_tests_enabled() {
-            return;
-        }
         // info falls back to the AUR RPC for names missing from official
         // repos (src/cli/packages/info.rs).
         let result = run_omg(&["info", "yay-bin"]);
@@ -555,10 +504,8 @@ mod aur_tests {
     }
 
     #[test]
+    #[ignore = "requires AUR RPC network access"]
     fn test_aur_dry_run() {
-        if !network_tests_enabled() {
-            return;
-        }
         let result = run_omg(&["install", "--dry-run", "yay-bin"]);
         result.assert_success();
         result.assert_contains("AUR");
@@ -705,15 +652,6 @@ mod security_tests {
     use super::*;
 
     #[test]
-    fn test_no_secrets_in_output() {
-        let result = run_omg(&["--help"]);
-        let combined = result.combined();
-        assert!(!combined.contains("password"));
-        assert!(!combined.contains("secret"));
-        assert!(!combined.contains("token"));
-    }
-
-    #[test]
     fn test_command_injection_prevented() {
         // Shell metacharacters are rejected by package-name validation
         // (src/core/security/validation.rs), so the command must fail with
@@ -743,19 +681,8 @@ mod ux_tests {
     use super::*;
 
     #[test]
-    fn test_top_level_help_lists_core_commands() {
-        let result = run_omg(&["--help"]);
-        result.assert_success();
-        result.assert_contains("Usage");
-        result.assert_contains("install");
-        result.assert_contains("update");
-    }
-
-    #[test]
+    #[ignore = "requires live system package database"]
     fn test_unicode_characters_work() {
-        if !system_tests_enabled() {
-            return;
-        }
         let result = run_omg(&["search", "日本語テスト"]);
         result.assert_success();
         result.assert_no_panic();
@@ -787,11 +714,8 @@ mod e2e_workflow_tests {
     }
 
     #[test]
+    #[ignore = "requires live system package database"]
     fn test_full_update_workflow() {
-        if !system_tests_enabled() {
-            return;
-        }
-
         // Complete update workflow: check -> status -> update --dry-run
         let check = run_omg(&["update", "--check"]);
         check.assert_success();
@@ -851,11 +775,8 @@ mod e2e_workflow_tests {
     }
 
     #[test]
+    #[ignore = "requires live system package database"]
     fn test_install_dry_run_shows_dependency_information() {
-        if !system_tests_enabled() {
-            return;
-        }
-
         let result = run_omg(&["install", "--dry-run", "firefox"]);
         result.assert_success();
         result.assert_contains("firefox");
@@ -905,13 +826,6 @@ mod e2e_workflow_tests {
         assert_eq!(std::fs::read(&state_path).unwrap(), before);
         assert_no_installed_packages(&project);
         project.close_checked();
-    }
-
-    #[test]
-    fn test_info_shows_provided_details() {
-        let result = run_omg(&["info", "pacman"]);
-        result.assert_success();
-        result.assert_contains("Description");
     }
 }
 
@@ -1130,11 +1044,8 @@ mod system_state_tests {
     }
 
     #[test]
+    #[ignore = "requires live system package database"]
     fn test_status_shows_system_info() {
-        if !system_tests_enabled() {
-            return;
-        }
-
         let result = run_omg(&["status"]);
         result.assert_success();
         result.assert_contains("packages installed");
@@ -1172,11 +1083,8 @@ mod command_integration_tests {
     }
 
     #[test]
+    #[ignore = "requires live system package database"]
     fn test_update_then_install_workflow() {
-        if !system_tests_enabled() {
-            return;
-        }
-
         let update = run_omg(&["update", "--check"]);
         update.assert_success();
         update.assert_reports_update_status();

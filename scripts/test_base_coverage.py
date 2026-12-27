@@ -1,6 +1,8 @@
 """Refuse source/run/artifact substitution before coverage comparison."""
+from contextlib import redirect_stderr
 import copy
 from datetime import datetime, timedelta
+import io
 import json
 import os
 import sys
@@ -11,7 +13,7 @@ import importlib.util
 from pathlib import Path
 import unittest
 import textwrap
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 SPEC = importlib.util.spec_from_file_location(
     "base_coverage", Path(__file__).with_name("require-base-coverage.py"))
@@ -219,6 +221,107 @@ class BaseCoverageTests(unittest.TestCase):
             shallow = root / "shallow"
             git("clone", "--depth", "1", origin.as_uri(), str(shallow))
             self.assertEqual(coverage.first_parent(shallow, head_sha), parent_sha)
+
+
+class ApiRetryTests(unittest.TestCase):
+    def test_api_retries_transient_http_errors_and_succeeds(self):
+        attempts = []
+        def fake_run(argv, **kwargs):
+            attempts.append(kwargs.get("timeout"))
+            if len(attempts) == 1:
+                raise subprocess.CalledProcessError(1, argv, stderr=b"gh: Bad Gateway (HTTP 502)\n")
+            if len(attempts) == 2:
+                raise subprocess.CalledProcessError(1, argv, stderr="gh: Service Unavailable (HTTP 503)\n")
+            kwargs["stdout"].write(b'{"ok": true}')
+            return subprocess.CompletedProcess(argv, 0)
+
+        stderr = io.StringIO()
+        with patch.object(coverage.subprocess, "run", side_effect=fake_run), \
+                patch.object(coverage.time, "monotonic", side_effect=[0.0, 0.5, 1.5, 2.0, 4.0]), \
+                patch.object(coverage.time, "sleep") as sleep, \
+                redirect_stderr(stderr):
+            result = coverage.api("repos/omg-cli/omg/actions/runs/1", timeout=60)
+        self.assertEqual(result, {"ok": True})
+        self.assertEqual(attempts, [60, 58.5, 56.0])
+        self.assertEqual(sleep.call_args_list, [call(1), call(2)])
+        self.assertIn("attempt 1/4", stderr.getvalue())
+        self.assertIn("attempt 2/4", stderr.getvalue())
+
+    def test_api_does_not_retry_non_transient_errors(self):
+        for message in (b"gh: Not Found (HTTP 404)\n", b"gh: Forbidden (HTTP 403)\n",
+                        b"gh: Unauthorized (HTTP 401)\n", b"", None):
+            with self.subTest(message=message):
+                stderr = io.StringIO()
+                error = subprocess.CalledProcessError(1, ["gh", "api", "endpoint"], stderr=message)
+                with patch.object(coverage.subprocess, "run", side_effect=error) as run, \
+                        patch.object(coverage.time, "sleep") as sleep, \
+                        redirect_stderr(stderr):
+                    with self.assertRaises(subprocess.CalledProcessError):
+                        coverage.api("endpoint")
+                self.assertEqual(run.call_count, 1)
+                sleep.assert_not_called()
+
+    def test_api_stops_after_max_attempts_on_persistent_transient_error(self):
+        error = subprocess.CalledProcessError(1, ["gh", "api", "endpoint"],
+                                              stderr=b"gh: Gateway Timeout (HTTP 504)\n")
+        stderr = io.StringIO()
+        with patch.object(coverage.subprocess, "run", side_effect=error) as run, \
+                patch.object(coverage.time, "monotonic", return_value=0.0), \
+                patch.object(coverage.time, "sleep") as sleep, \
+                redirect_stderr(stderr):
+            with self.assertRaises(subprocess.CalledProcessError):
+                coverage.api("endpoint", timeout=60)
+        self.assertEqual(run.call_count, coverage.API_MAX_ATTEMPTS)
+        self.assertEqual(sleep.call_args_list, [call(1), call(2), call(4)])
+        self.assertIn("Gateway Timeout (HTTP 504)", stderr.getvalue())
+
+    def test_api_respects_remaining_timeout_budget_before_retrying(self):
+        error = subprocess.CalledProcessError(1, ["gh", "api", "endpoint"],
+                                              stderr=b"gh: Too Many Requests (HTTP 429)\n")
+        stderr = io.StringIO()
+        with patch.object(coverage.subprocess, "run", side_effect=error) as run, \
+                patch.object(coverage.time, "monotonic", side_effect=[0.0, 1.5]), \
+                patch.object(coverage.time, "sleep") as sleep, \
+                redirect_stderr(stderr):
+            with self.assertRaises(subprocess.CalledProcessError):
+                coverage.api("endpoint", timeout=2)
+        self.assertEqual(run.call_count, 1)
+        sleep.assert_not_called()
+
+    def test_api_rejects_oversized_response_and_invalid_max_attempts(self):
+        def huge_run(argv, **kwargs):
+            kwargs["stdout"].write(b"x" * (1024 * 1024 + 1))
+            return subprocess.CompletedProcess(argv, 0)
+
+        with patch.object(coverage.subprocess, "run", side_effect=huge_run) as run, \
+                patch.object(coverage.time, "sleep") as sleep:
+            with self.assertRaisesRegex(ValueError, "Coverage GitHub response exceeds limit"):
+                coverage.api("endpoint")
+        self.assertEqual(run.call_count, 1)
+        sleep.assert_not_called()
+        with self.assertRaisesRegex(ValueError, "max_attempts"):
+            coverage.api("endpoint", max_attempts=0)
+
+    def test_api_enforces_deadline_and_does_not_retry_timeout_expired(self):
+        timeout_error = subprocess.TimeoutExpired(["gh", "api", "endpoint"], 5)
+        with patch.object(coverage.subprocess, "run", side_effect=timeout_error) as run, \
+                patch.object(coverage.time, "sleep") as sleep:
+            with self.assertRaises(subprocess.TimeoutExpired):
+                coverage.api("endpoint", timeout=5)
+        self.assertEqual(run.call_count, 1)
+        sleep.assert_not_called()
+
+        transient = subprocess.CalledProcessError(1, ["gh", "api", "endpoint"],
+                                                  stderr=b"gh: Bad Gateway (HTTP 502)\n")
+        stderr = io.StringIO()
+        with patch.object(coverage.subprocess, "run", side_effect=transient) as run, \
+                patch.object(coverage.time, "monotonic", side_effect=[0.0, 0.5, 5.5]), \
+                patch.object(coverage.time, "sleep") as sleep, \
+                redirect_stderr(stderr):
+            with self.assertRaises(TimeoutError):
+                coverage.api("endpoint", timeout=5)
+        self.assertEqual(run.call_count, 1)
+        sleep.assert_called_once_with(1)
 
 
 class GenuineNodeCoverageTests(unittest.TestCase):

@@ -33,6 +33,7 @@ UNKNOWN = importlib.util.module_from_spec(UNKNOWN_SPEC)
 UNKNOWN_SPEC.loader.exec_module(UNKNOWN)
 
 
+@unittest.skipUnless(os.name == "posix", "requires POSIX pty/termios")
 class NativeAdvisoryCoverage(unittest.TestCase):
     @staticmethod
     def fixture():
@@ -287,6 +288,7 @@ class HostedProducer(unittest.TestCase):
                 unrelated.terminate()
                 unrelated.wait(timeout=3)
 
+    @unittest.skipUnless(os.name == "posix", "requires POSIX bash and python3")
     def test_generated_fresh_stage_receipt_block_executes_without_template_corruption(self):
         artifacts = {role: {'sha256': 'a' * 64} for role in PRODUCER.ROLES}
         script = PRODUCER.guest_script(artifacts, '/workspace/target/debug/omg')
@@ -359,6 +361,7 @@ sys.exit(int(os.environ['ADMISSION_STATUS']))
                 self.assertTrue((Path(directory) / 'admission-finished').exists())
                 self.assertEqual((Path(directory) / 'later-phase').exists(), status == 0)
 
+    @unittest.skipUnless(os.name == "posix", "requires POSIX bash")
     def test_generated_cli_identity_preserves_literal_template_words(self):
         artifacts = {role: {'sha256': 'a' * 64} for role in PRODUCER.ROLES}
         compiled = '/workspace/RECEIPT/ARTIFACTS/SELECTION/COMPILED_CLI/NATIVE_PREFLIGHT_TEST/@@ARTIFACTS@@/omg'
@@ -493,6 +496,7 @@ with socket.socket(socket.AF_UNIX) as server:
                     if wrong_peer:
                         self.assertFalse(trigger.exists(), 'Poweroff must not run against another monitor process')
 
+    @unittest.skipUnless(os.name == "posix", "requires POSIX symlinks")
     def test_native_migration_state_requires_exact_packages_payloads_and_install_intents(self):
         with tempfile.TemporaryDirectory() as directory:
             owner = Path(directory)
@@ -532,6 +536,7 @@ with socket.socket(socket.AF_UNIX) as server:
             with self.assertRaisesRegex(ValueError, 'install intent'):
                 PRODUCER.verify_signed_fixture(owner, phase='migrated')
 
+    @unittest.skipUnless(os.name == "posix", "requires POSIX symlinks")
     def test_interrupted_update_requires_exact_partial_native_state(self):
         with tempfile.TemporaryDirectory() as directory:
             owner = Path(directory)
@@ -577,6 +582,7 @@ with socket.socket(socket.AF_UNIX) as server:
             self.assertEqual(case.native_phase, 'cache-pruned')
             self.assertEqual(case.exit_status, 1)
 
+    @unittest.skipUnless(os.name == "posix", "requires POSIX symlinks")
     def test_unknown_signer_refusal_preserves_packages_after_keyrings_refresh(self):
         with tempfile.TemporaryDirectory() as directory:
             owner = Path(directory)
@@ -1137,6 +1143,7 @@ with socket.socket(socket.AF_UNIX) as server:
                 self.assertEqual(package.extractfile('usr/share/fixture/value').read(), b'data')
 
 
+    @unittest.skipUnless(os.name == "posix", "requires POSIX bash")
     def test_generated_guest_program_is_one_valid_bash_program(self):
         artifacts = {role: {'sha256': 'a' * 64} for role in PRODUCER.ROLES}
         script = PRODUCER.guest_script(artifacts, '/workspace/target/debug/omg')
@@ -1234,6 +1241,7 @@ class SignedDecoderFixtures(unittest.TestCase):
             with self.assertRaises((ValueError, KeyError)):
                 PRODUCER.validate_fresh_admission(value, 'a' * 64, decoder_cases=True)
 
+    @unittest.skipUnless(os.name == "posix", "requires POSIX bash")
     def test_decoder_cases_are_additive_and_have_distinct_mandatory_cli_profiles(self):
         self.assertEqual(len(PRODUCER.FRESH_ADMISSION_CASES), 22)
         self.assertEqual({case.name for case in PRODUCER.FRESH_ADMISSION_CASES if case.commits},
@@ -2248,6 +2256,7 @@ class FreshAdmissionFixture(unittest.TestCase):
                 PRODUCER.main()
         self.assertEqual(json.loads(output.getvalue()), receipt)
 
+    @unittest.skipUnless(os.name == "posix", "requires POSIX os.geteuid")
     def test_native_matrix_refuses_an_ordinary_process_before_creating_fixtures(self):
         with patch.object(PRODUCER.os, 'geteuid', return_value=1000), \
              patch.object(PRODUCER.Path, 'mkdir', side_effect=AssertionError('fixture created before admission')):

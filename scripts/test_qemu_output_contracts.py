@@ -388,6 +388,7 @@ class OutputContracts(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, r'exit=4.*runtime catalog request timed out'):
             oracle['run_denial'](command, 'node', '24.21.0', time.monotonic() + 5)
 
+    @unittest.skipUnless(os.name == "posix", "requires POSIX pty/termios")
     def test_runtime_consent_mirrors_nonzero_pty_error_to_stderr(self):
         digest = '9' * 64
         script = (
@@ -412,6 +413,7 @@ class OutputContracts(unittest.TestCase):
         self.assertIn('Runtime advisory evidence kept changing during review; try again', result.stderr)
         self.assertIn('OMG_QEMU_RUNTIME_CONSENT=', result.stdout)
 
+    @unittest.skipUnless(os.name == "posix", "requires POSIX bash/jq oracle")
     def test_update_output_accepts_terminal_gradient_without_losing_required_evidence(self):
         for mode, header, phase in [('fast', 'Fast System Update', 'Synced in 0.09s'),
                                      ('turbo', 'TURBO System Update', 'cached, no sync')]:
@@ -426,6 +428,7 @@ class OutputContracts(unittest.TestCase):
                     result = self.run_oracle(assertion=f'update-{mode}-output', stdout=output)
                     self.assertNotEqual(result.returncode, 0, 'Formatting normalization cannot replace required update evidence')
 
+    @unittest.skipUnless(os.name == "posix", "requires POSIX bash/jq oracle")
     def test_fedora_firefox_requires_one_exact_compatible_native_identity(self):
         showrc = 'compatible archs : x86_64 noarch i686\n'
         header = '  | Search\n    firefox\n'
@@ -675,6 +678,7 @@ exec /usr/bin/timeout "$@"
         self.assertEqual(evidence[0]['result'], 'PASS', logs)
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    @unittest.skipUnless(os.name == "posix", "requires POSIX bash and shell descriptors")
     def test_historical_declared_doctor_turbo_remains_explicit_skip(self):
         rows = ['help\t["--help"]\thelp-boundary\t0\tpass\t-\thermetic\thermetic:pass\t-\ttempdir-drop',
                 'doctor-turbo\t["doctor","--turbo"]\tread\t-\tdeclared\t-\tqemu\tarch:pending,debian:pending,ubuntu:pending,fedora:pending\t-\tnone']
@@ -682,6 +686,7 @@ exec /usr/bin/timeout "$@"
         self.assertEqual(result.returncode, 0, logs)
         self.assertEqual([item['result'] for item in evidence], ['PASS', 'SKIPPED'], logs)
 
+    @unittest.skipUnless(os.name == "posix", "requires POSIX bash and shell descriptors")
     def test_doctor_turbo_requires_real_capability_removal(self):
         rows = ['doctor-turbo\t["doctor","--turbo"]\tisolated-write\t0\tpass\t-\tcontainer\tarch:pass,debian:pass,ubuntu:pass,fedora:pass\tdoctor-capability-cleanup\ttempdir-drop']
         for defect in ('none', 'no-op', 'empty-set', 'changed-copy', 'wrong-output', 'command-failure', 'timeout'):
@@ -710,6 +715,7 @@ printf '%s\\n' 'No file capabilities remain (or none were set)' 'No permanent pr
                     self.assertIn('"original_unchanged": true', logs['doctor-turbo.stdout.log'])
                     self.assertIn('"capabilities_removed": true', logs['doctor-turbo.stdout.log'])
 
+    @unittest.skipUnless(os.name == "posix", "requires POSIX bash and shell descriptors")
     def test_run_watch_row_uses_bounded_source_edit_and_receipt(self):
         inventory = (ROOT / 'tests/cli_behavior_inventory.tsv').read_text(encoding='utf-8')
         row = next(line for line in inventory.splitlines() if line.startswith('run-watch\t'))
@@ -730,6 +736,7 @@ while :; do sleep .05; done
         self.assertEqual(result.returncode, 0, f'{result.stdout}\n{result.stderr}\n{logs}')
         self.assertEqual(evidence[0]['result'], 'PASS', logs)
 
+    @unittest.skipUnless(os.name == "posix", "requires POSIX bash")
     def test_golden_path_oracle_rejects_false_success_and_stale_state(self):
         source = (ROOT / 'scripts/qemu-inventory.sh').read_text(encoding='utf-8')
         oracle = source[source.index('check_golden_path_state() {'):
@@ -1047,6 +1054,7 @@ chmod 755 "$OMG_QEMU_TEST_TREE_BINARY"
                     self.assertEqual(evidence[0]['result'], expected, logs)
                     self.assertEqual(result.returncode, int(expected == 'FAIL'), result.stderr)
 
+    @unittest.skipUnless(os.name == "posix", "requires POSIX bash and shell descriptors")
     def test_container_shell_and_build_require_exact_fake_engine_argv(self):
         inventory = (ROOT / 'tests/cli_behavior_inventory.tsv').read_text(encoding='utf-8')
         for case, operation, correct, faults in (
@@ -1131,6 +1139,7 @@ chmod 755 "$OMG_QEMU_TEST_TREE_BINARY"
                 self.assertEqual([row['result'] for row in evidence], expected, logs)
                 self.assertEqual(result.returncode, int(expected != ['PASS', 'PASS']), result.stderr)
 
+    @unittest.skipUnless(os.name == "posix", "requires POSIX bash and shell descriptors")
     def test_workspace_list_and_remove_reject_false_green_results(self):
         inventory = (ROOT / 'tests/cli_behavior_inventory.tsv').read_text(encoding='utf-8')
         rows = [line for line in inventory.splitlines()
@@ -1170,6 +1179,7 @@ esac
                 self.assertEqual([row['result'] for row in evidence], expected, logs)
                 self.assertEqual(result.returncode, int('FAIL' in expected), result.stderr)
 
+    @unittest.skipUnless(os.name == "posix", "requires POSIX bash and shell descriptors")
     def test_container_init_requires_scaffold_and_final_secret_exclusions(self):
         inventory = (ROOT / 'tests/cli_behavior_inventory.tsv').read_text(encoding='utf-8')
         row = next(line for line in inventory.splitlines() if line.startswith('container-init\t'))
@@ -1497,6 +1507,7 @@ exit 1
         result, evidence, logs = self.run_inventory(product, [row])
         self.assertEqual(evidence[0]['result'], 'PASS', f'{result.stdout}\n{result.stderr}\n{logs}')
 
+    @unittest.skipUnless(os.name == "posix", "requires POSIX pwd module")
     def test_local_audit_fixture_uses_published_v1_chain(self):
         owner = runpy.run_path(str(ROOT / 'scripts/qemu-local-oracle.py'))
         entries = owner['audit_entries']()
@@ -2328,6 +2339,7 @@ esac
             [row], distro='fedora', native_commands=native)
         self.assertEqual(evidence[0]['result'], 'FAIL', logs)
 
+    @unittest.skipUnless(os.name == "posix", "requires POSIX bash/jq oracle")
     def test_recursive_remove_requires_the_backend_specific_refusal(self):
         for distro, explanation in (
             ('debian', 'Recursive removal is not supported by the Debian backend'),
@@ -3487,6 +3499,7 @@ esac
                                        ('post-checkout', 'POST_CHECKOUT_HOOK'),
                                        ('post-merge', 'POST_MERGE_HOOK')]}
 
+    @unittest.skipUnless(os.name == "posix", "requires POSIX bash/chmod oracle")
     def test_executable_noop_hooks_cannot_satisfy_behavior(self):
         hooks = self.generated_hooks()
         result = self.run_oracle(assertion='hooks-installed', hooks=hooks)
@@ -3535,6 +3548,7 @@ esac
                 if ignored:
                     self.assertIn('assertion failed: installed hook', logs['hooks-install-force.log'])
 
+    @unittest.skipUnless(os.name == "posix", "requires POSIX bash")
     def test_failure_diagnosis_precedes_long_product_output(self):
         source = (ROOT / 'scripts/qemu-inventory.sh').read_text(encoding='utf-8')
         begin = source.index('# BEGIN ROW LOG')
@@ -3553,6 +3567,7 @@ esac
             self.assertIn('case=fixture verdict=FAIL', log.splitlines()[0])
             self.assertEqual(log.count('product output'), 100)
 
+    @unittest.skipUnless(os.name == "posix", "requires POSIX bash and shell descriptors")
     def test_generated_man_pages_require_real_content_and_matching_count(self):
         row = next(line for line in (ROOT / 'tests/cli_behavior_inventory.tsv').read_text().splitlines()
                    if line.startswith('generate-man\t'))
@@ -3595,6 +3610,7 @@ printf 'Generated {len(pages)} man pages\\n'
         result, evidence, logs = self.run_inventory(legacy_product, [row], exact_man=True)
         self.assertEqual((result.returncode, evidence[0]['result']), (1, 'FAIL'), logs)
 
+    @unittest.skipUnless(os.name == "posix", "requires POSIX bash and shell descriptors")
     def test_absolute_path_exports_refuse_without_evidence(self):
         rows = [line for line in (ROOT / 'tests/cli_behavior_inventory.tsv').read_text().splitlines()
                 if line.startswith(('audit-export\t', 'audit-export-flags\t',
@@ -3619,6 +3635,7 @@ exit 70
                     self.assertEqual(evidence[0]['result'], expected, logs)
                     self.assertEqual(result.returncode, int(expected == 'FAIL'))
 
+    @unittest.skipUnless(os.name == "posix", "requires POSIX bash and chmod")
     def test_enterprise_export_requires_five_private_evidence_files(self):
         row = next(line for line in (ROOT / 'tests/cli_behavior_inventory.tsv').read_text().splitlines()
                    if line.startswith('enterprise-audit-export-flags\t'))
@@ -3651,6 +3668,7 @@ exit 1
                 self.assertEqual(evidence[0]['result'], expected, logs)
                 self.assertEqual(result.returncode, int(expected == 'FAIL'))
 
+    @unittest.skipUnless(os.name == "posix", "requires POSIX bash and shell descriptors")
     def test_team_compliance_refusal_never_writes_an_unevaluated_report(self):
         rows = [line for line in (ROOT / 'tests/cli_behavior_inventory.tsv').read_text().splitlines()
                 if line.startswith(('team-init\t', 'team-compliance-export\t'))]
@@ -3672,6 +3690,7 @@ exit 1
                 self.assertEqual([item['result'] for item in evidence], ['PASS', expected], logs)
                 self.assertEqual(result.returncode, int(expected == 'FAIL'))
 
+    @unittest.skipUnless(os.name == "posix", "requires POSIX bash and chmod")
     def test_audit_log_export_rejects_unfiltered_stale_or_nonprivate_records(self):
         row = next(line for line in (ROOT / 'tests/cli_behavior_inventory.tsv').read_text(encoding='utf-8').splitlines()
                    if line.startswith('audit-log-flags\t'))
@@ -3706,6 +3725,7 @@ printf 'OMG Exporting audit log to %s...\\n✓ Export successful\\n' "$8"
         result, evidence, logs = self.run_inventory('exit 0\n', [row])
         self.assertEqual((result.returncode, evidence[0]['result']), (1, 'FAIL'), logs)
 
+    @unittest.skipUnless(os.name == "posix", "requires POSIX bash and shell descriptors")
     def test_negative_workspace_rows_reject_unrelated_failures_and_state_changes(self):
         inventory = (ROOT / 'tests/cli_behavior_inventory.tsv').read_text(encoding='utf-8').splitlines()
         prereqs = [line for line in inventory if line.startswith(('workspace-init\t', 'workspace-add\t'))]
@@ -4246,6 +4266,7 @@ RUNTIME_FIXTURE_REVIEW
         self.assertEqual([row['result'] for row in evidence], ['PASS', 'FAIL'])
         self.assertIn('own stderr explanation', logs['refuse.log'])
 
+    @unittest.skipUnless(os.name == "posix", "requires POSIX bash/jq oracle")
     def test_offline_refusals_require_the_product_explanation(self):
         cases = (
             ('self-update-downgrade-refusal',
@@ -4391,12 +4412,14 @@ esac
                 cwd=root, capture_output=True, text=True, timeout=15, env=env)
             return result
 
+    @unittest.skipUnless(os.name == "posix", "requires POSIX bash/jq oracle")
     def test_exit_zero_without_help_is_not_success(self):
         result = self.run_oracle(safety='help-boundary', stdout='ok\n')
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('help', result.stderr)
         self.assertEqual(self.run_oracle(safety='help-boundary', stdout='Usage: omg search\n').returncode, 0)
 
+    @unittest.skipUnless(os.name == "posix", "requires POSIX bash/jq oracle")
     def test_package_rows_bind_native_state_to_success(self):
         for assertion in ('native-tree-installed', 'native-tree-absent'):
             self.assertEqual(self.run_oracle(assertion=assertion, tree_oracle_status=0).returncode, 0)
@@ -4430,6 +4453,7 @@ esac
                     self.assertIn('changed DNF install reasons', result.stderr)
 
 
+    @unittest.skipUnless(os.name == "posix", "requires POSIX bash/jq oracle")
     def test_release_search_accepts_native_compatible_rpm_exact_identities(self):
         configurations = (
             ('compatible archs      : x86_64_v3 x86_64_v2 x86_64 amd64 em64t athlon noarch i686 i586 i486 i386 fat\n',
@@ -4458,6 +4482,7 @@ esac
         self.assertEqual(self.run_oracle(assertion='search-official-tree-output',
             stdout='  tree 2.2.1-4.fc44  Official\n', distro='fedora', rpm_showrc=showrc).returncode, 0)
 
+    @unittest.skipUnless(os.name == "posix", "requires POSIX bash/jq oracle")
     def test_release_search_rejects_unqualified_metadata_and_false_exact_names(self):
         showrc = 'compatible archs      : x86_64 noarch i686\n'
         invalid = (
@@ -4495,6 +4520,7 @@ esac
                     self.assertEqual(result.returncode == 0, accepted, result.stderr)
 
 
+    @unittest.skipUnless(os.name == "posix", "requires POSIX bash/jq oracle")
     def test_release_search_fedora_metadata_is_bounded_and_required(self):
         output = '  tree 2.2.1-4.fc44  Official\n'
         showrc = 'compatible archs : x86_64 noarch i686\n'
@@ -4537,6 +4563,7 @@ printf '  tree.x86_64 2.2.1-4.fc44  Official\n  tree.i686 2.2.1-4.fc44  Official
         self.assertEqual([row['result'] for row in evidence], ['PASS', 'SKIPPED'], logs)
         self.assertEqual([row['exit_code'] for row in evidence], [0, -1], logs)
 
+    @unittest.skipUnless(os.name == "posix", "requires POSIX bash/jq oracle")
     def test_release_search_requires_an_exact_ranked_official_result(self):
         valid = '  | Search\n    tree\n  tree 2.1.3  Official\n  tree-sitter 1.0  Official\n'
         self.assertEqual(self.run_oracle(assertion='search-official-tree-output', stdout=valid).returncode, 0)
@@ -4652,6 +4679,7 @@ printf '  tree.x86_64 2.2.1-4.fc44  Official\n  tree.i686 2.2.1-4.fc44  Official
                         cwd=root, env=env, capture_output=True, text=True, timeout=10)
                     self.assertEqual(result.returncode == 0, accepted, result.stderr)
 
+    @unittest.skipUnless(os.name == "posix", "requires POSIX bash/jq oracle")
     def test_offline_sbom_requires_advisory_source_failure(self):
         prefix = 'Error: Failed to generate system SBOM: Failed to generate a complete security SBOM: '
         for message in ('Failed to query native security advisories', 'Failed to scan package pkg for vulnerabilities: Failed to query the OSV vulnerability database'):
@@ -4660,10 +4688,12 @@ printf '  tree.x86_64 2.2.1-4.fc44  Official\n  tree.i686 2.2.1-4.fc44  Official
             self.assertNotEqual(self.run_oracle(assertion='sbom-source-failure', code=1, stderr=prefix + message).returncode, 0)
         self.assertNotEqual(self.run_oracle(assertion='sbom-source-failure', code=0).returncode, 0)
 
+    @unittest.skipUnless(os.name == "posix", "requires POSIX bash/jq oracle")
     def test_expected_refusal_requires_its_own_diagnostic(self):
         self.assertNotEqual(self.run_oracle(code=1, stderr=' \n\t').returncode, 0)
         self.assertEqual(self.run_oracle(code=1, stderr='unknown runtime\n').returncode, 0)
 
+    @unittest.skipUnless(os.name == "posix", "requires POSIX bash/jq oracle")
     def test_offline_audit_requires_source_failure_without_false_clean_output(self):
         diagnostics = [
             'Error: Failed to scan package pkg for vulnerabilities: Failed to query the OSV vulnerability database\n',
@@ -4676,6 +4706,7 @@ printf '  tree.x86_64 2.2.1-4.fc44  Official\n  tree.i686 2.2.1-4.fc44  Official
         for diagnostic in ['unknown runtime', 'Daemon not running', 'Error: OSV has no configured ecosystem for the running package backend']:
             self.assertNotEqual(self.run_oracle(assertion='audit-source-failure', code=1, stderr=diagnostic).returncode, 0)
 
+    @unittest.skipUnless(os.name == "posix", "requires POSIX bash/jq oracle")
     def test_auto_fix_refusal_matches_backend_before_scanning(self):
         source_error = 'Error: Failed to query native security advisories\n'
         unsupported = 'Error: Vulnerability auto-fix is not available without the Arch backend; upgrade the affected packages manually\n'
@@ -4688,6 +4719,7 @@ printf '  tree.x86_64 2.2.1-4.fc44  Official\n  tree.i686 2.2.1-4.fc44  Official
                 self.assertNotEqual(self.run_oracle(assertion='audit-fix-refusal', code=1, stderr=source_error, distro=distro).returncode, 0)
                 self.assertNotEqual(self.run_oracle(assertion='audit-fix-refusal', code=1, stderr=unsupported, stdout='Scanning for fixable vulnerabilities\n', distro=distro).returncode, 0)
 
+    @unittest.skipUnless(os.name == "posix", "requires POSIX bash/jq oracle")
     def test_panic_cannot_hide_behind_success_or_expected_failure(self):
         for code in (0, 1):
             for output in ('stdout', 'stderr'):
@@ -4695,17 +4727,20 @@ printf '  tree.x86_64 2.2.1-4.fc44  Official\n  tree.i686 2.2.1-4.fc44  Official
                     result = self.run_oracle(code=code, **{output: 'thread main panicked at bug.rs:1\n'})
                     self.assertNotEqual(result.returncode, 0)
 
+    @unittest.skipUnless(os.name == "posix", "requires POSIX bash/jq oracle")
     def test_artifact_requires_one_valid_json_document(self):
         for content in (None, '', 'not JSON', '{}\n{}'):
             with self.subTest(content=content):
                 self.assertNotEqual(self.run_oracle(assertion='artifact:manifest.json', artifact=content).returncode, 0)
         self.assertEqual(self.run_oracle(assertion='artifact:manifest.json', artifact='{"packages":[]}').returncode, 0)
 
+    @unittest.skipUnless(os.name == "posix", "requires POSIX bash/jq oracle")
     def test_json_stdout_rejects_noise_and_multiple_documents(self):
         for content in ('', 'ok', '{}\n{}', 'notice\n{}'):
             self.assertNotEqual(self.run_oracle(assertion='json-stdout', stdout=content).returncode, 0)
         self.assertEqual(self.run_oracle(assertion='json-stdout', stdout='{"packages":[]}').returncode, 0)
 
+    @unittest.skipUnless(os.name == "posix", "requires POSIX bash/jq oracle")
     def test_official_search_limit_checks_actual_results(self):
         valid = ('\n  | Search\n    git-\n'
                  '  git-absorb 0.9.0-2  Official\n'
@@ -4759,6 +4794,7 @@ printf '  tree.x86_64 2.2.1-4.fc44  Official\n  tree.i686 2.2.1-4.fc44  Official
                 if expected == 'FAIL':
                     self.assertIn('three results and a positive remainder', logs['search-flags.log'])
 
+    @unittest.skipUnless(os.name == "posix", "requires POSIX bash/jq oracle")
     def test_workspace_filter_requires_selected_task_once_and_excludes_other_task(self):
         for output in ('', 'nested-smoke-task-ok\n',
                        'smoke-task-ok\nsmoke-task-ok\n',
@@ -4767,6 +4803,7 @@ printf '  tree.x86_64 2.2.1-4.fc44  Official\n  tree.i686 2.2.1-4.fc44  Official
                 self.assertNotEqual(self.run_oracle(assertion='workspace-filtered-output', stdout=output).returncode, 0)
         self.assertEqual(self.run_oracle(assertion='workspace-filtered-output', stdout='smoke-task-ok\n').returncode, 0)
 
+    @unittest.skipUnless(os.name == "posix", "requires POSIX bash/chmod oracle")
     def test_hook_state_rejects_missing_invalid_or_leftover_hooks(self):
         hooks = self.generated_hooks()
         self.assertNotEqual(self.run_oracle(assertion='hooks-installed', hooks={}).returncode, 0)
@@ -4783,6 +4820,7 @@ printf '  tree.x86_64 2.2.1-4.fc44  Official\n  tree.i686 2.2.1-4.fc44  Official
                  for name, label in [('pre-commit', 'Pre-commit'), ('post-checkout', 'Post-checkout'), ('post-merge', 'Post-merge')]}
         self.assertNotEqual(self.run_oracle(assertion='hooks-installed', hooks=hooks).returncode, 0)
 
+    @unittest.skipUnless(os.name == "posix", "requires POSIX bash/jq oracle")
     def test_workspace_all_requires_both_tasks_once_without_order_assumption(self):
         for output in ('', 'smoke-task-ok\n', 'nested-smoke-task-ok\n',
                        'smoke-task-ok\nnested-smoke-task-ok\nsmoke-task-ok\n'):
@@ -4853,6 +4891,7 @@ printf '  tree.x86_64 2.2.1-4.fc44  Official\n  tree.i686 2.2.1-4.fc44  Official
                 self.assertEqual(logs, {})
                 self.assertIn('invalid inventory configuration', result.stderr)
 
+    @unittest.skipUnless(os.name == "posix", "requires POSIX bash/jq oracle")
     def test_installer_digest_oracle_refuses_missing_scaffold_baseline(self):
         result = self.run_oracle(
             safety='controlled-error', assertion='container-installer-digest-refusal',

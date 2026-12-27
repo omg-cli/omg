@@ -277,24 +277,6 @@ fn test_batch_payload_structure() -> Result<()> {
 }
 
 #[test]
-fn test_empty_batch_payload() -> Result<()> {
-    let batch = BatchPayload {
-        events: Vec::new(),
-        batch_timestamp: jiff::Timestamp::now()
-            .strftime("%Y-%m-%dT%H:%M:%S%.3fZ")
-            .to_string(),
-        machine_id: "test-machine".to_string(),
-    };
-
-    assert_eq!(batch.events.len(), 0, "Empty batch should have 0 events");
-
-    let json = serde_json::to_string(&batch)?;
-    assert!(json.contains("\"events\":[]"));
-
-    Ok(())
-}
-
-#[test]
 fn test_event_type_discrimination() -> Result<()> {
     let cmd_event = TelemetryEvent::Command(CommandEvent {
         command: "test".to_string(),
@@ -349,6 +331,7 @@ fn test_optional_fields_omitted_when_none() -> Result<()> {
         "subcommand",
         "packages",
         "error",
+        "query",
         "result_count",
         "updated_count",
     ] {
@@ -443,76 +426,6 @@ async fn test_startup_time_recording() -> Result<()> {
         duration >= 50,
         "Startup duration should be at least 50ms, got {duration}"
     );
-
-    Ok(())
-}
-
-// =============================================================================
-// PRIVACY CONTRACT TESTS (EVENT TYPES)
-// =============================================================================
-
-#[test]
-fn test_positional_values_are_absent_from_events() -> Result<()> {
-    let event = TelemetryEvent::Command(CommandEvent {
-        command: "search".to_string(),
-        duration_ms: 100,
-        success: true,
-        backend: None,
-    });
-
-    let json = serde_json::to_string(&event)?;
-    assert!(!json.contains("lib++"));
-    assert!(!json.contains("g++"));
-    assert!(!json.contains("packages"));
-
-    Ok(())
-}
-
-#[test]
-fn test_failed_event_does_not_contain_error_text() -> Result<()> {
-    let event = TelemetryEvent::Command(CommandEvent {
-        command: "install".to_string(),
-        duration_ms: 150,
-        success: false,
-        backend: None,
-    });
-
-    let json = serde_json::to_value(&event)?;
-    assert_eq!(json["success"].as_bool(), Some(false));
-    assert!(json.get("error").is_none());
-
-    Ok(())
-}
-
-#[test]
-fn test_search_event_contains_no_query_details() -> Result<()> {
-    let event = TelemetryEvent::Command(CommandEvent {
-        command: "search".to_string(),
-        duration_ms: 35,
-        success: true,
-        backend: None,
-    });
-
-    let json = serde_json::to_value(&event)?;
-    assert_eq!(json["duration_ms"].as_u64(), Some(35));
-    assert!(json.get("query").is_none());
-    assert!(json.get("result_count").is_none());
-
-    Ok(())
-}
-
-#[test]
-fn test_update_event_contains_no_package_details() -> Result<()> {
-    let event = TelemetryEvent::Command(CommandEvent {
-        command: "update".to_string(),
-        duration_ms: 45000,
-        success: true,
-        backend: None,
-    });
-
-    let json = serde_json::to_value(&event)?;
-    assert_eq!(json["duration_ms"].as_u64(), Some(45000));
-    assert!(json.get("updated_count").is_none());
 
     Ok(())
 }

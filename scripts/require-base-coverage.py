@@ -17,19 +17,75 @@ import zipfile
 REPOSITORY = "omg-cli/omg"
 WORKFLOW = ".github/workflows/coverage.yml"
 MAX_REPORT = 128 * 1024 * 1024
+API_MAX_ATTEMPTS = 4
+TRANSIENT_API_ERROR_RE = re.compile(
+    r"(?:HTTP\s+(?:429|500|502|503|504)\b"
+    r"|bad gateway|service unavailable|gateway timeout|internal server error"
+    r"|too many requests|secondary rate limit"
+    r"|connection reset|connection timed out|tls handshake timeout"
+    r"|unexpected eof|i/o timeout|temporary failure)",
+    re.IGNORECASE,
+)
 
 
-def api(endpoint, *, binary=False, timeout=None):
+def _decode_stderr(value):
+    if value is None:
+        return ""
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")
+    return str(value)
+
+
+def _is_transient_api_error(stderr_text):
+    return bool(TRANSIENT_API_ERROR_RE.search(stderr_text))
+
+
+def api(endpoint, *, binary=False, timeout=None, max_attempts=API_MAX_ATTEMPTS):
+    if max_attempts < 1:
+        raise ValueError("max_attempts must be at least 1")
     if timeout is None:
         timeout = 180 if binary else 60
     limit = MAX_REPORT if binary else 1024 * 1024
-    with tempfile.TemporaryFile() as output:
-        subprocess.run(["gh", "api", endpoint], check=True, stdout=output, timeout=timeout)
-        if output.tell() > limit:
-            raise ValueError("Coverage GitHub response exceeds limit")
-        output.seek(0)
-        content = output.read(limit + 1)
-    return content if binary else json.loads(content)
+    deadline = time.monotonic() + timeout
+    for attempt in range(1, max_attempts + 1):
+        call_timeout = timeout if attempt == 1 else deadline - time.monotonic()
+        if call_timeout <= 0:
+            raise TimeoutError(f"Coverage GitHub API request exceeded timeout: {endpoint}")
+        with tempfile.TemporaryFile() as output:
+            try:
+                subprocess.run(
+                    ["gh", "api", endpoint],
+                    check=True,
+                    stdout=output,
+                    stderr=subprocess.PIPE,
+                    timeout=call_timeout,
+                )
+            except subprocess.CalledProcessError as error:
+                stderr_text = _decode_stderr(error.stderr)
+                delay = min(2 ** (attempt - 1), 8)
+                remaining = deadline - time.monotonic()
+                if (
+                    attempt < max_attempts
+                    and _is_transient_api_error(stderr_text)
+                    and remaining > delay
+                ):
+                    print(
+                        f"Transient GitHub API error for {endpoint} "
+                        f"(attempt {attempt}/{max_attempts}); retrying in {delay}s",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    time.sleep(delay)
+                    continue
+                if stderr_text:
+                    print(stderr_text, end="" if stderr_text.endswith("\n") else "\n",
+                          file=sys.stderr, flush=True)
+                raise
+            if output.tell() > limit:
+                raise ValueError("Coverage GitHub response exceeds limit")
+            output.seek(0)
+            content = output.read(limit + 1)
+        return content if binary else json.loads(content)
 
 
 def sha(value):

@@ -58,7 +58,7 @@ const UPGRADE_NEW_VER: &str = "2.0.1-1";
 const DEP_ORPHAN_VER: &str = "1.0.0-1";
 
 struct Fixture {
-    harness: AlpmHarness,
+    _harness: AlpmHarness,
     root: PathBuf,
     conf: PathBuf,
     cache: PathBuf,
@@ -114,8 +114,12 @@ fn build_fixture() -> Fixture {
         "1",
     );
 
+    harness
+        .alpm()
+        .expect("isolated ALPM harness must open with libalpm");
+
     Fixture {
-        harness,
+        _harness: harness,
         cache: root.join("omg-cache"),
         conf,
         root,
@@ -172,11 +176,6 @@ fn with_pm<T>(f: impl FnOnce(ArchPackageManager) -> T) -> T {
     with_fixture_env(|| f(ArchPackageManager::new()))
 }
 
-/// Skip cleanly when libalpm cannot open the otherwise hermetic fixture.
-fn alpm_live() -> bool {
-    fixture().harness.alpm().is_ok()
-}
-
 fn find<'a>(packages: &'a [Package], name: &str) -> &'a Package {
     packages
         .iter()
@@ -191,20 +190,12 @@ fn find<'a>(packages: &'a [Package], name: &str) -> &'a Package {
 #[test]
 #[serial]
 fn manager_name_is_pacman() {
-    if !alpm_live() {
-        common::report_skip("live ALPM database required");
-        return;
-    }
     assert_eq!(with_pm(|pm| pm.name()), "pacman");
 }
 
 #[test]
 #[serial]
 fn search_finds_uninstalled_package_with_exact_fields() {
-    if !alpm_live() {
-        common::report_skip("live ALPM database required");
-        return;
-    }
     let results = with_pm(|pm| block_on(pm.search(SYNC_ONLY))).unwrap();
 
     assert_eq!(
@@ -226,10 +217,6 @@ fn search_finds_uninstalled_package_with_exact_fields() {
 #[test]
 #[serial]
 fn search_marks_locally_installed_packages() {
-    if !alpm_live() {
-        common::report_skip("live ALPM database required");
-        return;
-    }
     let results = with_pm(|pm| block_on(pm.search(EXPLICIT))).unwrap();
 
     assert_eq!(
@@ -248,10 +235,6 @@ fn search_marks_locally_installed_packages() {
 #[test]
 #[serial]
 fn search_matches_descriptions_case_insensitively() {
-    if !alpm_live() {
-        common::report_skip("live ALPM database required");
-        return;
-    }
     // 'ZEBRA DAEMON' appears only in SYNC_ONLY's description, in mixed case here.
     let results = with_pm(|pm| block_on(pm.search("ZEBRA DAEMON"))).unwrap();
 
@@ -266,10 +249,6 @@ fn search_matches_descriptions_case_insensitively() {
 #[test]
 #[serial]
 fn search_prefix_returns_exactly_the_seeded_set() {
-    if !alpm_live() {
-        common::report_skip("live ALPM database required");
-        return;
-    }
     let results = with_pm(|pm| block_on(pm.search("cov16"))).unwrap();
 
     let mut names: Vec<&str> = results.iter().map(|p| p.name.as_str()).collect();
@@ -296,10 +275,6 @@ fn search_prefix_returns_exactly_the_seeded_set() {
 #[test]
 #[serial]
 fn search_without_matches_returns_empty_vec() {
-    if !alpm_live() {
-        common::report_skip("live ALPM database required");
-        return;
-    }
     let results = with_pm(|pm| block_on(pm.search("zzqq-no-such-package-ever"))).unwrap();
     assert!(
         results.is_empty(),
@@ -310,10 +285,6 @@ fn search_without_matches_returns_empty_vec() {
 #[test]
 #[serial]
 fn info_local_package_returns_exact_details() {
-    if !alpm_live() {
-        common::report_skip("live ALPM database required");
-        return;
-    }
     let info = with_pm(|pm| block_on(pm.info(EXPLICIT)))
         .unwrap()
         .expect("info on a locally installed package must return Some");
@@ -331,10 +302,6 @@ fn info_local_package_returns_exact_details() {
 #[test]
 #[serial]
 fn info_falls_back_to_sync_db_for_uninstalled_packages() {
-    if !alpm_live() {
-        common::report_skip("live ALPM database required");
-        return;
-    }
     let info = with_pm(|pm| block_on(pm.info(SYNC_ONLY)))
         .unwrap()
         .expect("info on a sync-only package must return Some");
@@ -349,10 +316,6 @@ fn info_falls_back_to_sync_db_for_uninstalled_packages() {
 #[test]
 #[serial]
 fn info_unknown_package_is_ok_none() {
-    if !alpm_live() {
-        common::report_skip("live ALPM database required");
-        return;
-    }
     let info = with_pm(|pm| block_on(pm.info("cov16-does-not-exist"))).unwrap();
     assert!(
         info.is_none(),
@@ -363,10 +326,6 @@ fn info_unknown_package_is_ok_none() {
 #[test]
 #[serial]
 fn info_rejects_shell_metachar_names_with_named_error() {
-    if !alpm_live() {
-        common::report_skip("live ALPM database required");
-        return;
-    }
     let err = with_pm(|pm| block_on(pm.info("pkg; rm -rf /")))
         .expect_err("info must reject injection-style names");
     let msg = format!("{err:#}");
@@ -379,10 +338,6 @@ fn info_rejects_shell_metachar_names_with_named_error() {
 #[test]
 #[serial]
 fn list_installed_returns_exactly_the_local_seeds() {
-    if !alpm_live() {
-        common::report_skip("live ALPM database required");
-        return;
-    }
     let installed = with_pm(|pm| block_on(pm.list_installed())).unwrap();
 
     assert_eq!(
@@ -408,10 +363,6 @@ fn list_installed_returns_exactly_the_local_seeds() {
 #[test]
 #[serial]
 fn list_explicit_excludes_dependency_reason_packages() {
-    if !alpm_live() {
-        common::report_skip("live ALPM database required");
-        return;
-    }
     let mut explicit = with_pm(|pm| block_on(pm.list_explicit())).unwrap();
     explicit.sort();
 
@@ -426,10 +377,6 @@ fn list_explicit_excludes_dependency_reason_packages() {
 #[test]
 #[serial]
 fn is_installed_reflects_local_db_state() {
-    if !alpm_live() {
-        common::report_skip("live ALPM database required");
-        return;
-    }
     let yes = with_pm(|pm| block_on(pm.is_installed(EXPLICIT))).unwrap();
     let sync_only = with_pm(|pm| block_on(pm.is_installed(SYNC_ONLY))).unwrap();
     let missing = with_pm(|pm| block_on(pm.is_installed("cov16-not-there"))).unwrap();
@@ -442,10 +389,6 @@ fn is_installed_reflects_local_db_state() {
 #[test]
 #[serial]
 fn get_status_fast_counts_match_seeded_database() {
-    if !alpm_live() {
-        common::report_skip("live ALPM database required");
-        return;
-    }
     let (total, explicit, orphans, updates) = with_pm(|pm| block_on(pm.get_status(true))).unwrap();
 
     assert_eq!(total, 3, "total installed count");
@@ -457,10 +400,6 @@ fn get_status_fast_counts_match_seeded_database() {
 #[test]
 #[serial]
 fn list_updates_reports_the_exact_pending_update() {
-    if !alpm_live() {
-        common::report_skip("live ALPM database required");
-        return;
-    }
     let updates = with_pm(|pm| block_on(pm.list_updates())).unwrap();
 
     assert_eq!(
@@ -478,10 +417,6 @@ fn list_updates_reports_the_exact_pending_update() {
 #[test]
 #[serial]
 fn install_and_remove_of_empty_input_are_successful_noops() {
-    if !alpm_live() {
-        common::report_skip("live ALPM database required");
-        return;
-    }
     // TestProject only owns isolated OMG_DATA/CONFIG temp dirs here; the
     // no-op calls never spawn a privileged child, so no pacman state matters.
     let project = TestProject::new();
@@ -511,10 +446,6 @@ fn install_and_remove_of_empty_input_are_successful_noops() {
 #[test]
 #[serial]
 fn install_rejects_invalid_name_before_any_privileged_operation() {
-    if !alpm_live() {
-        common::report_skip("live ALPM database required");
-        return;
-    }
     let err = with_pm(|pm| block_on(pm.install(&["pkg; rm -rf /".to_string()])))
         .expect_err("install must reject shell-metachar package names");
     let msg = format!("{err:#}");
@@ -527,10 +458,6 @@ fn install_rejects_invalid_name_before_any_privileged_operation() {
 #[test]
 #[serial]
 fn remove_rejects_option_injection_names_with_named_error() {
-    if !alpm_live() {
-        common::report_skip("live ALPM database required");
-        return;
-    }
     let err = with_pm(|pm| block_on(pm.remove(&["-evil-flag".to_string()])))
         .expect_err("remove must reject names starting with '-'");
     let msg = format!("{err:#}");
