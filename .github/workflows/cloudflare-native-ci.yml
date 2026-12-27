@@ -1,20 +1,6 @@
 name: Cloudflare native CI
 
 on:
-  push:
-    branches: [ci/plain-cloudflare]
-    paths:
-      - services/ci/**
-      - .github/workflows/cloudflare-native-ci.yml
-      - scripts/build-comparison.py
-      - scripts/test-debian-daemon-catalog.py
-      - Cargo.toml
-      - Cargo.lock
-      - rust-toolchain.toml
-      - build.rs
-      - .cargo/config.toml
-      - src/**
-      - vendor/**
   workflow_dispatch:
 
 concurrency:
@@ -28,8 +14,8 @@ jobs:
   native:
     if: >-
       github.repository == 'omg-cli/omg' &&
-      (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/ci/plain-cloudflare') &&
-      (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+      github.ref == 'refs/heads/main' &&
+      github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     environment: production
     timeout-minutes: 75

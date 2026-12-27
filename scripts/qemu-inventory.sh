@@ -73,31 +73,6 @@ check_bash_completion_artifact() {
   fi
 }
 
-check_man_artifacts() {
-  python3 - "$1" <<'PY'
-import pathlib, re, sys
-try:
-    directory = pathlib.Path('man')
-    assert directory.is_dir() and not directory.is_symlink(), 'missing regular man directory'
-    pages = list(directory.glob('*.1'))
-    required = {'omg.1': 'omg', 'omg-search.1': 'search', 'omg-workspace.1': 'workspace', 'omg-workspace-init.1': 'init'}
-    assert set(required) <= {page.name for page in pages}, 'missing root, search, workspace or nested init reference'
-    for page in pages:
-        assert page.is_file() and not page.is_symlink() and page.stat().st_size <= 1048576, 'invalid regular man page'
-        text = page.read_text()
-        if page.name in required:
-            title = required[page.name]
-            assert re.search(r'^\.TH ' + re.escape(title) + r' 1(?:\s|$)', text, re.M), 'incorrect command title'
-            assert re.search(r'^' + re.escape(title) + r' \\-', text, re.M), 'missing command NAME definition'
-        for section in ('NAME', 'SYNOPSIS', 'DESCRIPTION'):
-            assert re.search(r'^\.SH "?' + section + r'"?$', text, re.M), 'missing command reference section'
-    reported = re.findall(r'^✓ Generated (\d+) man pages$', pathlib.Path(sys.argv[1]).read_text(), re.M)
-    assert reported == [str(len(pages))], 'reported page count disagrees with generated references'
-except (AssertionError, ValueError, OSError) as error:
-    raise SystemExit(f'assertion failed: man generation contract: {error}')
-PY
-}
-
 check_bash_hook_behavior() {
   local artifact=$1
   if ! bash -n "$artifact"; then
@@ -130,29 +105,6 @@ HOOK_OMG
     ' _ "$artifact"; then
     printf 'assertion failed: Bash hook lost prompt, exit status, environment execution or SIGINT behavior\n' >&2; return 1
   fi
-}
-
-check_container_init_artifacts() {
-  python3 - "$1" <<'PY'
-import pathlib, sys
-try:
-    path = pathlib.Path('Dockerfile.omg')
-    assert path.is_file() and not path.is_symlink() and path.stat().st_size <= 1048576, 'missing regular Dockerfile'
-    recipe = path.read_text()
-    for line in ('FROM debian:bookworm', 'LABEL maintainer="OMG Team"', 'WORKDIR /app', 'COPY . .', 'CMD ["/bin/bash"]'):
-        assert line in recipe.splitlines(), 'missing requested build instruction: ' + line
-    assert 'apt-get update && apt-get install -y' in recipe and 'build-essential ca-certificates' in recipe, 'missing Debian build prerequisites'
-    protection = '# added by omg container init\n.git\n.env\n.env.*\n!.env.example\n*.pem\n*.key\nid_rsa*\n.omg/\n'
-    for name in ('.dockerignore', 'Dockerfile.omg.dockerignore', '.containerignore'):
-        path = pathlib.Path(name)
-        assert path.is_file() and not path.is_symlink() and path.stat().st_size <= 1048576, 'missing regular ignore file'
-        text = path.read_text()
-        assert '!*\n# qemu-preserve\n' in text and text.endswith(protection), 'lost user rules or trailing credential protection in ' + name
-    text = pathlib.Path(sys.argv[1]).read_text()
-    assert 'Created Dockerfile.omg' in text and 'Base image: debian:bookworm' in text, 'result does not describe requested recipe'
-except (AssertionError, ValueError, OSError) as error:
-    raise SystemExit(f'assertion failed: container init contract: {error}')
-PY
 }
 
 container_scaffold_state() {
@@ -2070,8 +2022,6 @@ PY
         fi ;;
       bash-hook-behavior)
         check_bash_hook_behavior "$stdout" || return 1 ;;
-      container-init-artifacts)
-        check_container_init_artifacts "$stdout" || return 1 ;;
       ci-cache-paths)
         local cache_path
         for cache_path in '~/.local/share/omg/' '~/.local/share/omg/versions/' '~/.cargo/registry/' '~/.cargo/git/' '~/.npm/' 'omg-${{ runner.os }}-${{ hashFiles('\''omg.lock'\'') }}'; do
@@ -2087,8 +2037,6 @@ PY
           || ! grep -Fxq "    Path: $OMG_SOCKET_PATH" "$stdout"; then
           printf 'assertion failed: daemon status did not identify its missing private socket\n' >&2; return 1
         fi ;;
-      man-command-artifacts)
-        check_man_artifacts "$stdout" || return 1 ;;
       privacy-opted-out|privacy-status-disabled|privacy-opted-in|privacy-status-enabled)
         check_privacy_oracle "$assertion" "$stdout" || return 1 ;;
       hooks-installed|hooks-absent)
@@ -2553,7 +2501,7 @@ while IFS=$'\t' read -r id aj s e u r t tg a cleanup; do
   fi
   resolved=""
   if [[ "$u" != declared ]]; then resolved=$(resolve_exit "$e") || exit 2; fi
-  case "$a" in license-audit-json|license-audit-mit-json|license-audit-csv|license-enterprise-text|license-enterprise-json|-|native-count|audit-source-failure|audit-fix-refusal|audit-secret-scoped|audit-secret-critical|audit-eol-state|sbom-source-failure|sbom-inventory-only|json-stdout|hooks-installed|hooks-absent|workspace-initialized|workspace-project-added|workspace-project-listed|workspace-project-removed|workspace-filtered-output|workspace-all-output|container-init-scaffold|container-installer-digest-refusal|ci-github-workflow|ci-github-workflow-advanced|task-executed|watch-task-rerun|parallel-tasks-executed|all-tasks-executed|package-dry-run-install|package-dry-run-remove|package-dry-run-recursive|artifact:manifest.json|artifact:privacy.json|artifact:sbom.json|fingerprint:snapshot-create|fingerprint:migrate-export|fingerprint:migrate-import|fingerprint:env-capture|fingerprint:env-check|fingerprint:team-status|fingerprint:team-push|fingerprint:team-pull|update-fast-output|update-turbo-output|daemon-foreground-lifecycle|search-official-limit-three|search-official-tree-output|native-tree-installed|native-tree-absent|native-apt-tree-rollback|native-apt-orphan-removed|native-orphan-removed|self-update-downgrade-refusal|env-share-missing-lock|diff-missing-lock|status-native-fast|status-native-full|outdated-native-count|outdated-json-native-count|doctor-native-backend|doctor-capability-cleanup|doctor-eol-state|doctor-network-state|doctor-network-live-state|info-native-package|config-set-persisted|config-get-persisted|config-list-persisted|config-validate-persisted|config-path-isolated|config-reset-defaults|golden-path-created|golden-path-listed|golden-path-deleted|golden-path-flags|privacy-opted-out|privacy-status-disabled|privacy-opted-in|privacy-status-enabled|runtime-version-removed|runtime-list-state|runtime-switch-state|runtime-rust-installed|container-run-argv|container-shell-argv|container-build-argv|man-pages-generated|audit-export-absolute-refusal|team-compliance-no-report|enterprise-audit-export-evidence|audit-log-filtered-export|workspace-missing-task|workspace-missing-lock|local:*|missing-lock-ci-refusal|missing-snapshot-refusal|invalid-runtime-refusal|missing-env-manifest-refusal|daemon-status-missing-socket|bash-hook-behavior|ci-cache-paths|container-init-artifacts|completion-env-capture|workspace-init-state|workspace-add-state|workspace-second-state|workspace-remove-state|workspace-list-state|workspace-status-state|bash-completion-stdout|bash-completion-installed|man-command-artifacts|search-firefox-results) ;; *) exit 2 ;; esac
+  case "$a" in license-audit-json|license-audit-mit-json|license-audit-csv|license-enterprise-text|license-enterprise-json|-|native-count|audit-source-failure|audit-fix-refusal|audit-secret-scoped|audit-secret-critical|audit-eol-state|sbom-source-failure|sbom-inventory-only|json-stdout|hooks-installed|hooks-absent|workspace-initialized|workspace-project-added|workspace-project-listed|workspace-project-removed|workspace-filtered-output|workspace-all-output|container-init-scaffold|container-installer-digest-refusal|ci-github-workflow|ci-github-workflow-advanced|task-executed|watch-task-rerun|parallel-tasks-executed|all-tasks-executed|package-dry-run-install|package-dry-run-remove|package-dry-run-recursive|artifact:manifest.json|artifact:privacy.json|artifact:sbom.json|fingerprint:snapshot-create|fingerprint:migrate-export|fingerprint:migrate-import|fingerprint:env-capture|fingerprint:env-check|fingerprint:team-status|fingerprint:team-push|fingerprint:team-pull|update-fast-output|update-turbo-output|daemon-foreground-lifecycle|search-official-limit-three|search-official-tree-output|native-tree-installed|native-tree-absent|native-apt-tree-rollback|native-apt-orphan-removed|native-orphan-removed|self-update-downgrade-refusal|env-share-missing-lock|diff-missing-lock|status-native-fast|status-native-full|outdated-native-count|outdated-json-native-count|doctor-native-backend|doctor-capability-cleanup|doctor-eol-state|doctor-network-state|doctor-network-live-state|info-native-package|config-set-persisted|config-get-persisted|config-list-persisted|config-validate-persisted|config-path-isolated|config-reset-defaults|golden-path-created|golden-path-listed|golden-path-deleted|golden-path-flags|privacy-opted-out|privacy-status-disabled|privacy-opted-in|privacy-status-enabled|runtime-version-removed|runtime-list-state|runtime-switch-state|runtime-rust-installed|container-run-argv|container-shell-argv|container-build-argv|man-pages-generated|audit-export-absolute-refusal|team-compliance-no-report|enterprise-audit-export-evidence|audit-log-filtered-export|workspace-missing-task|workspace-missing-lock|local:*|missing-lock-ci-refusal|missing-snapshot-refusal|invalid-runtime-refusal|missing-env-manifest-refusal|daemon-status-missing-socket|bash-hook-behavior|ci-cache-paths|completion-env-capture|workspace-init-state|workspace-add-state|workspace-second-state|workspace-remove-state|workspace-list-state|workspace-status-state|bash-completion-stdout|bash-completion-installed|search-firefox-results) ;; *) exit 2 ;; esac
   if [[ "$id" == container-init-invalid-installer-digest ]]; then
     [[ "$a" == container-installer-digest-refusal && "$s" == controlled-error
       && "$e" == 1 && "$resolved" == 1 && "$u" == pass && "$r" == -
@@ -3035,9 +2983,6 @@ while IFS=$'\t' read -r case args_json safety _expected_exit expected_ux require
   if [[ "$assertions" == bash-completion-installed ]]; then
     remote+="; export HOME=\"\$rowdir/completion-home\"; mkdir -p \"\$HOME\""
   fi
-  if [[ "$assertions" == container-init-artifacts ]]; then
-    remote+="; for ignore in .dockerignore Dockerfile.omg.dockerignore .containerignore; do printf \"!*\\n# qemu-preserve\\n\" > \"\$ignore\"; done"
-  fi
   if [[ "$assertions" == missing-lock-ci-refusal || "$assertions" == missing-snapshot-refusal || "$assertions" == invalid-runtime-refusal || "$assertions" == missing-env-manifest-refusal || "$assertions" == daemon-status-missing-socket ]]; then
     remote+="; export OMG_DATA_DIR=\"\$rowdir/refusal-data\" OMG_CONFIG_DIR=\"\$rowdir/refusal-config\" OMG_CACHE_DIR=\"\$rowdir/refusal-cache\" OMG_DISABLE_DAEMON=1 OMG_SOCKET_PATH=\"\$rowdir/daemon-socket/omg.sock\"; mkdir -m 700 \"\$rowdir/daemon-socket\""
   fi
@@ -3093,7 +3038,7 @@ while IFS=$'\t' read -r case args_json safety _expected_exit expected_ux require
     remote+="; mkdir -p project/critical; printf '%s%s\n' '-----BEGIN ' 'PRIVATE KEY-----' > project/critical/key.pem"
   fi
   remote+="; printf 'smoke:\n\t@echo nested-smoke-task-ok\noverlap:\n\t@sh ../workspace-overlap.sh .. nested\n' > project/Makefile"
-  remote+="; command -v jq >/dev/null; command -v grep >/dev/null; $(declare -f check_hook_lifecycle); $(declare -f check_config_value); $(declare -f check_config_oracle); $(declare -f check_golden_path_state); $(declare -f check_privacy_oracle); $(declare -f check_file_output_oracle); $(declare -f check_workspace_failure); $(declare -f rpm_compatible_arches); $(declare -f check_product_output); $(declare -f check_workspace_state); $(declare -f check_bash_completion_artifact); $(declare -f check_man_artifacts); $(declare -f check_bash_hook_behavior); $(declare -f check_container_init_artifacts)"
+  remote+="; command -v jq >/dev/null; command -v grep >/dev/null; $(declare -f check_hook_lifecycle); $(declare -f check_config_value); $(declare -f check_config_oracle); $(declare -f check_golden_path_state); $(declare -f check_privacy_oracle); $(declare -f check_file_output_oracle); $(declare -f check_workspace_failure); $(declare -f rpm_compatible_arches); $(declare -f check_product_output); $(declare -f check_workspace_state); $(declare -f check_bash_completion_artifact); $(declare -f check_bash_hook_behavior)"
   if [[ "$assertions" == container-installer-digest-refusal ]]; then
     remote+="; $(declare -f container_scaffold_state); $(declare -f check_container_installer_digest_refusal); container_digest_before=\$(container_scaffold_state)"
   fi

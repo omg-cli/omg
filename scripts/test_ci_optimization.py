@@ -43,6 +43,10 @@ class OptimizationContracts(unittest.TestCase):
         for job in (release, native):
             self.assertIn('needs: quick-gate\n', job)
             self.assertIn('runs-on: macos-15\n', job)
+        # PRs queue only one macos-15 runner: macos-nextest-source is gated off
+        # pull_request while macos runs the fast prebuilt-nextest test suite on PRs.
+        native_if = next(line for line in native.splitlines() if line.startswith('    if:'))
+        self.assertIn("github.event_name != 'pull_request'", native_if)
         for check in (
             'Install nextest',
             'Preserve nextest installer receipts',
@@ -54,9 +58,13 @@ class OptimizationContracts(unittest.TestCase):
         ):
             with self.subTest(check=check):
                 self.assertIn(f'      - name: {check}\n', native)
-                self.assertNotIn(f'      - name: {check}\n', release)
+                self.assertIn(f'      - name: {check}\n', release)
+                pr_step = release.split(f'      - name: {check}\n', 1)[1].split('\n      - ', 1)[0]
+                self.assertIn("github.event_name == 'pull_request'", pr_step)
+        self.assertNotIn('--source-only', release)
         self.assertIn('name: native-release-macos-', release)
         self.assertIn('scripts/verify-macos-doctor.py target/release/omg', release)
+        self.assertIn('OMG_CONTRACT_PLATFORM: macos\n', release)
         self.assertIn('GITHUB_PATH= python3 scripts/install-nextest-macos.py --source-only', native)
         self.assertIn('name: nextest-source-contract-macos\n', native)
         self.assertIn('OMG_CONTRACT_PLATFORM: macos\n', native)
@@ -66,6 +74,131 @@ class OptimizationContracts(unittest.TestCase):
         gate = job_block(workflow, 'ci-success')
         self.assertIn('MACOS: ${{ needs.macos.result }}', gate)
         self.assertIn('MACOS_NEXTEST_SOURCE: ${{ needs.macos-nextest-source.result }}', gate)
+        self.assertIn("MACOS_NEXTEST_SOURCE_REQUIRED:", gate)
+        self.assertIn("github.event_name != 'pull_request'", gate)
+        script = textwrap.dedent(gate.split('        run: |\n', 1)[1])
+        for req_nextest, state, expected in (
+            ('false', 'skipped', 0),
+            ('false', 'failure', 1),
+            ('true', 'skipped', 1),
+            ('true', 'success', 0),
+        ):
+            with self.subTest(req_nextest=req_nextest, state=state), tempfile.TemporaryDirectory() as directory:
+                env = dict(
+                    os.environ,
+                    QUICK_GATE='success', WORKFLOW_CHECKS='success', BUILD_REQUIRED='true',
+                    STANDALONE_SUITES='success', PORTABLE='success', PORTABLE_RELEASE='success',
+                    LINUX_MATRIX='success', LINUX_ARCH='success', LINUX_CLIPPY='success',
+                    SANDBOX_CANCELLATION='success', FEATURE_INTERSECTIONS='success',
+                    MACOS='success', MACOS_NEXTEST_SOURCE=state,
+                    MACOS_NEXTEST_SOURCE_REQUIRED=req_nextest,
+                    UBUNTU='success', DOCS_AUDIT='success', RUNTIME_USAGE='success',
+                    FEDORA_SQLITE='success', NATIVE_READINESS='success',
+                    GITHUB_STEP_SUMMARY=str(Path(directory) / 'summary'),
+                )
+                result = subprocess.run([BASH, '-c', script], env=env, capture_output=True, text=True, timeout=15)
+                self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
+
+    def test_ci_security_pins_zizmor_and_enforces_full_repo_audit(self):
+        workflow = (WORKFLOWS / 'ci-security.yml').read_text(encoding='utf-8')
+        self.assertRegex(workflow, r'pip install [^\n]*\bzizmor==\d+\.\d+\.\d+\b')
+        self.assertNotIn('--no-exit-codes', workflow)
+        self.assertNotIn('|| true', workflow)
+        self.assertIn('zizmor --min-severity high --no-online-audits .github/workflows .github/actions', workflow)
+
+    @unittest.skipIf(os.name == 'nt', 'daemon socket isolation requires POSIX bash and mode bits')
+    def test_distro_e2e_isolates_r2_credentials_and_staggers_cron(self):
+        workflow = (WORKFLOWS / 'distro-e2e.yml').read_text(encoding='utf-8')
+        qemu = (WORKFLOWS / 'qemu-matrix.yml').read_text(encoding='utf-8')
+        distro_cron = re.search(r'cron:\s*["\']([^"\']+)["\']', workflow).group(1)
+        qemu_cron = re.search(r'cron:\s*["\']([^"\']+)["\']', qemu).group(1)
+        self.assertNotEqual(distro_cron, qemu_cron)
+        self.assertNotEqual(distro_cron.split()[0], '0')
+
+        step = step_script('distro-e2e.yml', 'Configure Cloudflare R2 sccache')
+        self.assertNotIn('echo "AWS_ACCESS_KEY_ID', step)
+        self.assertNotIn('echo "AWS_SECRET_ACCESS_KEY', step)
+        self.assertIn('sccache --start-server', step)
+        stats_step = step_script('distro-e2e.yml', 'Print sccache stats')
+        self.assertIn('sccache --stop-server', stats_step)
+
+        for fail_stats in (False, True):
+            with self.subTest(fail_stats=fail_stats), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                tools = root / 'bin'
+                tools.mkdir()
+                log = root / 'sccache.jsonl'
+                stub = tools / 'sccache'
+                stub.write_text(
+                    f'#!{sys.executable}\n'
+                    'import json, os, sys\n'
+                    'from pathlib import Path\n'
+                    'entry = {"argv": sys.argv[1:], "uds": os.environ.get("SCCACHE_SERVER_UDS"), '
+                    '"has_aws": "AWS_ACCESS_KEY_ID" in os.environ or "AWS_SECRET_ACCESS_KEY" in os.environ}\n'
+                    'with Path(os.environ["STUB_LOG"]).open("a") as out: out.write(json.dumps(entry) + "\\n")\n'
+                    'if sys.argv[1:] == ["--show-stats"] and os.environ.get("FAIL_STATS") == "1": sys.exit(17)\n',
+                    encoding='utf-8',
+                )
+                stub.chmod(0o755)
+                github_env = root / 'github_env'
+                runner_temp = root / 'temp'
+                runner_temp.mkdir()
+                env = {
+                    'PATH': f'{tools}{os.pathsep}{os.environ["PATH"]}',
+                    'RUNNER_TEMP': str(runner_temp),
+                    'GITHUB_ENV': str(github_env),
+                    'STUB_LOG': str(log),
+                    'FAIL_STATS': '1' if fail_stats else '0',
+                    'R2_ACCOUNT_ID': 'a' * 32,
+                    'R2_ACCESS_KEY_ID': 'super-secret-access-key',
+                    'R2_SECRET_ACCESS_KEY': 'super-secret-value',
+                    'MATRIX_DISTRO': 'debian',
+                    'MATRIX_ARCH': 'x86_64',
+                }
+                result = subprocess.run([BASH, '-c', step], env=env, capture_output=True, text=True, timeout=10)
+                calls = [json.loads(line) for line in log.read_text().splitlines()]
+                self.assertEqual(calls[0]['argv'], ['--start-server'])
+                self.assertTrue(calls[0]['has_aws'])
+                self.assertEqual(calls[1]['argv'], ['--show-stats'])
+                self.assertFalse(calls[1]['has_aws'])
+                if fail_stats:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertEqual(calls[-1]['argv'], ['--stop-server'])
+                    self.assertFalse(github_env.exists())
+                else:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    exported = github_env.read_text(encoding='utf-8')
+                    self.assertIn('RUSTC_WRAPPER=sccache\n', exported)
+                    self.assertIn('SCCACHE_SERVER_UDS=', exported)
+                    self.assertNotIn('AWS_ACCESS_KEY_ID', exported)
+                    self.assertNotIn('AWS_SECRET_ACCESS_KEY', exported)
+                    self.assertNotIn('super-secret', exported)
+                    socket_dir = Path(calls[0]['uds']).parent
+                    self.assertEqual(stat.S_IMODE(socket_dir.stat().st_mode), 0o700)
+
+    def test_omg_security_is_readonly_without_auto_remediate_job(self):
+        workflow = (WORKFLOWS / 'omg-security.yml').read_text(encoding='utf-8')
+        self.assertNotIn('omg-security-remediate:', workflow)
+        self.assertNotIn('contents: write', workflow)
+        self.assertNotIn("auto-pr: 'true'", workflow)
+        self.assertIn("auto-pr: 'false'", workflow)
+        job = job_block(workflow, 'omg-security')
+        self.assertNotIn("github.event_name != 'schedule'", job)
+
+    def test_scorecard_and_cloudflare_native_ci_hardening(self):
+        scorecard = (WORKFLOWS / 'scorecard.yml').read_text(encoding='utf-8')
+        top = scorecard.split('jobs:', 1)[0]
+        self.assertIn('permissions: {}', top)
+        self.assertNotIn('read-all', top)
+        analysis = job_block(scorecard, 'analysis')
+        self.assertIn('security-events: write', analysis)
+        self.assertIn('id-token: write', analysis)
+
+        cf_native = (WORKFLOWS / 'cloudflare-native-ci.yml').read_text(encoding='utf-8')
+        self.assertNotIn('ci/plain-cloudflare', cf_native)
+        trigger = cf_native.split('concurrency:', 1)[0]
+        self.assertNotIn('\n  push:', trigger)
+        self.assertIn('\n  workflow_dispatch:', trigger)
 
     def test_native_qemu_cache_identity_binds_the_exact_reviewed_image(self):
         script = step_script('coverage.yml', 'Identify pinned native QEMU image cache')

@@ -109,18 +109,17 @@ function decode(schema, input) {
     }
 }
 
-function allowedPath(value) {
+const excludedBasename =
+    /(?:^|\/)(?:AGENTS\.md|DEBUGGING\.md|SECURITY\.md|package\.json|package-lock\.json|bun\.lockb?|vite\.config\.[a-z0-9]+|vitest\.config\.[a-z0-9]+|playwright\.config\.[a-z0-9]+|wrangler\.(?:toml|jsonc?)|tsconfig(?:\.[a-z0-9_-]+)?\.json)$/i;
+
+export function allowedPath(value) {
     if (
         !/^[a-zA-Z0-9_./-]+$/.test(value) ||
         value.split("/").some((part) => !part || part === "." || part === "..")
     )
         return false;
 
-    if (
-        /(?:^|\/)(?:AGENTS|DEBUGGING|SECURITY|package|bun\.lock|vite\.config|vitest\.config|playwright\.config|wrangler|tsconfig)/i.test(
-            value,
-        )
-    )
+    if (excludedBasename.test(value))
         return false;
 
     return /^src\/.+\.rs$/.test(value) || /^tests\/ai-review-[a-z0-9-]+\.rs$/.test(value);

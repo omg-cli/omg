@@ -1782,7 +1782,11 @@ jobs:
     # containers exist); the condition is always true on GitHub.
     if: (needs.quick-gate.outputs.should-build == 'true' || github.event_name == 'workflow_dispatch' || github.event_name == 'merge_group') && !github.event.act
     runs-on: macos-15
-    timeout-minutes: 30
+    timeout-minutes: 45
+    env:
+      OMG_CONTRACT_SURFACE_OUT: target/contract-surfaces
+      OMG_CONTRACT_SOURCE_SHA: ${{ github.sha }}
+      OMG_CONTRACT_PLATFORM: macos
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -1842,10 +1846,86 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+      # On pull requests, run the fast macOS unit and integration tests on this
+      # single macos-15 runner using the prebuilt nextest installer so PRs only
+      # queue one macOS runner and skip compiling cargo-nextest from source.
+      - name: Install nextest
+        id: install-nextest
+        if: github.event_name == 'pull_request'
+        run: |
+          python3 scripts/install-nextest-macos.py \
+            --destination "$RUNNER_TEMP/omg-nextest-0.9.143" \
+            --receipts "$RUNNER_TEMP/nextest-installer-receipts"
+
+      - name: Preserve nextest installer receipts
+        if: always() && github.event_name == 'pull_request' && steps.install-nextest.outcome != 'skipped'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: nextest-installer-macos
+          path: ${{ runner.temp }}/nextest-installer-receipts/
+          retention-days: 14
+          if-no-files-found: error
+
+      - name: Verify nextest
+        if: github.event_name == 'pull_request'
+        run: cargo nextest --version
+
+      - name: Install Fish unit test dependency
+        if: github.event_name == 'pull_request'
+        run: brew list fish &>/dev/null || brew install fish
+
+      - name: Provision relocatable Python virtualenv fixture
+        if: github.event_name == 'pull_request'
+        run: |
+          set -euo pipefail
+          umask 077
+          fixture_dir=$(mktemp -d "$RUNNER_TEMP/omg-python-venv.XXXXXX")
+          archive="$fixture_dir/cpython-3.13.7-arm64.tar.gz"
+          # Exact official release asset 294829551; publisher SHA256SUMS agrees
+          # with GitHub's authenticated asset digest. Rust rechecks before extraction.
+          curl --proto '=https' --proto-redir '=https' --tlsv1.2 \
+            --fail --location --retry 3 --connect-timeout 20 --max-time 180 \
+            --max-filesize 16617745 --user-agent 'OMG-CI-Python-fixture/0.1.225' \
+            --output "$archive" \
+            'https://github.com/astral-sh/python-build-standalone/releases/download/20250918/cpython-3.13.7%2B20250918-aarch64-apple-darwin-install_only.tar.gz'
+          python3 - "$archive" <<'PY'
+          import hashlib, pathlib, sys
+          archive = pathlib.Path(sys.argv[1])
+          assert archive.is_absolute() and archive.is_file() and not archive.is_symlink()
+          assert archive.stat().st_size == 16617745
+          assert hashlib.sha256(archive.read_bytes()).hexdigest() == '7f5ec658219bdb1d1142c6abab89680322166c78350a017fb0af3c869dceee41'
+          PY
+          printf 'OMG_MACOS_PYTHON_FIXTURE_ARCHIVE=%s\n' "$archive" >> "$GITHUB_ENV"
+
+      - name: Run unit tests
+        if: github.event_name == 'pull_request'
+        run: python3 scripts/run-native-contracts.py --features macos,pgp,license
+
+      - name: Install Homebrew test packages
+        if: github.event_name == 'pull_request'
+        run: |
+          brew list wget &>/dev/null || brew install wget
+
+      - name: Run macOS platform integration tests
+        if: github.event_name == 'pull_request'
+        run: |
+          cargo test --test macos_tests --no-default-features --features macos,pgp,license --locked -- --test-threads=1
+
+      - name: Preserve compiled parser surfaces
+        if: always() && github.event_name == 'pull_request'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: cli-surfaces-macos
+          path: target/contract-surfaces/
+          retention-days: 14
+          if-no-files-found: error
+
   macos-nextest-source:
     name: "macOS tests and nextest source contract"
     needs: quick-gate
-    if: (needs.quick-gate.outputs.should-build == 'true' || github.event_name == 'workflow_dispatch' || github.event_name == 'merge_group') && !github.event.act
+    # Keep the source-built nextest contract on main push, merge_group, and
+    # workflow_dispatch; PRs run the fast macOS test suite inside `macos`.
+    if: github.event_name != 'pull_request' && (needs.quick-gate.outputs.should-build == 'true' || github.event_name == 'workflow_dispatch' || github.event_name == 'merge_group') && !github.event.act
     runs-on: macos-15
     timeout-minutes: 30
     permissions:
@@ -2314,6 +2394,7 @@ jobs:
           FEATURE_INTERSECTIONS: ${{ needs.feature-intersections.result }}
           MACOS: ${{ needs.macos.result }}
           MACOS_NEXTEST_SOURCE: ${{ needs.macos-nextest-source.result }}
+          MACOS_NEXTEST_SOURCE_REQUIRED: ${{ (needs.quick-gate.outputs.should-build == 'true' || github.event_name == 'workflow_dispatch' || github.event_name == 'merge_group') && github.event_name != 'pull_request' }}
           UBUNTU: ${{ needs.ubuntu.result }}
           RUNTIME_USAGE: ${{ needs.runtime-usage.result }}
           NATIVE_READINESS: ${{ needs.native-readiness.result }}
@@ -2386,7 +2467,11 @@ jobs:
             ["Runtime usage accounting"]="$RUNTIME_USAGE"
           )
           for job in "${!required_results[@]}"; do
-            if [[ "${required_results[$job]}" == "skipped" && "$BUILD_REQUIRED" == "false" ]]; then
+            if [[ "$job" == "macOS tests and nextest source contract" ]]; then
+              if [[ "${required_results[$job]}" == "skipped" && "${MACOS_NEXTEST_SOURCE_REQUIRED:-$BUILD_REQUIRED}" == "false" ]]; then
+                continue
+              fi
+            elif [[ "${required_results[$job]}" == "skipped" && "$BUILD_REQUIRED" == "false" ]]; then
               continue
             fi
             if [[ "${required_results[$job]}" != "success" ]]; then

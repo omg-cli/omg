@@ -2,7 +2,7 @@
 set -euo pipefail
 
 distro=all
-tag=v0.1.223
+tag=v0.2.2
 staged_dir=
 release_dir=
 inventory_file=
@@ -449,7 +449,7 @@ if [[ -z "$native_cli_coverage_dir" ]]; then
   elif [[ -n "$release_dir" ]]; then
     cp "$release_dir/$archive" "$release_dir/$archive.sha256" "$work/release/"
   else
-    timeout 120 gh release download "$tag" --repo PyRo1121/omg --pattern "$archive" --pattern "$archive.sha256" --dir "$work/release"
+    timeout 120 gh release download "$tag" --repo omg-cli/omg --pattern "$archive" --pattern "$archive.sha256" --dir "$work/release"
   fi
   read -r digest filename extra < "$work/release/$archive.sha256"
   [[ "$digest" =~ ^[0-9a-f]{64}$ && "$filename" == "$archive" && -z "${extra:-}" ]]

@@ -24,6 +24,69 @@ const number = value => matchesText(value, /^[1-9][0-9]{0,19}$/) && Number.isSaf
 
 const check = (condition, message) => { if (!condition) throw new Error(message); };
 
+const loadedSecrets = new Set();
+
+function collectSecrets(env = process.env) {
+  const values = new Set(loadedSecrets);
+
+  for (const [key, value] of Object.entries(env)) {
+    if ((["GH_TOKEN", "GITHUB_TOKEN"].includes(key) || /^OMG_CI_.*TOKEN$/.test(key)) && value) {
+      const trimmed = value.trim();
+
+      if (trimmed.length >= 8) values.add(trimmed);
+    }
+  }
+
+  return values;
+}
+
+function stripControlChars(value) {
+  const esc = String.fromCharCode(0x1b);
+  const parts = value.split(esc);
+  const withoutAnsi = parts.map((part, index) => (index === 0 ? part : part.replace(/^\[[0-9;]*[A-Za-z]/, ""))).join("");
+  let out = "";
+
+  for (const ch of withoutAnsi) {
+    const code = ch.charCodeAt(0);
+    out += code < 0x20 || code === 0x7f ? " " : ch;
+  }
+
+  return out;
+}
+
+export function sanitizeDiagnostic(text, maxChars = 512, extraSecrets = []) {
+  if (!text) return "";
+  let cleaned = String(text);
+
+  for (const secret of [...collectSecrets(), ...extraSecrets]) {
+    if (secret && secret.length >= 8) cleaned = cleaned.replaceAll(secret, "[REDACTED]");
+  }
+
+  cleaned = stripControlChars(
+    cleaned
+      .replace(/\bBearer\s+\S+/gi, "Bearer [REDACTED]")
+      .replace(/\b(?:authorization|token|secret|password)\s*[:=]\s*\S+/gi, "[REDACTED]"),
+  )
+    .replace(/\s+/g, " ")
+    .trim();
+
+  if (cleaned.length > maxChars) return `${cleaned.slice(0, maxChars - 3)}...`;
+
+  return cleaned;
+}
+
+export function sanitizeError(error) {
+  if (error instanceof SyntaxError) return "Malformed JSON response";
+
+  if (error instanceof Error) {
+    const message = sanitizeDiagnostic(error.message, 512);
+
+    return message || error.name || "Unknown probe error";
+  }
+
+  return sanitizeDiagnostic(String(error ?? ""), 512) || "Unknown probe error";
+}
+
 export function probeIdentity(env, head) {
   const controller = env.CONTROLLER_SHA;
   check(env.GITHUB_REPOSITORY === repository && env.GITHUB_EVENT_NAME === "workflow_dispatch" &&
@@ -92,7 +155,13 @@ async function json(url, options, maximumBytes, timeoutMs) {
 
   for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
 
-  return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+  const decoded = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+
+  try {
+    return JSON.parse(decoded);
+  } catch {
+    throw new Error("Probe response is not valid JSON");
+  }
 }
 
 async function hold(identity, minimumRemainingMs) {
@@ -118,6 +187,7 @@ async function service(name) {
     config.tokenFile === path.join(root, `${name}.token`), "Probe service configuration differs");
   const token = (await readFile(config.tokenFile, "utf8")).trim();
   check(/^[^\s]{32,512}$/.test(token), "Invalid dedicated probe credential");
+  loadedSecrets.add(token);
 
   return { config, headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" } };
 }
@@ -208,14 +278,28 @@ async function main() {
     env: childEnv, stdin: "ignore", stdout: "pipe", stderr: "pipe", timeout: 600000, killSignal: "SIGKILL", windowsHide: true,
   });
 
-  const [exit, stdout] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
-  const lines = helperOutput(stdout, identity);
-  const recorded = lines[0];
+  const [exit, stdout, stderr] = await Promise.all([
+    child.exited,
+    new Response(child.stdout).text(),
+    new Response(child.stderr).text(),
+  ]);
 
   if (exit !== 0) {
+    let recorded;
+
+    try {
+      recorded = helperOutput(stdout, identity)[0];
+    } catch {
+      recorded = undefined;
+    }
+
     if (recorded) console.log(JSON.stringify({ coderOperationId: recorded.id, observation: "incomplete", keepAdmissionHeld: true }));
-    throw new Error("Coder observation failed; remote termination is not established");
+    const boundedStderr = sanitizeDiagnostic(stderr, 1024);
+    const detail = boundedStderr ? ` (exit ${exit}; stderr: ${boundedStderr})` : ` (exit ${exit})`;
+    throw new Error(`Coder observation failed; remote termination is not established${detail}`);
   }
+
+  const lines = helperOutput(stdout, identity);
 
   const completed = lines.filter(line => line.inference === "real-worker");
   check(completed.length === 1, "Coder probe completion is missing or ambiguous");
@@ -248,7 +332,7 @@ async function main() {
     `Operator runtime probe completed for ${identity.controller}, run ${identity.runId}/${identity.attempt}. Real coder/inspector tools executed; no publication or portable-test proof. Provider version/time join remains required.\n`);
 }
 
-if (import.meta.main) main().catch(() => {
-  console.error("Cloudflare runtime probe failed. Keep rollout admission held; observe any recorded remote operation before retrying or releasing admission.");
+if (import.meta.main) main().catch((error) => {
+  console.error(`Cloudflare runtime probe failed: ${sanitizeError(error)}. Keep rollout admission held; observe any recorded remote operation before retrying or releasing admission.`);
   process.exitCode = 1;
 });

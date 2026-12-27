@@ -58,6 +58,9 @@ command_for() {
 }
 
 total_fail=0; invalid_files=0; total_files=${#files[@]}
+src_tmp=""
+cleanup() { [[ -z "${src_tmp:-}" ]] || rm -f "$src_tmp"; }
+trap cleanup EXIT
 for results in "${files[@]}"; do
   evidence_dir="$(dirname "$results")"
   if [[ "$results" == */transactions/results.json ]]; then
@@ -91,6 +94,7 @@ for results in "${files[@]}"; do
       printf 'excerpt (%s):\n````log\n%s\n````\n' "$(cat "$src_tmp")" "$excerpt"
     fi
     rm -f "$src_tmp"
+    src_tmp=""
   done <<< "$failing"
   printf '\nfile with: ./scripts/qa-file-issue.sh "%s" --run-url <run-url> --source <qemu-matrix|release-smoke> --failures-only [--dry-run]\n\n' "$results"
 done

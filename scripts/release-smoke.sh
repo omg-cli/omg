@@ -890,7 +890,7 @@ if [[ -n "$staged_dir" ]]; then
   artifact_source=staged
 fi
 load_release_cases || exit $?
-repo="${OMG_SMOKE_REPOSITORY:-${GITHUB_REPOSITORY:-PyRo1121/omg}}"
+repo="${OMG_SMOKE_REPOSITORY:-${GITHUB_REPOSITORY:-omg-cli/omg}}"
 tag="$release"
 if [[ "$distro" == "all" ]]; then
   distros=(arch debian ubuntu fedora)
