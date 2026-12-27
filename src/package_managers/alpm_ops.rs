@@ -698,6 +698,9 @@ impl Drop for AlpmTransaction<'_> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransactionKind {
     Install,
+    /// Install direct local package archives (`.pkg.tar.*`) under the
+    /// configured `LocalFileSigLevel` and `SecurityOrigin::LocalArchive`.
+    InstallLocalArchive,
     /// Install archives produced by OMG's AUR build pipeline. AUR artifacts
     /// are normally unsigned, so verify a detached signature when present but
     /// do not require one, matching pacman's default local-file policy.
@@ -706,6 +709,25 @@ pub enum TransactionKind {
         recursive: bool,
     },
     SystemUpgrade,
+}
+
+const fn stages_local_inputs(kind: TransactionKind) -> bool {
+    matches!(
+        kind,
+        TransactionKind::Install
+            | TransactionKind::InstallLocalArchive
+            | TransactionKind::InstallAurArtifact
+    )
+}
+
+const fn transaction_audit_operation(kind: TransactionKind) -> &'static str {
+    match kind {
+        TransactionKind::Install
+        | TransactionKind::InstallLocalArchive
+        | TransactionKind::InstallAurArtifact => "install",
+        TransactionKind::Remove { .. } => "remove",
+        TransactionKind::SystemUpgrade => "upgrade",
+    }
 }
 
 /// Execute a libalpm transaction.
@@ -801,10 +823,7 @@ fn execute_transaction_in(
 ) -> Result<()> {
     validate_aur_artifact_handoffs(kind, &packages)?;
     let initial_policy = crate::core::security::SecurityPolicy::load_current()?;
-    let staged = if matches!(
-        kind,
-        TransactionKind::Install | TransactionKind::InstallAurArtifact
-    ) {
+    let staged = if stages_local_inputs(kind) {
         Some(crate::core::security::artifact::StagedInputs::prepare(
             &packages,
         )?)
@@ -3201,11 +3220,7 @@ fn commit_alpm_transaction(
         .collect::<std::collections::BTreeSet<_>>()
         .into_iter()
         .collect::<Vec<_>>();
-    let operation = match kind {
-        TransactionKind::Install | TransactionKind::InstallAurArtifact => "install",
-        TransactionKind::Remove { .. } => "remove",
-        TransactionKind::SystemUpgrade => "upgrade",
-    };
+    let operation = transaction_audit_operation(kind);
     crate::core::security::audit::record_operation(operation, &targets, "attempt")?;
     let result = advisory_admission
         .validate(alpm, kind, staged_targets, signals)
@@ -5720,6 +5735,10 @@ mod tests {
         let configured = alpm::SigLevel::PACKAGE | alpm::SigLevel::PACKAGE_UNKNOWN_OK;
         let regular = local_package_siglevel(TransactionKind::Install, configured, false);
         assert_eq!(regular, configured);
+        let local_archive =
+            local_package_siglevel(TransactionKind::InstallLocalArchive, configured, false);
+        assert_eq!(local_archive, configured);
+        assert!(!local_archive.contains(alpm::SigLevel::PACKAGE_OPTIONAL));
 
         let aur = local_package_siglevel(TransactionKind::InstallAurArtifact, configured, false);
         assert!(aur.contains(alpm::SigLevel::PACKAGE));
@@ -5727,6 +5746,7 @@ mod tests {
 
         for kind in [
             TransactionKind::Install,
+            TransactionKind::InstallLocalArchive,
             TransactionKind::InstallAurArtifact,
         ] {
             let enforced = local_package_siglevel(kind, configured, true);
@@ -6643,6 +6663,32 @@ mod tests {
             )
             .is_ok()
         );
+        assert!(
+            validate_aur_artifact_handoffs(
+                TransactionKind::InstallLocalArchive,
+                &["/tmp/package.pkg.tar.zst".to_owned()]
+            )
+            .is_ok()
+        );
+        for (kind, stages, operation) in [
+            (TransactionKind::Install, true, "install"),
+            (TransactionKind::InstallLocalArchive, true, "install"),
+            (TransactionKind::InstallAurArtifact, true, "install"),
+            (
+                TransactionKind::Remove { recursive: false },
+                false,
+                "remove",
+            ),
+            (TransactionKind::Remove { recursive: true }, false, "remove"),
+            (TransactionKind::SystemUpgrade, false, "upgrade"),
+        ] {
+            assert_eq!(super::stages_local_inputs(kind), stages, "{kind:?}");
+            assert_eq!(
+                super::transaction_audit_operation(kind),
+                operation,
+                "{kind:?}"
+            );
+        }
     }
 
     #[test]
@@ -7407,5 +7453,227 @@ mod tests {
         assert_eq!(hashed.len(), 64);
         assert_ne!(hashed, "a".repeat(64));
         Ok(())
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn local_archive_transaction_preserves_siglevel_origin_and_allow_aur_policy()
+    -> anyhow::Result<()> {
+        const NAME: &str = "package_managers::alpm_ops::tests::local_archive_transaction_preserves_siglevel_origin_and_allow_aur_policy";
+        let should_run = !crate::config::Settings::rerun_test_unprivileged(NAME)
+            && !crate::core::testing::run_isolated_test(NAME);
+        should_run
+            .then(run_local_archive_transaction_policy_test)
+            .transpose()?;
+        Ok(())
+    }
+
+    fn run_local_archive_transaction_policy_test() -> anyhow::Result<()> {
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+
+        let fixture = RepositoryFixture::new()?;
+        fixture.write_sync("core", &[("placeholder", "1-1", "")])?;
+        let root_dir = fixture.directory.path().join("root");
+        let keyring = root_dir.join("etc/pacman.d/gnupg");
+        std::fs::create_dir_all(&keyring)?;
+        let archive_dir = fixture.directory.path().join("archives");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&archive_dir)?;
+        let archive_path = archive_dir.join("omg-local-fixture-1-1-any.pkg.tar.gz");
+        let payload = b"local archive fixture\n";
+        let pkginfo = format!(
+            "pkgname = omg-local-fixture\npkgbase = omg-local-fixture\npkgver = 1-1\npkgdesc = local archive fixture\nurl = https://example.invalid\nbuilddate = 1\npackager = Fixture\nsize = {}\narch = any\nlicense = MIT\n",
+            payload.len()
+        );
+        let archive_file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&archive_path)?;
+        let mut tar = tar::Builder::new(flate2::write::GzEncoder::new(
+            archive_file,
+            flate2::Compression::fast(),
+        ));
+        for (entry_path, bytes) in [
+            (".PKGINFO", pkginfo.as_bytes()),
+            ("usr/share/omg-local-fixture", payload.as_slice()),
+        ] {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(bytes.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            tar.append_data(&mut header, entry_path, bytes)?;
+        }
+        tar.into_inner()?.finish()?;
+        let archive_str = archive_path
+            .to_str()
+            .expect("UTF-8 fixture archive path")
+            .to_owned();
+
+        let required_conf = fixture.directory.path().join("pacman-required.conf");
+        std::fs::write(
+            &required_conf,
+            format!(
+                "[options]\nRootDir = {}\nDBPath = {}\nGPGDir = {}\nSigLevel = Never\nLocalFileSigLevel = Required\n[core]\nServer = file://{}\n",
+                root_dir.display(),
+                fixture.database().display(),
+                keyring.display(),
+                fixture.directory.path().display()
+            ),
+        )?;
+
+        struct Restore;
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                paths::reset_test_overrides();
+                crate::package_managers::alpm_direct::clear_alpm_cache();
+            }
+        }
+        let _restore = Restore;
+        paths::set_test_overrides(Some(root_dir), Some(fixture.database()));
+        crate::package_managers::alpm_direct::clear_alpm_cache();
+
+        temp_env::with_vars(
+            [
+                ("OMG_PACMAN_CONF", Some(required_conf.as_os_str())),
+                ("OMG_PACMAN_LOCAL_DIR", None),
+                ("OMG_PACMAN_SYNC_DIR", None),
+                ("OMG_PACMAN_CACHE_DIR", None),
+                ("OMG_CONFIG_DIR", Some(fixture.directory.path().as_os_str())),
+                ("OMG_DATA_DIR", Some(fixture.directory.path().as_os_str())),
+                ("OMG_CACHE_DIR", Some(fixture.directory.path().as_os_str())),
+            ],
+            || -> anyhow::Result<()> {
+                // Direct local archive installation must honor LocalFileSigLevel = Required
+                // instead of downgrading to PACKAGE_OPTIONAL.
+                let mut alpm_req = fixture.open();
+                alpm_req.register_syncdb("core", alpm::SigLevel::NONE)?;
+                let sig_error = super::execute_transaction(
+                    vec![archive_str.clone()],
+                    TransactionKind::InstallLocalArchive,
+                    Some(&mut alpm_req),
+                )
+                .expect_err("unsigned local archive must fail under LocalFileSigLevel = Required");
+                assert!(
+                    sig_error
+                        .to_string()
+                        .contains("Failed to load local package"),
+                    "{sig_error:#}"
+                );
+                assert!(!fixture.database().join("db.lck").exists());
+
+                // Under LocalFileSigLevel = Optional, direct local archive preparation must
+                // classify the archive as SecurityOrigin::LocalArchive (not AurArchive),
+                // skip AUR artifact inspection, and remain allowed when allow_aur = false.
+                let mut alpm_opt = fixture.open();
+                let opt_config = crate::core::pacman_conf::PacmanConfig::parse_str(&format!(
+                    "[options]\nGPGDir = {}\nSigLevel = Never\nLocalFileSigLevel = Optional\n",
+                    keyring.display()
+                ))?;
+                let disallow_aur = crate::core::security::SecurityPolicy {
+                    allow_aur: false,
+                    ..crate::core::security::SecurityPolicy::default()
+                };
+                configure_signature_policy_with(&mut alpm_opt, &opt_config, &disallow_aur)?;
+                let prepared = super::prepare_alpm_transaction_in(
+                    &mut alpm_opt,
+                    vec![archive_str.clone()],
+                    TransactionKind::InstallLocalArchive,
+                    &opt_config,
+                    TransactionPolicy::Standard,
+                    &disallow_aur,
+                )?;
+                assert!(
+                    prepared.1.is_empty(),
+                    "direct local archives must not require AUR artifact inspection"
+                );
+                let local_batch = super::prepared_advisory_packages(
+                    prepared.0,
+                    TransactionKind::InstallLocalArchive,
+                    &disallow_aur,
+                    std::slice::from_ref(&archive_str),
+                    None,
+                    None,
+                )?;
+                assert_eq!(local_batch.len(), 1);
+                assert_eq!(
+                    local_batch[0].package.origin,
+                    crate::package_managers::types::SecurityOrigin::LocalArchive
+                );
+                disallow_aur.check_source(
+                    &local_batch[0].package.name,
+                    &local_batch[0].package.origin,
+                    Some("MIT"),
+                )?;
+
+                let aur_batch = super::prepared_advisory_packages(
+                    prepared.0,
+                    TransactionKind::InstallAurArtifact,
+                    &disallow_aur,
+                    std::slice::from_ref(&archive_str),
+                    None,
+                    None,
+                )?;
+                assert_eq!(
+                    aur_batch[0].package.origin,
+                    crate::package_managers::types::SecurityOrigin::AurArchive
+                );
+                assert!(matches!(
+                    disallow_aur.check_source(
+                        &aur_batch[0].package.name,
+                        &aur_batch[0].package.origin,
+                        Some("MIT"),
+                    ),
+                    Err(crate::core::security::PolicyError::AurDisabled { .. })
+                ));
+                drop(prepared);
+
+                // Commit audit classification records "install" for InstallLocalArchive.
+                fixture.write_local("local-reason-pkg", "1-1")?;
+                let desc = fixture.database().join("local/local-reason-pkg-1-1/desc");
+                let original = std::fs::read_to_string(&desc)?;
+                std::fs::write(&desc, original.replace("%REASON%\n0\n", "%REASON%\n1\n"))?;
+                let mut alpm_commit = fixture.open();
+                assert_eq!(
+                    alpm_commit.localdb().pkg("local-reason-pkg")?.reason(),
+                    alpm::PackageReason::Depend
+                );
+                alpm_commit.trans_init(alpm::TransFlag::empty())?;
+                let mut tx = super::AlpmTransaction(
+                    &mut alpm_commit,
+                    super::PreparedArchiveInspections::new(),
+                    None,
+                );
+                let task = super::ProgressTask::start(&super::TaskSpec {
+                    label: "Local archive reason".to_owned(),
+                    kind: super::TaskKind::Items { total: 1 },
+                    accent: super::Accent::System,
+                });
+                let current_policy = crate::core::security::SecurityPolicy::load_current()?;
+                super::commit_alpm_transaction(
+                    tx.0,
+                    &task,
+                    TransactionKind::InstallLocalArchive,
+                    &[],
+                    &[("local-reason-pkg".to_owned(), alpm::PackageReason::Explicit)],
+                    &[],
+                    &[],
+                    &current_policy,
+                    &tx.1,
+                    &mut tx.2,
+                )?;
+                drop(tx);
+                assert_eq!(
+                    alpm_commit.localdb().pkg("local-reason-pkg")?.reason(),
+                    alpm::PackageReason::Explicit
+                );
+                let audit =
+                    std::fs::read_to_string(fixture.directory.path().join("audit/audit.jsonl"))?;
+                assert!(audit.contains("Package operation install: attempt;"));
+                assert!(audit.contains("Package operation install: succeeded;"));
+                Ok(())
+            },
+        )
     }
 }

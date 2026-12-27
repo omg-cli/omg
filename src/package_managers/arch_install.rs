@@ -35,6 +35,7 @@ pub enum InstallTarget {
     Named(String),
     Resolved(OfficialTarget),
     Archive(String),
+    LocalArchive(String),
 }
 
 impl InstallTarget {
@@ -42,7 +43,7 @@ impl InstallTarget {
         match self {
             Self::Named(name) => name.clone(),
             Self::Resolved(target) => format!("{}/{}", target.repository, target.name),
-            Self::Archive(handoff) => handoff.clone(),
+            Self::Archive(handoff) | Self::LocalArchive(handoff) => handoff.clone(),
         }
     }
 }
@@ -65,11 +66,11 @@ impl InstallRequest {
             !items.is_empty() && items.len() <= MAX_ITEMS,
             "Invalid installation item count"
         );
-        let archives = matches!(items[0].target, InstallTarget::Archive(_));
+        let aur_archives = matches!(items[0].target, InstallTarget::Archive(_));
         let mut identities = HashSet::with_capacity(items.len());
         for item in &items {
             anyhow::ensure!(
-                matches!(item.target, InstallTarget::Archive(_)) == archives,
+                matches!(item.target, InstallTarget::Archive(_)) == aur_archives,
                 "Repository targets and built archives require separate installation requests"
             );
             let identity = match &item.target {
@@ -102,13 +103,13 @@ impl InstallRequest {
                     }
                     target.name.as_str()
                 }
-                InstallTarget::Archive(handoff) => {
+                InstallTarget::Archive(handoff) | InstallTarget::LocalArchive(handoff) => {
                     anyhow::ensure!(
                         handoff.len() <= 16 * 1024,
                         "Installation target is too long"
                     );
                     artifact::ArchiveSnapshot::from_handoff(handoff)?
-                        .context("Built package requires a sealed archive handoff")?;
+                        .context("Package archive requires a sealed archive handoff")?;
                     handoff.as_str()
                 }
             };
@@ -129,6 +130,12 @@ impl InstallRequest {
     pub(crate) fn kind(&self) -> super::TransactionKind {
         if matches!(self.items[0].target, InstallTarget::Archive(_)) {
             super::TransactionKind::InstallAurArtifact
+        } else if self
+            .items
+            .iter()
+            .any(|item| matches!(item.target, InstallTarget::LocalArchive(_)))
+        {
+            super::TransactionKind::InstallLocalArchive
         } else {
             super::TransactionKind::Install
         }
@@ -433,6 +440,123 @@ mod tests {
                 .to_string()
                 .contains("Malformed installation descriptor")
         );
+    }
+
+    #[test]
+    fn local_and_aur_archive_requests_preserve_distinct_transaction_kinds() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .expect("private archive dir");
+        let make_snapshot = |filename: &str| {
+            let path = dir.path().join(filename);
+            let mut file = File::options()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&path)
+                .expect("create archive fixture");
+            file.write_all(b"archive-bytes").expect("write archive");
+            artifact::ArchiveSnapshot::capture(&path).expect("capture sealed snapshot")
+        };
+        let local_snap = make_snapshot("local-1.0-1-any.pkg.tar.zst");
+        let aur_snap = make_snapshot("aur-1.0-1-any.pkg.tar.zst");
+
+        let local_req = InstallRequest::new(vec![InstallItem {
+            target: InstallTarget::LocalArchive(local_snap.handoff()),
+            intent: InstallIntent::Requested,
+        }])
+        .expect("local archive request");
+        let local_decoded = read_handoff(&local_req.seal().expect("seal local").handoff())
+            .expect("decode local handoff");
+        assert_eq!(
+            local_decoded.items()[0].target,
+            InstallTarget::LocalArchive(local_snap.handoff())
+        );
+        assert_eq!(
+            local_decoded.items()[0].target.argument(),
+            local_snap.handoff()
+        );
+        assert_eq!(
+            local_decoded.kind(),
+            super::super::TransactionKind::InstallLocalArchive
+        );
+
+        let aur_req = InstallRequest::new(vec![InstallItem {
+            target: InstallTarget::Archive(aur_snap.handoff()),
+            intent: InstallIntent::Requested,
+        }])
+        .expect("aur archive request");
+        let aur_decoded =
+            read_handoff(&aur_req.seal().expect("seal aur").handoff()).expect("decode aur handoff");
+        assert_eq!(
+            aur_decoded.items()[0].target,
+            InstallTarget::Archive(aur_snap.handoff())
+        );
+        assert_eq!(aur_decoded.items()[0].target.argument(), aur_snap.handoff());
+        assert_eq!(
+            aur_decoded.kind(),
+            super::super::TransactionKind::InstallAurArtifact
+        );
+
+        let mixed_named_local = InstallRequest::new(vec![
+            InstallItem {
+                target: InstallTarget::Named("ripgrep".to_owned()),
+                intent: InstallIntent::Requested,
+            },
+            InstallItem {
+                target: InstallTarget::LocalArchive(local_snap.handoff()),
+                intent: InstallIntent::Requested,
+            },
+        ])
+        .expect("named and local archive may share one local transaction");
+        assert_eq!(
+            mixed_named_local.kind(),
+            super::super::TransactionKind::InstallLocalArchive
+        );
+
+        for mixed in [
+            vec![
+                InstallItem {
+                    target: InstallTarget::Archive(aur_snap.handoff()),
+                    intent: InstallIntent::Requested,
+                },
+                InstallItem {
+                    target: InstallTarget::LocalArchive(local_snap.handoff()),
+                    intent: InstallIntent::Requested,
+                },
+            ],
+            vec![
+                InstallItem {
+                    target: InstallTarget::LocalArchive(local_snap.handoff()),
+                    intent: InstallIntent::Requested,
+                },
+                InstallItem {
+                    target: InstallTarget::Archive(aur_snap.handoff()),
+                    intent: InstallIntent::Requested,
+                },
+            ],
+        ] {
+            let err = InstallRequest::new(mixed)
+                .expect_err("AUR and direct local archives must not share a request");
+            assert!(err.to_string().contains("separate installation requests"));
+        }
+
+        let unsealed_err = InstallRequest::new(vec![InstallItem {
+            target: InstallTarget::LocalArchive("/tmp/unsealed-1.0-1-any.pkg.tar.zst".to_owned()),
+            intent: InstallIntent::Requested,
+        }])
+        .expect_err("unsealed local archive must be rejected");
+        assert!(unsealed_err.to_string().contains("sealed archive handoff"));
+
+        let overlong_err = InstallRequest::new(vec![InstallItem {
+            target: InstallTarget::LocalArchive("a".repeat(16 * 1024 + 1)),
+            intent: InstallIntent::Requested,
+        }])
+        .expect_err("overlong archive target must be rejected");
+        assert!(overlong_err.to_string().contains("too long"));
     }
 }
 

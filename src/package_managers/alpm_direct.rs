@@ -315,7 +315,8 @@ pub fn search_sync(query: &str) -> Result<Vec<SyncPackage>> {
 
 /// Read Rust package metadata with native verification for sync repositories.
 pub fn get_package_info(name: &str) -> Result<Option<PackageInfo>> {
-    if let Some(pkg) = pacman_db::read_local_package(name)? {
+    let repo_qualified = name.contains('/');
+    if !repo_qualified && let Some(pkg) = pacman_db::read_local_package(name)? {
         let install_size = i64::try_from(pkg.size)
             .context("Installed package size exceeds the supported range")?;
         return Ok(Some(PackageInfo {
@@ -341,7 +342,7 @@ pub fn get_package_info(name: &str) -> Result<Option<PackageInfo>> {
         "Package databases or configuration changed while querying; retry the operation"
     );
     anyhow::ensure!(
-        !package.as_ref().is_some_and(|pkg| pkg.installed),
+        repo_qualified || !package.as_ref().is_some_and(|pkg| pkg.installed),
         "Local package state changed while querying; retry the operation"
     );
     Ok(package)
@@ -1429,6 +1430,74 @@ mod tests {
                 stringify!(get_package_info_returns_none_for_nonexistent)
             ),
             || assert!(get_package_info("missing").unwrap().is_none()),
+        );
+    }
+
+    #[test]
+    fn get_package_info_resolves_installed_repo_qualified_targets() {
+        with_private_alpm(
+            concat!(
+                "package_managers::alpm_direct::tests::",
+                stringify!(get_package_info_resolves_installed_repo_qualified_targets)
+            ),
+            || {
+                let database = paths::pacman_db_dir_result().expect("private database");
+                write_sync_fixture(
+                    &database,
+                    "core",
+                    &[("linux", "6.1.0-1", ""), ("pacman", "2.0-1", "")],
+                )
+                .expect("core sync fixture with installed pacman");
+                write_sync_fixture(&database, "extra", &[("pacman", "3.0-1", "")])
+                    .expect("extra sync fixture with installed pacman");
+                let config = paths::pacman_conf_path();
+                let original = std::fs::read_to_string(&config).expect("read pacman.conf");
+                std::fs::write(
+                    config,
+                    original + "[extra]\nServer = https://example.invalid/$repo/os/$arch\n",
+                )
+                .expect("append extra repository");
+
+                let local = get_package_info("pacman")
+                    .expect("unqualified installed query")
+                    .expect("local pacman");
+                assert_eq!(local.repo, "local");
+                assert_eq!(local.version.to_string(), "1.0-1");
+                assert!(local.installed);
+
+                let core = get_package_info("core/pacman")
+                    .expect("repo-qualified query for installed core/pacman must succeed")
+                    .expect("core/pacman entry");
+                assert_eq!(core.name, "pacman");
+                assert_eq!(core.repo, "core");
+                assert_eq!(core.version.to_string(), "2.0-1");
+                assert!(core.installed);
+
+                let extra = get_package_info("extra/pacman")
+                    .expect("repo-qualified query for installed extra/pacman must succeed")
+                    .expect("extra/pacman entry");
+                assert_eq!(extra.name, "pacman");
+                assert_eq!(extra.repo, "extra");
+                assert_eq!(extra.version.to_string(), "3.0-1");
+                assert!(extra.installed);
+
+                let sync_only = get_package_info("core/linux")
+                    .expect("repo-qualified query for sync-only core/linux")
+                    .expect("core/linux entry");
+                assert_eq!(sync_only.repo, "core");
+                assert!(!sync_only.installed);
+
+                assert!(
+                    get_package_info("extra/linux")
+                        .expect("wrong repository query")
+                        .is_none()
+                );
+                assert!(
+                    get_package_info("core/missing")
+                        .expect("missing package in valid repository")
+                        .is_none()
+                );
+            },
         );
     }
 

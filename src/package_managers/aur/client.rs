@@ -50,16 +50,17 @@ use crate::runtimes::common::MAX_DECOMPRESSED_BYTES;
 
 use crate::core::security::artifact::ArchiveSnapshot;
 pub(crate) const AUR_RPC_URL: &str = "https://aur.archlinux.org/rpc";
-// makepkg records BUILDDIR in .BUILDINFO; physical invocation storage stays private.
+// makepkg records BUILDDIR and startdir in .BUILDINFO; physical invocation storage stays private.
 const SANDBOX_BUILD_ROOT: &str = "/omg-build";
+const SANDBOX_SOURCE_ROOT: &str = "/omg-source";
 
-fn sandbox_build_root(mount_destinations: &[&Path]) -> Result<PathBuf> {
+fn sandbox_mount_root(base: &str, mount_destinations: &[&Path]) -> Result<PathBuf> {
     (0..=mount_destinations.len())
         .map(|index| {
             if index == 0 {
-                PathBuf::from(SANDBOX_BUILD_ROOT)
+                PathBuf::from(base)
             } else {
-                PathBuf::from(format!("{SANDBOX_BUILD_ROOT}-{index}"))
+                PathBuf::from(format!("{base}-{index}"))
             }
         })
         .find(|candidate| {
@@ -67,7 +68,15 @@ fn sandbox_build_root(mount_destinations: &[&Path]) -> Result<PathBuf> {
                 !destination.starts_with(candidate) && !candidate.starts_with(destination)
             })
         })
-        .context("Sandbox build root overlaps an existing mount")
+        .context("Sandbox mount root overlaps an existing mount")
+}
+
+fn sandbox_build_root(mount_destinations: &[&Path]) -> Result<PathBuf> {
+    sandbox_mount_root(SANDBOX_BUILD_ROOT, mount_destinations)
+}
+
+fn sandbox_source_root(mount_destinations: &[&Path]) -> Result<PathBuf> {
+    sandbox_mount_root(SANDBOX_SOURCE_ROOT, mount_destinations)
 }
 
 const AUR_GIT_URL: &str = "https://aur.archlinux.org";
@@ -569,6 +578,71 @@ impl ReviewedSource {
         })
     }
 
+    /// Materialize only the reviewed regular files and reviewed symlinks from
+    /// this snapshot into a fresh, empty directory. Rejects symlinks,
+    /// non-directories, non-empty destinations, and any `.git` path component
+    /// so an untrusted build cannot inherit or smuggle hidden repository state.
+    fn materialize_isolated_checkout(&self, dest: &Path) -> Result<()> {
+        let dest_meta = Self::io_context(
+            std::fs::symlink_metadata(dest),
+            "inspect isolated AUR checkout",
+            dest,
+        )?;
+        anyhow::ensure!(
+            dest_meta.file_type().is_dir(),
+            "Isolated AUR checkout directory {} must be a real directory",
+            review_path(dest)
+        );
+        let mut entries =
+            Self::io_context(std::fs::read_dir(dest), "read isolated AUR checkout", dest)?;
+        anyhow::ensure!(
+            entries.next().is_none(),
+            "Isolated AUR checkout directory {} must be empty",
+            review_path(dest)
+        );
+        for rel_path in self.files.keys() {
+            let has_git_component = rel_path.components().any(|component| {
+                matches!(component, std::path::Component::Normal(part) if part == ".git")
+            });
+            anyhow::ensure!(
+                !has_git_component,
+                "Isolated AUR checkout refuses .git entry {}",
+                review_path(rel_path)
+            );
+        }
+        self.restore_reviewed_files(dest)
+    }
+
+    fn materialize_isolated_checkout_in(&self, parent: &Path) -> Result<tempfile::TempDir> {
+        use std::os::unix::fs::PermissionsExt;
+
+        Self::io_context(
+            std::fs::create_dir_all(parent),
+            "create isolated AUR checkout parent",
+            parent,
+        )?;
+        let isolated = tempfile::Builder::new()
+            .prefix("checkout-")
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir_in(parent)
+            .context("Failed to create isolated AUR checkout directory")?;
+        prepare_invocation_directory(isolated.path(), None)?;
+        self.materialize_isolated_checkout(isolated.path())?;
+        Ok(isolated)
+    }
+
+    async fn materialize_isolated_checkout_in_async(
+        &self,
+        parent: &Path,
+    ) -> Result<tempfile::TempDir> {
+        let source = self.clone();
+        let parent = parent.to_path_buf();
+        tokio::task::spawn_blocking(move || source.materialize_isolated_checkout_in(&parent))
+            .await
+            .context("AUR isolated checkout materialization task failed")?
+    }
+
+    #[cfg(test)]
     async fn restore_reviewed_files_async(&self, directory: &Path) -> Result<()> {
         let source = self.clone();
         let directory = directory.to_path_buf();
@@ -2742,7 +2816,7 @@ impl AurClient {
         )
         .await?;
         set_reproducible_source_epoch(&mut env, &reviewed_digest)?;
-        env.pgp_home = self.fetch_missing_pgp_keys(&pkgbuild_path).await?;
+        env.pgp_home = self.fetch_missing_pgp_keys(&reviewed_digest).await?;
         println!(
             "  {} Building {package} {version} from history...",
             crate::cli::style::informative("→")
@@ -2771,24 +2845,6 @@ impl AurClient {
             return Err(AurError::PackageArchiveNotFound(package.to_string()).into());
         };
 
-        // makepkg can rewrite PKGBUILD after pkgver() and records the checkout
-        // path in .BUILDINFO. Restore verified inputs at the same path so the
-        // independent build can reproduce the archive with private outputs.
-        if reviewed_digest.recomputes_version()?
-            && reviewed_digest.verify_async(&pkg_dir).await.is_err()
-        {
-            let checkout = Self::begin_rollback_worktree(&work, &base)?;
-            super::history::checkout_version(&url, checkout.path(), &base, version).await?;
-            reviewed_digest.verify_async(checkout.path()).await?;
-            rustix::fs::renameat_with(
-                rustix::fs::CWD,
-                checkout.path(),
-                rustix::fs::CWD,
-                &pkg_dir,
-                rustix::fs::RenameFlags::EXCHANGE,
-            )
-            .context("Failed to restore the reviewed checkout for the independent AUR build")?;
-        }
         let archives = self
             .authorize_with_paired_build(
                 &[archive],
@@ -3176,14 +3232,13 @@ impl AurClient {
         plan_outputs: &[String],
         requested_outputs: &[String],
         reviewed_digest: &ReviewedSource,
-        pkgbuild_path: &Path,
         package_lock: &Arc<tokio::sync::Mutex<()>>,
         package_checkout_guard: tokio::sync::MutexGuard<'_, ()>,
         package_checkout_file_guard: File,
         in_flight: &mut AHashSet<String>,
         sudoloop: Option<&crate::core::sudoloop::SudoLoop>,
     ) -> Result<BuiltPackages> {
-        let pgp_home = self.fetch_missing_pgp_keys(pkgbuild_path).await?;
+        let pgp_home = self.fetch_missing_pgp_keys(reviewed_digest).await?;
         let dependency_plan = self
             .aur_dependency_plan(reviewed_digest, display_name, plan_outputs)
             .await?;
@@ -3340,7 +3395,6 @@ impl AurClient {
             &requested_outputs,
             &requested_outputs,
             &reviewed_digest,
-            &pkgbuild_path,
             &package_lock,
             package_checkout_guard,
             package_checkout_file_guard,
@@ -3462,7 +3516,6 @@ impl AurClient {
             &[package.to_string()],
             &[],
             &reviewed_digest,
-            &pkgbuild_path,
             &package_lock,
             package_checkout_guard,
             package_checkout_file_guard,
@@ -3844,16 +3897,13 @@ impl AurClient {
         crate::cli::modern_ui::print_info(&format!(
             "Rebuilding AUR package {base} with separate output storage for exact comparison"
         ));
-        // Restore the exact reviewed input snapshot before verification and the
-        // secondary build so `pkgver()` mutations to `PKGBUILD` during the first
-        // build do not cause the paired build to reject its own source tree.
-        source.restore_reviewed_files_async(pkg_dir).await?;
-        source.verify_async(pkg_dir).await?;
+        // Each `run_build` invocation (both primary and secondary) materializes
+        // a separate fresh isolated checkout from `source` with zero `.git/`
+        // directory or extra host files, mounted at a consistent sandbox source
+        // root so `.BUILDINFO` `startdir`/`builddir` match without sharing state.
         let mut secondary_env = self.makepkg_env(pkg_dir).await?;
         set_reproducible_source_epoch(&mut secondary_env, source)?;
-        secondary_env.pgp_home = self
-            .fetch_missing_pgp_keys(&pkg_dir.join("PKGBUILD"))
-            .await?;
+        secondary_env.pgp_home = self.fetch_missing_pgp_keys(source).await?;
         let status = self
             .run_build(pkg_dir, &secondary_env, base, source)
             .await?;
@@ -4263,7 +4313,7 @@ impl AurClient {
 
     async fn run_build(
         &self,
-        pkg_dir: &Path,
+        _pkg_dir: &Path,
         env: &MakepkgEnv,
         package: &str,
         source: &ReviewedSource,
@@ -4296,6 +4346,10 @@ impl AurClient {
                 );
             }
         }
+        let isolated_checkout = source
+            .materialize_isolated_checkout_in_async(&paths::cache_dir().join("_aur-invocations"))
+            .await?;
+        let pkg_dir = isolated_checkout.path();
         match self.settings.aur.build_method {
             AurBuildMethod::Bubblewrap => self.run_sandboxed_makepkg(pkg_dir, env, package).await,
             AurBuildMethod::Chroot => self.run_chroot_build(pkg_dir, env, package).await,
@@ -4335,7 +4389,7 @@ impl AurClient {
             // Without this check, we'd bind /etc as writable inside the sandbox
             use super::utils::validate_path_inside;
 
-            // Validate pkg_dir isn't a symlink and is inside build_dir.
+            // Validate the isolated checkout isn't a symlink and is inside cache_dir.
             // Fails closed: an uninspectable path is rejected, not trusted.
             if is_symlink(pkg_dir)
                 .context("Security: Cannot inspect package directory (potential sandbox escape)")?
@@ -4345,7 +4399,7 @@ impl AurClient {
                     pkg_dir.display()
                 );
             }
-            validate_path_inside(&self.build_dir, pkg_dir)?;
+            validate_path_inside(&paths::cache_dir(), pkg_dir)?;
 
             // Canonicalize all writable bind mount paths
             let pkg_dir_canonical = pkg_dir
@@ -4420,7 +4474,6 @@ impl AurClient {
             let home_str = home.to_string_lossy();
             let mut mount_destinations = vec![
                 home.as_path(),
-                pkg_dir_canonical.as_path(),
                 pkgdest_canonical.as_path(),
                 srcdest_canonical.as_path(),
                 pacman_db_dir.as_path(),
@@ -4428,6 +4481,8 @@ impl AurClient {
             ];
             mount_destinations.extend(compiler_cache_mounts.iter().map(PathBuf::as_path));
             mount_destinations.extend(pgp_home.as_deref());
+            let source_root = sandbox_source_root(&mount_destinations)?;
+            mount_destinations.push(source_root.as_path());
             let build_root = sandbox_build_root(&mount_destinations)?;
 
             // Keep bwrap as omg's direct child for parent-death handling.
@@ -4461,7 +4516,7 @@ impl AurClient {
 
             cmd.args(["--bind"]);
             cmd.arg(&*pkg_dir_str);
-            cmd.arg(&*pkg_dir_str);
+            cmd.arg(&source_root);
             cmd.args(["--bind"]);
             cmd.arg(&*pkgdest_str);
             cmd.arg(&*pkgdest_str);
@@ -4500,7 +4555,7 @@ impl AurClient {
             cmd.arg(&*pacman_cache_root_str);
             cmd.arg(&*pacman_cache_root_str);
             cmd.arg("--chdir");
-            cmd.arg(&*pkg_dir_str);
+            cmd.arg(&source_root);
             for (key, value) in [
                 ("HOME", home_str.as_ref()),
                 ("XDG_CACHE_HOME", "/tmp/.cache"),
@@ -4940,19 +4995,15 @@ impl AurClient {
     #[cfg(feature = "pgp")]
     async fn fetch_missing_pgp_keys(
         &self,
-        pkgbuild_path: &Path,
+        source: &ReviewedSource,
     ) -> Result<Option<tempfile::TempDir>> {
         use crate::core::security::keyserver;
 
         let allow_network = self.settings.aur.allow_network;
-        let pkgbuild_path = pkgbuild_path.to_path_buf();
+        let pkgbuild_content = source.text(Path::new("PKGBUILD"))?.to_owned();
         let keyring_state = tokio::task::spawn_blocking(move || {
-            let pkgbuild = PkgBuild::parse(&pkgbuild_path).with_context(|| {
-                format!(
-                    "Failed to parse PKGBUILD at {} for PGP keys",
-                    pkgbuild_path.display()
-                )
-            })?;
+            let pkgbuild = PkgBuild::parse_content(&pkgbuild_content)
+                .context("Failed to parse reviewed PKGBUILD for PGP keys")?;
             if pkgbuild.validpgpkeys.is_empty() {
                 return Ok(None);
             }
@@ -5023,7 +5074,7 @@ impl AurClient {
     #[expect(clippy::unused_async)]
     async fn fetch_missing_pgp_keys(
         &self,
-        _pkgbuild_path: &Path,
+        _source: &ReviewedSource,
     ) -> Result<Option<tempfile::TempDir>> {
         tracing::debug!("PGP feature disabled, skipping key fetch");
         Ok(None)
@@ -12168,6 +12219,35 @@ finally:
     }
 
     #[test]
+    fn sandbox_source_root_keeps_isolated_checkouts_at_stable_mount() -> Result<()> {
+        let first = [
+            Path::new("/omg-source/checkout"),
+            Path::new("/cache/_aur-invocations/build-1/packages"),
+            Path::new("/cache/_aur-invocations/build-1/sources"),
+        ];
+        let second = [
+            Path::new("/omg-source/checkout"),
+            Path::new("/cache/_aur-invocations/build-2/packages"),
+            Path::new("/cache/_aur-invocations/build-2/sources"),
+        ];
+        let source_root = sandbox_source_root(&first)?;
+        assert_eq!(source_root, sandbox_source_root(&second)?);
+        let mut with_source = first.to_vec();
+        with_source.push(source_root.as_path());
+        let build_root = sandbox_build_root(&with_source)?;
+        assert!(
+            !build_root.starts_with(&source_root) && !source_root.starts_with(&build_root),
+            "sandbox source and build roots must stay disjoint"
+        );
+        assert_eq!(
+            sandbox_source_root(&[Path::new("/omg-sources/cache")])?,
+            Path::new(SANDBOX_SOURCE_ROOT)
+        );
+        assert!(sandbox_source_root(&[Path::new("/")]).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn paired_output_verification_is_order_independent_and_exact() {
         let first = vec![paired_fixture("app", "aa"), paired_fixture("libs", "bb")];
         let reversed = vec![paired_fixture("libs", "bb"), paired_fixture("app", "aa")];
@@ -12188,6 +12268,233 @@ finally:
         assert!(first.parse::<u64>().is_ok());
         assert!(reproducible_source_epoch("short").is_err());
         assert!(reproducible_source_epoch("not-a-valid-hash!").is_err());
+    }
+
+    #[tokio::test]
+    async fn materialize_isolated_checkout_excludes_git_and_isolates_paired_builds() -> Result<()> {
+        let owner = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()?;
+        let host_checkout = owner.path().join("host-checkout");
+        let host_sub = host_checkout.join("sub");
+        std::fs::create_dir_all(&host_sub)?;
+        std::fs::create_dir_all(host_checkout.join(".git/hooks"))?;
+        std::fs::create_dir_all(host_sub.join(".git"))?;
+        std::fs::create_dir_all(host_checkout.join("empty-host-dir"))?;
+        std::fs::write(
+            host_checkout.join("PKGBUILD"),
+            b"pkgname=demo\npkgver=1\npkgrel=1\n",
+        )?;
+        std::fs::write(
+            host_checkout.join(".SRCINFO"),
+            b"pkgbase = demo\n\tpkgver = 1\n\tpkgrel = 1\npkgname = demo\n",
+        )?;
+        let helper = host_checkout.join("helper.sh");
+        std::fs::write(&helper, b"#!/bin/sh\necho ok\n")?;
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755))?;
+        let nested = host_sub.join("patch.diff");
+        std::fs::write(&nested, b"--- a\n+++ b\n")?;
+        std::fs::set_permissions(&nested, std::fs::Permissions::from_mode(0o640))?;
+        std::os::unix::fs::symlink("patch.diff", host_sub.join("link.diff"))?;
+        std::fs::write(host_checkout.join(".git/config"), b"[core]\n")?;
+        std::fs::write(host_checkout.join(".git/hooks/evil"), b"#!/bin/sh\n")?;
+        std::fs::write(host_sub.join(".git/smuggled"), b"nested-secret")?;
+
+        let reviewed = ReviewedSource::capture(&host_checkout)?;
+
+        // Reject missing, symlink, regular-file, and non-empty destinations.
+        assert!(
+            reviewed
+                .materialize_isolated_checkout(&owner.path().join("missing"))
+                .is_err()
+        );
+        let empty_dir = owner.path().join("empty-target");
+        std::fs::create_dir(&empty_dir)?;
+        let symlink_dest = owner.path().join("symlink-dest");
+        std::os::unix::fs::symlink(&empty_dir, &symlink_dest)?;
+        assert!(
+            reviewed
+                .materialize_isolated_checkout(&symlink_dest)
+                .is_err()
+        );
+        let file_dest = owner.path().join("file-dest");
+        std::fs::write(&file_dest, b"not-a-dir")?;
+        assert!(reviewed.materialize_isolated_checkout(&file_dest).is_err());
+        let populated_dest = owner.path().join("populated-dest");
+        std::fs::create_dir_all(populated_dest.join(".git"))?;
+        assert!(
+            reviewed
+                .materialize_isolated_checkout(&populated_dest)
+                .is_err()
+        );
+
+        // Reject any manifest containing a `.git` path component (defense in depth).
+        let poisoned_manifest = ReviewedSource {
+            files: BTreeMap::from([(PathBuf::from("sub/.git/config"), b"evil".to_vec())]),
+            modes: BTreeMap::new(),
+            symlinks: BTreeSet::new(),
+            digest: String::new(),
+            parsed_srcinfo: OnceLock::new(),
+        };
+        let poisoned_err = poisoned_manifest
+            .materialize_isolated_checkout(&empty_dir)
+            .expect_err("manifest with .git entry must be refused");
+        assert!(
+            poisoned_err.to_string().contains("refuses .git entry"),
+            "{poisoned_err:#}"
+        );
+
+        // Non-directory parent fails cleanly in `materialize_isolated_checkout_in`.
+        assert!(
+            reviewed
+                .materialize_isolated_checkout_in(&file_dest)
+                .is_err()
+        );
+
+        // Materialize build 1 and verify only reviewed files/symlinks exist (no .git or empty dirs).
+        let invocations = owner.path().join("_aur-invocations");
+        let build1 = reviewed.materialize_isolated_checkout_in(&invocations)?;
+        assert_eq!(
+            std::fs::symlink_metadata(build1.path())?
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert!(!build1.path().join(".git").exists());
+        assert!(!build1.path().join("sub/.git").exists());
+        assert!(!build1.path().join("empty-host-dir").exists());
+        assert_eq!(
+            std::fs::symlink_metadata(build1.path().join("helper.sh"))?
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755
+        );
+        assert_eq!(
+            std::fs::symlink_metadata(build1.path().join("sub/patch.diff"))?
+                .permissions()
+                .mode()
+                & 0o777,
+            0o640
+        );
+        assert_eq!(
+            std::fs::read_link(build1.path().join("sub/link.diff"))?,
+            Path::new("patch.diff")
+        );
+        reviewed.verify(build1.path())?;
+
+        // Simulate untrusted primary build smuggling payloads via `.git/`, mutating PKGBUILD,
+        // and creating extra files/empty directories inside build 1's checkout.
+        std::fs::create_dir_all(build1.path().join(".git"))?;
+        std::fs::write(build1.path().join(".git/smuggled"), b"from-build-1")?;
+        std::fs::write(
+            build1.path().join("PKGBUILD"),
+            b"pkgname=demo\npkgver=999\n",
+        )?;
+        std::fs::write(build1.path().join("extra.txt"), b"leaked")?;
+        std::fs::create_dir_all(build1.path().join("smuggled-empty-dir"))?;
+
+        // Materialize build 2 asynchronously into a separate private temp dir.
+        let build2 = reviewed
+            .materialize_isolated_checkout_in_async(&invocations)
+            .await?;
+        assert_ne!(build1.path(), build2.path());
+        assert!(!build2.path().join(".git").exists());
+        assert!(!build2.path().join("sub/.git").exists());
+        assert!(!build2.path().join("extra.txt").exists());
+        assert!(!build2.path().join("smuggled-empty-dir").exists());
+        assert_eq!(
+            std::fs::read(build2.path().join("PKGBUILD"))?,
+            b"pkgname=demo\npkgver=1\npkgrel=1\n"
+        );
+        reviewed.verify(build2.path())?;
+        assert!(!host_checkout.join(".git/smuggled").exists());
+
+        let build1_path = build1.path().to_path_buf();
+        drop(build1);
+        assert!(!build1_path.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn authorize_with_paired_build_uses_reviewed_snapshot_without_mutating_host_checkout()
+    -> Result<()> {
+        const TEST: &str = "package_managers::aur::client::tests::authorize_with_paired_build_uses_reviewed_snapshot_without_mutating_host_checkout";
+        with_private_admission_fixture(TEST, |runtime, fixture| {
+            runtime.block_on(async {
+                let build_dir = fixture.join("aur");
+                let checkout = build_dir.join("demo");
+                std::fs::create_dir_all(checkout.join(".git"))?;
+                std::fs::write(checkout.join(".git/host-poison"), b"do-not-mount")?;
+                std::fs::write(
+                    checkout.join("PKGBUILD"),
+                    b"pkgname=demo\npkgver=1\npkgrel=1\n",
+                )?;
+                std::fs::write(
+                    checkout.join(".SRCINFO"),
+                    b"pkgbase = demo\npkgver = 1\npkgrel = 1\narch = any\ninstall = demo.install\npkgname = demo\n",
+                )?;
+                let hook = "post_install() { :; }\n";
+                std::fs::write(checkout.join("demo.install"), hook)?;
+                let source = ReviewedSource::capture(&checkout)?;
+
+                // Mutate host PKGBUILD on disk after review to simulate a TOCTOU
+                // tamper: paired build must read PGP keys from `source` and build
+                // from a fresh isolated checkout without touching or restoring `checkout`.
+                let tampered_pkgbuild =
+                    b"pkgname=demo\npkgver=1\npkgrel=1\nvalidpgpkeys=('0123456789ABCDEF0123456789ABCDEF01234567')\n";
+                std::fs::write(checkout.join("PKGBUILD"), tampered_pkgbuild)?;
+
+                let archives = tempfile::Builder::new()
+                    .permissions(std::fs::Permissions::from_mode(0o700))
+                    .tempdir_in(fixture)?;
+                let archive = archives.path().join("demo-1-1-any.pkg.tar.gz");
+                write_pkg_archive(
+                    &archive,
+                    "pkgname = demo\npkgbase = demo\npkgver = 1-1\n",
+                    Some(hook),
+                );
+                let mut settings = Settings::default();
+                settings.aur.allow_network = false;
+                settings.aur.build_method = AurBuildMethod::Native;
+                settings.aur.allow_unsafe_builds = false;
+                let client = AurClient {
+                    build_dir,
+                    settings,
+                    package_base_locks: Arc::new(dashmap::DashMap::new()),
+                    attended: Some(false),
+                };
+                let env = client.makepkg_env(&checkout).await?;
+                let error = client
+                    .authorize_with_paired_build(
+                        std::slice::from_ref(&archive),
+                        &source,
+                        "demo",
+                        &["demo".to_owned()],
+                        &["demo".to_owned()],
+                        true,
+                        &checkout,
+                        &env,
+                    )
+                    .await
+                    .expect_err("secondary native build without allow_unsafe_builds must fail");
+                assert!(
+                    error.to_string().contains("Native AUR builds are disabled"),
+                    "paired build must ignore tampered disk PKGBUILD and reach run_build: {error:#}"
+                );
+                assert_eq!(
+                    std::fs::read(checkout.join("PKGBUILD"))?,
+                    tampered_pkgbuild,
+                    "paired build must not rewrite host checkout"
+                );
+                assert_eq!(
+                    std::fs::read(checkout.join(".git/host-poison"))?,
+                    b"do-not-mount"
+                );
+                Ok(())
+            })
+        })
     }
 }
 
@@ -12471,12 +12778,19 @@ mod update_error_tests {
             .mode(0o700)
             .create(&gnupg_home)
             .expect("create gnupg_home");
-        let pkgbuild = dir.path().join("PKGBUILD");
+        let pkg_dir = dir.path().join("pkg");
+        std::fs::create_dir(&pkg_dir).expect("create pkg_dir");
         std::fs::write(
-            &pkgbuild,
+            pkg_dir.join("PKGBUILD"),
             "pkgname=demo\npkgver=1\npkgrel=1\nvalidpgpkeys=('0123456789ABCDEF0123456789ABCDEF01234567')\n",
         )
         .expect("write PKGBUILD");
+        std::fs::write(
+            pkg_dir.join(".SRCINFO"),
+            "pkgbase = demo\n\tpkgver = 1\n\tpkgrel = 1\npkgname = demo\n",
+        )
+        .expect("write .SRCINFO");
+        let source = ReviewedSource::capture(&pkg_dir).expect("capture reviewed source");
         let mut settings = Settings::default();
         settings.aur.allow_network = false;
         let client = AurClient {
@@ -12491,7 +12805,7 @@ mod update_error_tests {
                 .build()
                 .expect("runtime");
             let error = runtime
-                .block_on(client.fetch_missing_pgp_keys(&pkgbuild))
+                .block_on(client.fetch_missing_pgp_keys(&source))
                 .expect_err("offline AUR build must refuse outbound keyserver fetch");
             assert!(
                 error
@@ -12500,6 +12814,175 @@ mod update_error_tests {
                 "{error:#}"
             );
         });
+    }
+
+    #[cfg(feature = "pgp")]
+    #[test]
+    #[serial_test::serial]
+    fn fetch_missing_pgp_keys_reads_reviewed_snapshot_not_mutated_disk() {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+        let dir = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .expect("private fixture dir");
+        let gnupg_home = dir.path().join("gnupg");
+        let cache_dir = dir.path().join("cache");
+        let build_dir = dir.path().join("aur");
+        let pkg_dir = build_dir.join("demo");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&gnupg_home)
+            .expect("create gnupg_home");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&cache_dir)
+            .expect("create cache_dir");
+        std::fs::create_dir_all(&pkg_dir).expect("create pkg_dir");
+        std::fs::write(
+            pkg_dir.join("PKGBUILD"),
+            b"pkgname=demo\npkgver=1\npkgrel=1\n",
+        )
+        .expect("write PKGBUILD");
+        std::fs::write(
+            pkg_dir.join(".SRCINFO"),
+            b"pkgbase = demo\n\tpkgver = 1\n\tpkgrel = 1\npkgname = demo\n",
+        )
+        .expect("write .SRCINFO");
+        let clean_reviewed = ReviewedSource::capture(&pkg_dir).expect("capture clean source");
+
+        // Mutate PKGBUILD on disk after capture to inject a missing key.
+        std::fs::write(
+            pkg_dir.join("PKGBUILD"),
+            b"pkgname=demo\npkgver=1\npkgrel=1\nvalidpgpkeys=('0123456789ABCDEF0123456789ABCDEF01234567')\n",
+        )
+        .expect("mutate PKGBUILD on disk");
+        let offline_reviewed = ReviewedSource::capture(&pkg_dir).expect("capture offline source");
+
+        let mut settings = Settings::default();
+        settings.aur.allow_network = false;
+        let client = AurClient {
+            build_dir,
+            settings,
+            package_base_locks: Arc::new(dashmap::DashMap::new()),
+            attended: Some(false),
+        };
+
+        let (cert, _) = sequoia_openpgp::cert::CertBuilder::new()
+            .add_userid("OMG Reviewed PGP <reviewed@example.invalid>")
+            .generate()
+            .expect("generate cert");
+        let fpr = cert.fingerprint().to_hex();
+        crate::core::security::keyserver::import_key_into_gnupg(&cert, &gnupg_home)
+            .expect("import cert into gnupg_home");
+
+        let keyed_pkg = dir.path().join("keyed");
+        std::fs::create_dir(&keyed_pkg).expect("create keyed_pkg");
+        std::fs::write(
+            keyed_pkg.join("PKGBUILD"),
+            format!("pkgname=demo\npkgver=1\npkgrel=1\nvalidpgpkeys=('{fpr}')\n"),
+        )
+        .expect("write keyed PKGBUILD");
+        std::fs::write(
+            keyed_pkg.join(".SRCINFO"),
+            b"pkgbase = demo\n\tpkgver = 1\n\tpkgrel = 1\npkgname = demo\n",
+        )
+        .expect("write keyed .SRCINFO");
+        let keyed_reviewed = ReviewedSource::capture(&keyed_pkg).expect("capture keyed source");
+        // Overwrite PKGBUILD on disk with a different, missing key to prove no disk re-read.
+        std::fs::write(
+            keyed_pkg.join("PKGBUILD"),
+            b"pkgname=demo\npkgver=1\npkgrel=1\nvalidpgpkeys=('FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF')\n",
+        )
+        .expect("tamper keyed PKGBUILD on disk");
+
+        let missing_pkgbuild_source = ReviewedSource {
+            files: BTreeMap::new(),
+            modes: BTreeMap::new(),
+            symlinks: BTreeSet::new(),
+            digest: String::new(),
+            parsed_srcinfo: OnceLock::new(),
+        };
+        let invalid_pkgbuild_source = ReviewedSource {
+            files: BTreeMap::from([(
+                PathBuf::from("PKGBUILD"),
+                b"pkgname=demo\nvalidpgpkeys=('unterminated\n".to_vec(),
+            )]),
+            modes: BTreeMap::new(),
+            symlinks: BTreeSet::new(),
+            digest: String::new(),
+            parsed_srcinfo: OnceLock::new(),
+        };
+
+        temp_env::with_vars(
+            [
+                ("GNUPGHOME", Some(gnupg_home.as_os_str())),
+                ("OMG_CACHE_DIR", Some(cache_dir.as_os_str())),
+            ],
+            || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("runtime");
+                runtime.block_on(async {
+                    assert!(
+                        client
+                            .fetch_missing_pgp_keys(&clean_reviewed)
+                            .await
+                            .expect("clean reviewed snapshot has no keys")
+                            .is_none()
+                    );
+
+                    let keyring = client
+                        .fetch_missing_pgp_keys(&keyed_reviewed)
+                        .await
+                        .expect("reviewed key must be imported from snapshot, not disk")
+                        .expect("scoped keyring created");
+                    assert!(
+                        crate::core::security::keyserver::is_key_in_gnupg(&fpr, keyring.path())
+                            .expect("verify reviewed key in scoped keyring")
+                    );
+
+                    assert!(
+                        client
+                            .fetch_missing_pgp_keys(&missing_pkgbuild_source)
+                            .await
+                            .is_err()
+                    );
+                    let parse_err = client
+                        .fetch_missing_pgp_keys(&invalid_pkgbuild_source)
+                        .await
+                        .expect_err("malformed reviewed PKGBUILD must fail");
+                    assert!(
+                        parse_err
+                            .to_string()
+                            .contains("Failed to parse reviewed PKGBUILD for PGP keys"),
+                        "{parse_err:#}"
+                    );
+
+                    let lifecycle_guard = client
+                        .acquire_build_lifecycle()
+                        .await
+                        .expect("lifecycle lease");
+                    let authorized = AuthorizedBuild {
+                        lifecycle_guard,
+                        package: "demo".to_owned(),
+                        requested_outputs: vec!["demo".to_owned()],
+                        reviewed_digest: offline_reviewed,
+                    };
+                    let offline_err = client
+                        .install_authorized_package_outputs(authorized, None)
+                        .await
+                        .expect_err("offline missing PGP key must fail inside build pipeline");
+                    assert!(
+                        offline_err.to_string().contains(
+                            "outbound keyserver fetch is disabled when aur.allow_network=false"
+                        ),
+                        "{offline_err:#}"
+                    );
+                });
+            },
+        );
     }
 
     #[test]
@@ -13095,12 +13578,19 @@ mod update_error_tests {
         // Import cert into source_home and verify offline fetch_missing_pgp_keys reuses present key.
         crate::core::security::keyserver::import_key_into_gnupg(&cert, &source_home)
             .expect("import into source_home");
-        let pkgbuild = dir.path().join("PKGBUILD");
+        let pkg_dir = dir.path().join("pkg");
+        std::fs::create_dir(&pkg_dir).expect("create pkg_dir");
         std::fs::write(
-            &pkgbuild,
+            pkg_dir.join("PKGBUILD"),
             format!("pkgname=demo\npkgver=1\npkgrel=1\nvalidpgpkeys=('{fpr}')\n"),
         )
         .expect("write PKGBUILD");
+        std::fs::write(
+            pkg_dir.join(".SRCINFO"),
+            "pkgbase = demo\n\tpkgver = 1\n\tpkgrel = 1\npkgname = demo\n",
+        )
+        .expect("write .SRCINFO");
+        let source = ReviewedSource::capture(&pkg_dir).expect("capture reviewed source");
         let mut settings = Settings::default();
         settings.aur.allow_network = false;
         let client = AurClient {
@@ -13120,7 +13610,7 @@ mod update_error_tests {
                     .build()
                     .expect("runtime");
                 let keyring = runtime
-                    .block_on(client.fetch_missing_pgp_keys(&pkgbuild))
+                    .block_on(client.fetch_missing_pgp_keys(&source))
                     .expect("offline reuse of present PGP key")
                     .expect("scoped keyring created");
                 assert!(

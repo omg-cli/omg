@@ -69,6 +69,23 @@ async fn review_generic_install_items(
     }
     Ok(())
 }
+
+fn build_generic_install_changes(
+    backend_name: &str,
+    infos: &[crate::core::Package],
+) -> Vec<crate::core::history::PackageChange> {
+    infos
+        .iter()
+        .map(|info| crate::core::history::PackageChange {
+            architecture: None,
+            name: info.name.clone(),
+            old_version: None,
+            new_version: Some(info.version.version_string()),
+            source: backend_name.to_owned(),
+        })
+        .collect()
+}
+
 pub async fn install(packages: &[String]) -> Result<()> {
     let pm = get_package_manager()?;
     let backend = crate::package_managers::resolve_backend()?;
@@ -90,6 +107,7 @@ pub async fn install(packages: &[String]) -> Result<()> {
             .with_context(|| format!("Package not found: {package}"))?;
         infos.push(info);
     }
+    let changes = build_generic_install_changes(pm.name(), &infos);
     review_generic_install_items(
         crate::core::paths::test_mode(),
         &policy,
@@ -99,23 +117,53 @@ pub async fn install(packages: &[String]) -> Result<()> {
         origin,
     )
     .await?;
-    apply_install(pm.as_ref(), packages, "Installed").await
+    apply_install_with_changes(pm.as_ref(), packages, changes, "Installed").await
 }
 
+async fn finish_install_operation<'a, F, Fut>(
+    history: &crate::core::history::HistoryManager,
+    native_operation: Option<
+        std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>>,
+    >,
+    fallback: F,
+    changes: Vec<crate::core::history::PackageChange>,
+) -> Result<()>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<()>>,
+{
+    if let Some(operation) = native_operation {
+        return operation.await;
+    }
+    let result = fallback().await;
+    history.finish_operation(
+        crate::core::history::TransactionType::Install,
+        changes,
+        result,
+    )
+}
+
+#[cfg(feature = "fedora")]
 async fn apply_install(pm: &dyn PackageManager, packages: &[String], summary: &str) -> Result<()> {
+    apply_install_with_changes(pm, packages, Vec::new(), summary).await
+}
+
+async fn apply_install_with_changes(
+    pm: &dyn PackageManager,
+    packages: &[String],
+    changes: Vec<crate::core::history::PackageChange>,
+    summary: &str,
+) -> Result<()> {
     let pkg_count = crate::cli::packages::common::pluralize_packages(packages.len());
     modern_ui::print_phase_header("📦", "Install", &pkg_count);
 
     let history = crate::core::history::HistoryManager::new()?;
-    if let Some(operation) = pm.transact_with_history(
+    let native_operation = pm.transact_with_history(
         crate::core::history::TransactionType::Install,
         packages,
         Some(&history),
-    ) {
-        operation.await?;
-    } else {
-        pm.install(packages).await?;
-    }
+    );
+    finish_install_operation(&history, native_operation, || pm.install(packages), changes).await?;
 
     modern_ui::print_success_with_packages(&format!("{summary} {pkg_count}"), packages);
     crate::core::usage::track_install_result(packages, true);
@@ -409,5 +457,162 @@ mod tests {
         )
         .await?;
         Ok(())
+    }
+
+    fn ready_ok() -> std::future::Ready<anyhow::Result<()>> {
+        std::future::ready(Ok(()))
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn finish_install_operation_handles_native_and_fallback_history() -> anyhow::Result<()> {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use crate::core::history::{HistoryManager, PackageChange, TransactionType};
+
+        let directory = tempfile::tempdir()?;
+        let data = directory.path().to_str().expect("tempdir path is UTF-8");
+        temp_env::with_vars(
+            [
+                ("OMG_TEST_MODE", Some("1")),
+                ("OMG_NATIVE_TEST_DATA_DIR", Some("1")),
+                ("OMG_DATA_DIR", Some(data)),
+            ],
+            || {
+                let history = HistoryManager::new_in(directory.path().join("history.json"))?;
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()?;
+                let native_ran = Arc::new(AtomicBool::new(false));
+                let flag = Arc::clone(&native_ran);
+                let native: std::pin::Pin<
+                    Box<dyn std::future::Future<Output = anyhow::Result<()>> + Send>,
+                > = Box::pin(async move {
+                    flag.store(true, Ordering::SeqCst);
+                    Ok(())
+                });
+                let changes = vec![PackageChange {
+                    architecture: None,
+                    name: "wget".to_owned(),
+                    old_version: None,
+                    new_version: Some("1.21.4".to_owned()),
+                    source: "homebrew".to_owned(),
+                }];
+                runtime.block_on(async {
+                    super::finish_install_operation(&history, Some(native), ready_ok, Vec::new())
+                        .await?;
+                    assert!(native_ran.load(Ordering::SeqCst));
+                    assert!(history.load()?.is_empty());
+
+                    super::finish_install_operation(&history, None, ready_ok, changes.clone())
+                        .await?;
+
+                    let err = super::finish_install_operation(
+                        &history,
+                        None,
+                        || std::future::ready(Err(anyhow::anyhow!("fallback install failed"))),
+                        changes,
+                    )
+                    .await
+                    .expect_err("fallback error must propagate");
+                    assert!(
+                        err.to_string().contains("fallback install failed"),
+                        "{err:#}"
+                    );
+                    Ok::<_, anyhow::Error>(())
+                })?;
+
+                let transactions = history.load()?;
+                assert_eq!(transactions.len(), 2);
+                assert_eq!(transactions[0].transaction_type, TransactionType::Install);
+                assert!(transactions[0].success);
+                assert_eq!(transactions[0].changes[0].name, "wget");
+                assert_eq!(
+                    transactions[0].changes[0].new_version.as_deref(),
+                    Some("1.21.4")
+                );
+                assert_eq!(transactions[0].changes[0].source, "homebrew");
+                assert_eq!(transactions[1].transaction_type, TransactionType::Install);
+                assert!(!transactions[1].success);
+                assert_eq!(transactions[1].changes[0].name, "wget");
+                Ok(())
+            },
+        )
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[serial_test::serial]
+    fn generic_install_records_history_in_mock_mode() -> anyhow::Result<()> {
+        use crate::core::history::{HistoryManager, TransactionType};
+
+        let directory = tempfile::tempdir()?;
+        let data = directory.path().to_str().expect("tempdir path is UTF-8");
+        temp_env::with_vars(
+            [
+                ("OMG_TEST_MODE", Some("1")),
+                ("OMG_TEST_DISTRO", Some("macos")),
+                ("OMG_DISABLE_DAEMON", Some("1")),
+                ("OMG_NATIVE_TEST_DATA_DIR", Some("1")),
+                ("OMG_DATA_DIR", Some(data)),
+                ("OMG_CONFIG_DIR", Some(data)),
+            ],
+            || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()?;
+                runtime.block_on(super::install(&["git".to_string()]))?;
+                let transactions =
+                    HistoryManager::new_in(directory.path().join("history.json"))?.load()?;
+                assert_eq!(transactions.len(), 1);
+                assert_eq!(transactions[0].transaction_type, TransactionType::Install);
+                assert!(transactions[0].success);
+                assert_eq!(transactions[0].changes.len(), 1);
+                assert_eq!(transactions[0].changes[0].name, "git");
+                assert_eq!(
+                    transactions[0].changes[0].new_version.as_deref(),
+                    Some("2.43.0")
+                );
+                assert_eq!(transactions[0].changes[0].source, "homebrew");
+                Ok(())
+            },
+        )
+    }
+
+    #[cfg(all(feature = "fedora", debug_assertions))]
+    #[test]
+    #[serial_test::serial]
+    fn fedora_apply_install_wrapper_records_fallback_history() -> anyhow::Result<()> {
+        use crate::core::history::{HistoryManager, TransactionType};
+        use crate::package_managers::PackageManager as _;
+
+        let directory = tempfile::tempdir()?;
+        let data = directory.path().to_str().expect("tempdir path is UTF-8");
+        temp_env::with_vars(
+            [
+                ("OMG_TEST_MODE", Some("1")),
+                ("OMG_NATIVE_TEST_DATA_DIR", Some("1")),
+                ("OMG_DATA_DIR", Some(data)),
+            ],
+            || {
+                let pm = MockPackageManager::new_in("fedora", directory.path());
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()?;
+                runtime.block_on(async {
+                    super::apply_install(&pm, &["git".to_string()], "Install request complete for")
+                        .await?;
+                    assert!(pm.is_installed("git").await?);
+                    Ok::<_, anyhow::Error>(())
+                })?;
+                let transactions =
+                    HistoryManager::new_in(directory.path().join("history.json"))?.load()?;
+                assert_eq!(transactions.len(), 1);
+                assert_eq!(transactions[0].transaction_type, TransactionType::Install);
+                assert!(transactions[0].success);
+                Ok(())
+            },
+        )
     }
 }

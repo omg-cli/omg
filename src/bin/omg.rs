@@ -169,10 +169,31 @@ fn try_fast_elevated(
     reexec_elevated: bool,
     parent_records: bool,
 ) -> Option<Result<()>> {
+    try_fast_elevated_with(
+        args,
+        reexec_elevated,
+        omg_lib::core::privilege::is_root(),
+        parent_records,
+        omg_lib::package_managers::execute_transaction,
+    )
+}
+
+#[cfg(feature = "arch")]
+fn try_fast_elevated_with(
+    args: &[String],
+    reexec_elevated: bool,
+    elevated_root: bool,
+    parent_records: bool,
+    execute_install: impl FnOnce(
+        Vec<String>,
+        omg_lib::package_managers::TransactionKind,
+        Option<&mut alpm::Alpm>,
+    ) -> Result<()>,
+) -> Option<Result<()>> {
     // The internal argv marker selects this path. An environment flag is not
     // accepted because permissive sudoers `env_keep`/`SETENV` rules can carry
     // caller-controlled values into the root process.
-    if !(reexec_elevated && omg_lib::core::privilege::is_root()) {
+    if !(reexec_elevated && elevated_root) {
         return None;
     }
 
@@ -231,12 +252,11 @@ fn try_fast_elevated(
                 .iter()
                 .any(|package| omg_lib::core::security::is_local_package_file(package));
             let kind = if is_local_artifact {
-                omg_lib::package_managers::TransactionKind::InstallAurArtifact
+                omg_lib::package_managers::TransactionKind::InstallLocalArchive
             } else {
                 omg_lib::package_managers::TransactionKind::Install
             };
-            let result =
-                omg_lib::package_managers::execute_transaction(packages.clone(), kind, None);
+            let result = execute_install(packages.clone(), kind, None);
             if result.is_ok() {
                 print_fast_success(&packages, "installed");
             }
@@ -2157,6 +2177,101 @@ mod fast_path_tests {
             parse_fast_counter_cmd(&args(&["omg", "--json", "ec"])),
             None
         );
+    }
+
+    #[cfg(feature = "arch")]
+    #[test]
+    #[serial_test::serial]
+    fn fast_elevated_install_classifies_local_archives_as_local_archive() {
+        use omg_lib::package_managers::TransactionKind;
+
+        temp_env::with_var("OMG_TEST_MODE", None::<&str>, || {
+            let mut seen = None;
+            let local_argv = args(&[
+                "omg",
+                "install",
+                "--",
+                "/var/cache/pkg/example-1.0-1-x86_64.pkg.tar.zst",
+            ]);
+            let local_result = super::try_fast_elevated_with(
+                &local_argv,
+                true,
+                true,
+                true,
+                |pkgs, kind, _: Option<&mut alpm::Alpm>| {
+                    seen = Some((pkgs, kind));
+                    Ok(())
+                },
+            );
+            assert!(local_result.expect("local fast elevated install").is_ok());
+            assert_eq!(
+                seen,
+                Some((
+                    vec!["/var/cache/pkg/example-1.0-1-x86_64.pkg.tar.zst".to_owned()],
+                    TransactionKind::InstallLocalArchive,
+                ))
+            );
+
+            let mut repo_seen = None;
+            let repo_argv = args(&["omg", "install", "--", "ripgrep"]);
+            let repo_result = super::try_fast_elevated_with(
+                &repo_argv,
+                true,
+                true,
+                true,
+                |pkgs, kind, _: Option<&mut alpm::Alpm>| {
+                    repo_seen = Some((pkgs, kind));
+                    Ok(())
+                },
+            );
+            assert!(repo_result.expect("repo fast elevated install").is_ok());
+            assert_eq!(
+                repo_seen,
+                Some((vec!["ripgrep".to_owned()], TransactionKind::Install))
+            );
+
+            let mut mixed_seen = None;
+            let mixed_argv = args(&[
+                "omg",
+                "install",
+                "--",
+                "ripgrep",
+                "/tmp/local-1.0-1-any.pkg.tar.zst",
+            ]);
+            let mixed_result = super::try_fast_elevated_with(
+                &mixed_argv,
+                true,
+                true,
+                true,
+                |pkgs, kind, _: Option<&mut alpm::Alpm>| {
+                    mixed_seen = Some((pkgs, kind));
+                    anyhow::bail!("simulated install failure")
+                },
+            );
+            assert!(mixed_result.expect("mixed fast elevated install").is_err());
+            assert_eq!(
+                mixed_seen,
+                Some((
+                    vec![
+                        "ripgrep".to_owned(),
+                        "/tmp/local-1.0-1-any.pkg.tar.zst".to_owned(),
+                    ],
+                    TransactionKind::InstallLocalArchive,
+                ))
+            );
+
+            let invalid_argv = args(&["omg", "install", "--", "/tmp/../evil.pkg.tar.zst"]);
+            assert!(
+                super::try_fast_elevated_with(
+                    &invalid_argv,
+                    true,
+                    true,
+                    true,
+                    omg_lib::package_managers::execute_transaction,
+                )
+                .is_none()
+            );
+        });
     }
 
     #[cfg(feature = "arch")]

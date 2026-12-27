@@ -851,4 +851,132 @@ mod coverage_tests {
         })
         .expect("project manager dispatch invokes verify closure and returns early");
     }
+
+    #[test]
+    #[serial_test::serial]
+    fn ensure_js_package_manager_keeps_registry_environment_clean() {
+        let sandbox = TempDir::new().expect("sandbox tempdir");
+        let bin_dir = sandbox.path().join("bin");
+        fs::create_dir_all(&bin_dir).expect("create bin dir");
+        for manager in ["pnpm", "yarn"] {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let path = bin_dir.join(manager);
+                fs::write(&path, "#!/bin/sh\nexit 0\n").expect("write manager shim");
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o755))
+                    .expect("chmod manager shim");
+            }
+            #[cfg(not(unix))]
+            {
+                let path = bin_dir.join(format!("{manager}.cmd"));
+                fs::write(&path, "@echo off\r\nexit /b 0\r\n").expect("write manager shim");
+            }
+        }
+
+        crate::core::security::project_lock::with_clean_registry_env(|| {
+            let mut npm_cmd = Command::new("npm");
+            npm_cmd.arg("ci");
+            ensure_js_package_manager(&mut npm_cmd).expect("ensure npm");
+            assert!(
+                npm_cmd.get_envs().any(|(k, v)| {
+                    k == OsStr::new("COREPACK_ENABLE_NETWORK") && v == Some(OsStr::new("0"))
+                }),
+                "ensure_js_package_manager must set COREPACK_ENABLE_NETWORK=0 on npm"
+            );
+            assert!(
+                crate::core::security::project_lock::registry_environment_clean(&npm_cmd),
+                "ensure_js_package_manager must keep npm command clean"
+            );
+
+            for manager in ["pnpm", "yarn"] {
+                let mut cmd = Command::new(manager);
+                cmd.arg("install").env("PATH", bin_dir.as_os_str());
+                ensure_js_package_manager(&mut cmd).expect("ensure js package manager");
+                assert!(
+                    cmd.get_envs().any(|(k, v)| {
+                        k == OsStr::new("COREPACK_ENABLE_NETWORK") && v == Some(OsStr::new("0"))
+                    }),
+                    "ensure_js_package_manager must set COREPACK_ENABLE_NETWORK=0 on {manager}"
+                );
+                assert!(
+                    crate::core::security::project_lock::registry_environment_clean(&cmd),
+                    "ensure_js_package_manager must keep {manager} command clean"
+                );
+            }
+
+            temp_env::with_var("COREPACK_ENABLE_NETWORK", Some("1"), || {
+                let mut cmd = Command::new("pnpm");
+                cmd.arg("install").env("PATH", bin_dir.as_os_str());
+                ensure_js_package_manager(&mut cmd).expect("ensure pnpm overrides ambient var");
+                assert!(
+                    crate::core::security::project_lock::registry_environment_clean(&cmd),
+                    "overriding ambient COREPACK_ENABLE_NETWORK=1 to 0 must be clean"
+                );
+            });
+
+            temp_env::with_var("COREPACK_HOME", Some(sandbox.path()), || {
+                let mut cmd = Command::new("pnpm");
+                cmd.arg("install").env("PATH", bin_dir.as_os_str());
+                ensure_js_package_manager(&mut cmd).expect("ensure pnpm");
+                assert!(
+                    !crate::core::security::project_lock::registry_environment_clean(&cmd),
+                    "ambient COREPACK_HOME must still fail registry_environment_clean"
+                );
+            });
+
+            #[cfg(unix)]
+            {
+                let home = sandbox.path().join("home");
+                let cache = sandbox.path().join("cache");
+                let config = sandbox.path().join("config");
+                let pnpm_proj = sandbox.path().join("pnpm-proj");
+                let yarn_proj = sandbox.path().join("yarn-proj");
+                for dir in [&home, &cache, &config, &pnpm_proj, &yarn_proj] {
+                    fs::create_dir_all(dir).expect("mkdir");
+                }
+                fs::write(
+                    pnpm_proj.join("package.json"),
+                    br#"{"name":"p","version":"1.0.0"}"#,
+                )
+                .expect("write pnpm package.json");
+                fs::write(
+                    pnpm_proj.join("pnpm-lock.yaml"),
+                    b"lockfileVersion: '9.0'\n",
+                )
+                .expect("write pnpm-lock.yaml");
+                fs::write(
+                    yarn_proj.join("package.json"),
+                    br#"{"name":"y","packageManager":"yarn@4.5.0"}"#,
+                )
+                .expect("write yarn package.json");
+                fs::write(yarn_proj.join("yarn.lock"), b"__metadata:\n  version: 8\n")
+                    .expect("write yarn.lock");
+
+                temp_env::with_vars(
+                    [
+                        ("HOME", Some(home.as_os_str())),
+                        ("OMG_CACHE_DIR", Some(cache.as_os_str())),
+                        ("OMG_CONFIG_DIR", Some(config.as_os_str())),
+                        ("OMG_TEST_MODE", Some(OsStr::new("1"))),
+                        ("PATH", Some(bin_dir.as_os_str())),
+                        ("LOCALAPPDATA", None),
+                        ("APPDATA", None),
+                    ],
+                    || {
+                        for (manager, proj) in [("pnpm", &pnpm_proj), ("yarn", &yarn_proj)] {
+                            let mut cmd = Command::new(manager);
+                            cmd.arg("install").current_dir(proj);
+                            ensure_js_package_manager(&mut cmd).expect("ensure js package manager");
+                            assert!(
+                                project_manager::execute(manager, &cmd, proj, || Ok(()))
+                                    .expect("project_manager::execute succeeds after ensure_js_package_manager"),
+                                "{manager} execute must handle reviewed install"
+                            );
+                        }
+                    },
+                );
+            }
+        });
+    }
 }

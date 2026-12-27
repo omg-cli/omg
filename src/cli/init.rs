@@ -1468,63 +1468,74 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn init_helpers_cover_daemon_skip_build_profile_save_and_env_capture() {
-        let mut stdout = io::stdout();
-        configure_daemon_startup(&mut stdout, DaemonStartup::Manual)
-            .await
-            .expect("manual daemon");
+        const NAME: &str =
+            "cli::init::tests::init_helpers_cover_daemon_skip_build_profile_save_and_env_capture";
+        if !Settings::rerun_test_unprivileged(NAME) {
+            assert!(
+                !crate::core::is_root(),
+                "init helper fixture must run as an ordinary user"
+            );
+            let mut stdout = io::stdout();
+            configure_daemon_startup(&mut stdout, DaemonStartup::Manual)
+                .await
+                .expect("manual daemon");
 
-        let mut hardened = Settings::default();
-        hardened.aur.security_profile = crate::config::AurSecurityProfile::Hardened;
-        let cfg = BuildRecommendation {
-            makeflags: "-j4".to_string(),
-            enable_ccache: true,
-            enable_sccache: false,
-            disable_secure_makepkg: true,
-            build_concurrency: 2,
-            explanation: Vec::new(),
-        };
-        apply_build_config_to_settings(&mut hardened, &cfg);
-        assert!(hardened.aur.secure_makepkg);
+            let mut hardened = Settings::default();
+            hardened.aur.security_profile = crate::config::AurSecurityProfile::Hardened;
+            let cfg = BuildRecommendation {
+                makeflags: "-j4".to_string(),
+                enable_ccache: true,
+                enable_sccache: false,
+                disable_secure_makepkg: true,
+                build_concurrency: 2,
+                explanation: Vec::new(),
+            };
+            apply_build_config_to_settings(&mut hardened, &cfg);
+            assert!(hardened.aur.secure_makepkg);
 
-        let mut standard = Settings::default();
-        standard.aur.security_profile = crate::config::AurSecurityProfile::Standard;
-        apply_build_config_to_settings(&mut standard, &cfg);
-        assert!(!standard.aur.secure_makepkg);
+            let mut standard = Settings::default();
+            standard.aur.security_profile = crate::config::AurSecurityProfile::Standard;
+            apply_build_config_to_settings(&mut standard, &cfg);
+            assert!(!standard.aur.secure_makepkg);
 
-        let mut buf = Vec::new();
-        report_build_settings_save_result(&mut buf, Ok(())).expect("ok save");
-        let err = report_build_settings_save_result(&mut buf, Err(anyhow::anyhow!("disk full")))
-            .expect_err("failed save");
-        assert!(err.to_string().contains("Failed to save build settings"));
+            let mut buf = Vec::new();
+            report_build_settings_save_result(&mut buf, Ok(())).expect("ok save");
+            let err =
+                report_build_settings_save_result(&mut buf, Err(anyhow::anyhow!("disk full")))
+                    .expect_err("failed save");
+            assert!(err.to_string().contains("Failed to save build settings"));
 
-        let dir = tempfile::tempdir().expect("tempdir");
-        let lock = dir.path().join("omg.lock");
-        let state = crate::core::env::fingerprint::EnvironmentState {
-            schema_version: crate::core::env::fingerprint::EnvironmentState::SCHEMA_VERSION,
-            runtimes: std::collections::BTreeMap::new(),
-            packages: Vec::new(),
-            timestamp: 0,
-            hash: String::new(),
-        };
-        report_env_capture_result(&mut stdout, &lock, Ok(state)).expect("ok capture");
-        assert!(lock.is_file());
-        report_env_capture_result(&mut stdout, &lock, Err(anyhow::anyhow!("unavailable")))
-            .expect("skipped capture");
+            let dir = tempfile::tempdir().expect("tempdir");
+            let lock = dir.path().join("omg.lock");
+            let state = crate::core::env::fingerprint::EnvironmentState {
+                schema_version: crate::core::env::fingerprint::EnvironmentState::SCHEMA_VERSION,
+                runtimes: std::collections::BTreeMap::new(),
+                packages: Vec::new(),
+                timestamp: 0,
+                hash: String::new(),
+            };
+            report_env_capture_result(&mut stdout, &lock, Ok(state)).expect("ok capture");
+            assert!(lock.is_file());
+            report_env_capture_result(&mut stdout, &lock, Err(anyhow::anyhow!("unavailable")))
+                .expect("skipped capture");
 
-        let mut stdout2 = io::stdout();
-        let mut out_buf = Vec::new();
-        let load_default = || Ok(Settings::default());
-        let save_noop = |_: &Settings| Ok(());
-        apply_build_config_with(&mut out_buf, &cfg, load_default, save_noop)
-            .expect("apply build config");
-        assert!(apply_build_config_with(&mut FailWriter, &cfg, load_default, save_noop).is_err());
-        assert!(report_build_settings_save_result(&mut FailWriter, Ok(())).is_err());
-        io::Write::flush(&mut FailWriter).expect("flush");
+            let mut stdout2 = io::stdout();
+            let mut out_buf = Vec::new();
+            let load_default = || Ok(Settings::default());
+            let save_noop = |_: &Settings| Ok(());
+            apply_build_config_with(&mut out_buf, &cfg, load_default, save_noop)
+                .expect("apply build config");
+            assert!(
+                apply_build_config_with(&mut FailWriter, &cfg, load_default, save_noop).is_err()
+            );
+            assert!(report_build_settings_save_result(&mut FailWriter, Ok(())).is_err());
+            io::Write::flush(&mut FailWriter).expect("flush");
 
-        let cfg_dir = tempfile::tempdir().expect("cfg dir");
-        temp_env::with_var("OMG_CONFIG_DIR", Some(cfg_dir.path()), || {
-            apply_build_config(&mut stdout2, &cfg).expect("apply build config to isolated dir");
-        });
+            let cfg_dir = tempfile::tempdir().expect("cfg dir");
+            temp_env::with_var("OMG_CONFIG_DIR", Some(cfg_dir.path()), || {
+                apply_build_config(&mut stdout2, &cfg).expect("apply build config to isolated dir");
+            });
+        }
     }
 
     struct FailWriter;
@@ -1696,48 +1707,57 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn run_interactive_executes_full_wizard_flow_with_scripted_menus() {
-        let _ = interactive_terminal_available();
+        const NAME: &str =
+            "cli::init::tests::run_interactive_executes_full_wizard_flow_with_scripted_menus";
+        if !Settings::rerun_test_unprivileged(NAME) {
+            assert!(
+                !crate::core::is_root(),
+                "interactive init fixture must run as an ordinary user"
+            );
+            let _ = interactive_terminal_available();
 
-        let dir = tempfile::tempdir().expect("tempdir");
-        let home = dir.path().join("home");
-        let config = dir.path().join("config");
-        std::fs::create_dir_all(&home).expect("mkdir home");
-        std::fs::create_dir_all(&config).expect("mkdir config");
+            let dir = tempfile::tempdir().expect("tempdir");
+            let home = dir.path().join("home");
+            let config = dir.path().join("config");
+            std::fs::create_dir_all(&home).expect("mkdir home");
+            std::fs::create_dir_all(&config).expect("mkdir config");
 
-        let mut choices = vec![1, 3, 0];
-        choices.extend(
-            supports_aur_build_config(crate::core::env::distro::detect_distro()).then_some(1),
-        );
-        choices.push(1);
-        let _guard = InteractiveTestGuard::new(Some(true), &choices);
+            let mut choices = vec![1, 3, 0];
+            choices.extend(
+                supports_aur_build_config(crate::core::env::distro::detect_distro()).then_some(1),
+            );
+            choices.push(1);
+            let _guard = InteractiveTestGuard::new(Some(true), &choices);
 
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("tokio runtime");
-        temp_env::with_vars(
-            [
-                ("HOME", Some(home.as_os_str())),
-                ("OMG_CONFIG_DIR", Some(config.as_os_str())),
-                ("SHELL", Some(std::ffi::OsStr::new("/bin/bash"))),
-                ("OMG_DISABLE_DAEMON", Some(std::ffi::OsStr::new("1"))),
-            ],
-            || {
-                rt.block_on(run_interactive(false, false))
-                    .expect("interactive wizard flow");
-            },
-        );
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("tokio runtime");
+            temp_env::with_vars(
+                [
+                    ("HOME", Some(home.as_os_str())),
+                    ("OMG_CONFIG_DIR", Some(config.as_os_str())),
+                    ("SHELL", Some(std::ffi::OsStr::new("/bin/bash"))),
+                    ("OMG_DISABLE_DAEMON", Some(std::ffi::OsStr::new("1"))),
+                ],
+                || {
+                    rt.block_on(run_interactive(false, false))
+                        .expect("interactive wizard flow");
+                },
+            );
 
-        let bashrc = std::fs::read_to_string(home.join(".bashrc")).expect("bashrc created");
-        assert!(bashrc.contains("omg hook bash"));
+            let bashrc = std::fs::read_to_string(home.join(".bashrc")).expect("bashrc created");
+            assert!(bashrc.contains("omg hook bash"));
 
-        let _ = (!std::io::stdin().is_terminal() && !std::io::stdout().is_terminal()).then(|| {
-            run_menu(
-                &mut io::stdout(),
-                &[0usize],
-                0,
-                std::string::ToString::to_string,
-            )
-        });
+            let _ =
+                (!std::io::stdin().is_terminal() && !std::io::stdout().is_terminal()).then(|| {
+                    run_menu(
+                        &mut io::stdout(),
+                        &[0usize],
+                        0,
+                        std::string::ToString::to_string,
+                    )
+                });
+        }
     }
 }

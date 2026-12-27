@@ -79,8 +79,14 @@ fn read_control_from_tar<R: std::io::Read>(reader: R) -> Result<String> {
 /// Read the authoritative `Package:` name from a local `.deb` archive so
 /// renaming the `.deb` file cannot bypass `banned_packages` policy rules.
 fn extract_deb_package_name(path: &std::path::Path) -> Result<String> {
-    let file = std::fs::File::open(path)
-        .with_context(|| format!("Failed to open local Debian package: {}", path.display()))?;
+    let file = crate::core::security::artifact::ArchiveSnapshot::capture(path)
+        .with_context(|| {
+            format!(
+                "Failed to open local Debian package: {}",
+                crate::core::security::artifact::display_target(&path.to_string_lossy())
+            )
+        })?
+        .reader()?;
     let mut archive = ar::Archive::new(file);
     while let Some(entry) = archive.next_entry() {
         let entry = entry.context("Failed to read Debian .deb ar archive entry")?;
@@ -155,6 +161,38 @@ fn resolve_apt_review_inventory(
     }
 }
 
+fn local_deb_install_change(control_name: String) -> crate::core::history::PackageChange {
+    crate::core::history::PackageChange {
+        architecture: None,
+        name: control_name,
+        old_version: None,
+        new_version: None,
+        source: "local".to_owned(),
+    }
+}
+
+fn repo_install_change(
+    selector: &str,
+    selected_name: &str,
+    selected_version: &crate::package_managers::types::Version,
+) -> crate::core::history::PackageChange {
+    let (base_name, selected_arch) = selected_name
+        .split_once(':')
+        .map_or((selected_name, None), |(base, arch)| (base, Some(arch)));
+    let architecture = selector
+        .split_once(':')
+        .map(|(_, arch)| arch)
+        .or(selected_arch)
+        .map(str::to_owned);
+    crate::core::history::PackageChange {
+        architecture,
+        name: base_name.to_owned(),
+        old_version: None,
+        new_version: Some(selected_version.version_string()),
+        source: "apt".to_owned(),
+    }
+}
+
 pub async fn install(packages: &[String]) -> Result<()> {
     crate::core::security::validate_debian_package_names_or_files(packages)?;
     let pm = get_package_manager()?;
@@ -163,6 +201,7 @@ pub async fn install(packages: &[String]) -> Result<()> {
     let vulnerability_scanner = crate::core::security::vulnerability::VulnerabilityScanner::new();
     let mut install_targets = Vec::with_capacity(packages.len());
     let mut fallback_inventory = Vec::with_capacity(packages.len());
+    let mut changes = Vec::with_capacity(packages.len());
     for package in packages {
         if crate::core::security::is_local_debian_package_file(package) {
             let deb_path = std::path::PathBuf::from(package);
@@ -176,6 +215,7 @@ pub async fn install(packages: &[String]) -> Result<()> {
                 None,
                 crate::core::security::SecurityGrade::Community,
             )?;
+            changes.push(local_deb_install_change(control_name));
             install_targets.push(package.clone());
             continue;
         }
@@ -225,6 +265,7 @@ pub async fn install(packages: &[String]) -> Result<()> {
                 licenses: Vec::new(),
             });
         }
+        changes.push(repo_install_change(name, &selected_name, &selected_version));
         let pinned_name = if name.contains(':') {
             name
         } else {
@@ -279,7 +320,13 @@ pub async fn install(packages: &[String]) -> Result<()> {
     let pkg_count = crate::cli::packages::common::pluralize_packages(packages.len());
     modern_ui::print_phase_header("📦", "Install", &pkg_count);
 
-    pm.install(&install_targets).await?;
+    let history = crate::core::history::HistoryManager::new()?;
+    let result = pm.install(&install_targets).await;
+    history.finish_operation(
+        crate::core::history::TransactionType::Install,
+        changes,
+        result,
+    )?;
 
     let labels = packages
         .iter()
@@ -407,6 +454,8 @@ mod tests {
     use crate::package_managers::types::{SecurityOrigin, SecurityPackage};
 
     fn write_test_deb(path: &std::path::Path, control_contents: &str) -> anyhow::Result<()> {
+        use std::os::unix::fs::OpenOptionsExt as _;
+
         let mut tar_bytes = Vec::new();
         {
             let encoder =
@@ -420,7 +469,12 @@ mod tests {
             tar_builder.append_data(&mut header, "./control", control_contents.as_bytes())?;
             tar_builder.into_inner()?.finish()?;
         }
-        let file = std::fs::File::create(path)?;
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)?;
         let mut ar_builder = ar::Builder::new(file);
         let debian_binary = b"2.0\n";
         let mut header = ar::Header::new(b"debian-binary".to_vec(), debian_binary.len() as u64);
@@ -435,7 +489,11 @@ mod tests {
 
     #[test]
     fn local_deb_policy_check_uses_control_package_name_not_filename() -> anyhow::Result<()> {
-        let dir = tempfile::tempdir()?;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()?;
         let renamed = dir.path().join("harmless-utility.deb");
         write_test_deb(
             &renamed,
@@ -444,6 +502,16 @@ mod tests {
 
         let extracted = extract_deb_package_name(&renamed)?;
         assert_eq!(extracted, "banned-evil");
+
+        let missing = dir.path().join("missing.deb");
+        let missing_err = extract_deb_package_name(&missing)
+            .expect_err("missing local .deb must report open context");
+        assert!(
+            missing_err
+                .to_string()
+                .contains("Failed to open local Debian package:"),
+            "{missing_err:#}"
+        );
 
         let policy = SecurityPolicy {
             banned_packages: vec!["banned-evil".to_owned()],
@@ -462,6 +530,122 @@ mod tests {
         assert!(parse_deb_control_package_name("Version: 1.0\n").is_err());
         assert!(parse_deb_control_package_name("Package: a\nPackage: b\n").is_err());
         Ok(())
+    }
+
+    #[cfg(all(debug_assertions, target_os = "linux"))]
+    #[test]
+    #[serial_test::serial]
+    fn snapshot_inputs_handoff_and_debian_install_record_history() -> anyhow::Result<()> {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        use crate::core::history::{HistoryManager, TransactionType};
+        use crate::core::security::artifact::{SnapshotInputs, is_handoff};
+        use crate::package_managers::mock::MockPackageManager;
+
+        let dir = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()?;
+        let data = dir.path().to_str().expect("tempdir path is UTF-8");
+        let deb_path = dir.path().join("harmless-alias.deb");
+        write_test_deb(
+            &deb_path,
+            "Package: demo-local-deb\nVersion: 1.0-1\nArchitecture: amd64\n",
+        )?;
+        let unlisted_deb = dir.path().join("unlisted-alias.deb");
+        write_test_deb(
+            &unlisted_deb,
+            "Package: unlisted-local-deb\nVersion: 2.0-1\nArchitecture: amd64\n",
+        )?;
+
+        temp_env::with_vars(
+            [
+                ("OMG_TEST_MODE", Some("1")),
+                ("OMG_TEST_DISTRO", Some("debian")),
+                ("OMG_DISABLE_DAEMON", Some("1")),
+                ("OMG_NATIVE_TEST_DATA_DIR", Some("1")),
+                ("OMG_DATA_DIR", Some(data)),
+                ("OMG_CONFIG_DIR", Some(data)),
+            ],
+            || {
+                let deb_arg = deb_path.to_str().expect("deb path is UTF-8").to_owned();
+                let pinned = SnapshotInputs::capture(&[deb_arg])?;
+                assert!(
+                    is_handoff(&pinned.targets[0]),
+                    "local .deb must be rewritten to a sealed handoff token: {}",
+                    pinned.targets[0]
+                );
+                // Remove the source file to prove inspection reads from the sealed snapshot.
+                std::fs::remove_file(&deb_path)?;
+                assert_eq!(
+                    extract_deb_package_name(std::path::Path::new(&pinned.targets[0]))?,
+                    "demo-local-deb"
+                );
+
+                let mock = MockPackageManager::new_in("debian", dir.path());
+                mock.set_available_version(&pinned.targets[0], "1.0-1")?;
+                mock.set_available_version("libc6:i386", "2.36-1")?;
+
+                let unlisted_arg = unlisted_deb
+                    .to_str()
+                    .expect("unlisted deb path is UTF-8")
+                    .to_owned();
+                let pinned_unlisted = SnapshotInputs::capture(&[unlisted_arg])?;
+                assert!(is_handoff(&pinned_unlisted.targets[0]));
+
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()?;
+                runtime.block_on(async {
+                    super::install(&[
+                        pinned.targets[0].clone(),
+                        "git".to_owned(),
+                        "libc6:i386".to_owned(),
+                    ])
+                    .await?;
+
+                    let err = super::install(&pinned_unlisted.targets)
+                        .await
+                        .expect_err("unlisted mock local .deb must fail pm.install");
+                    assert!(err.to_string().contains("not found"), "{err:#}");
+                    Ok::<_, anyhow::Error>(())
+                })?;
+
+                let transactions =
+                    HistoryManager::new_in(dir.path().join("history.json"))?.load()?;
+                assert_eq!(transactions.len(), 2);
+                assert_eq!(transactions[0].transaction_type, TransactionType::Install);
+                assert!(transactions[0].success);
+                assert_eq!(transactions[0].changes.len(), 3);
+                assert_eq!(transactions[0].changes[0].name, "demo-local-deb");
+                assert_eq!(transactions[0].changes[0].architecture, None);
+                assert_eq!(transactions[0].changes[0].new_version, None);
+                assert_eq!(transactions[0].changes[0].source, "local");
+                assert_eq!(transactions[0].changes[1].name, "git");
+                assert_eq!(transactions[0].changes[1].architecture, None);
+                assert_eq!(
+                    transactions[0].changes[1].new_version.as_deref(),
+                    Some("2.39.2")
+                );
+                assert_eq!(transactions[0].changes[1].source, "apt");
+                assert_eq!(transactions[0].changes[2].name, "libc6");
+                assert_eq!(
+                    transactions[0].changes[2].architecture.as_deref(),
+                    Some("i386")
+                );
+                assert_eq!(
+                    transactions[0].changes[2].new_version.as_deref(),
+                    Some("2.36-1")
+                );
+                assert_eq!(transactions[0].changes[2].source, "apt");
+
+                assert_eq!(transactions[1].transaction_type, TransactionType::Install);
+                assert!(!transactions[1].success);
+                assert_eq!(transactions[1].changes.len(), 1);
+                assert_eq!(transactions[1].changes[0].name, "unlisted-local-deb");
+                assert_eq!(transactions[1].changes[0].source, "local");
+                Ok(())
+            },
+        )
     }
 
     #[test]

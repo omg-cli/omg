@@ -213,11 +213,23 @@ async fn read_bounded_stderr(mut stderr: tokio::process::ChildStderr) -> Vec<u8>
     captured
 }
 
+#[cfg(test)]
 pub(super) async fn verify_attestation_with_candidates(
     archive_path: &Path,
     tag: &str,
     candidates: &[&str],
     deadline: Duration,
+) -> Result<bool> {
+    let staging_base = super::attestation_staging_base(crate::core::privilege::is_root());
+    verify_attestation_in(archive_path, tag, candidates, deadline, &staging_base).await
+}
+
+pub(super) async fn verify_attestation_in(
+    archive_path: &Path,
+    tag: &str,
+    candidates: &[&str],
+    deadline: Duration,
+    staging_base: &Path,
 ) -> Result<bool> {
     let repository = attestation_repository(tag)?;
     let signer_workflow = format!("{repository}/.github/workflows/release.yml");
@@ -226,7 +238,7 @@ pub(super) async fn verify_attestation_with_candidates(
     };
     let isolated_config = tempfile::Builder::new()
         .prefix("omg-gh-attestation-")
-        .tempdir()
+        .tempdir_in(staging_base)
         .context("Failed to create isolated GitHub CLI config directory")?;
     let mut command = build_attestation_command(
         &gh,
@@ -445,11 +457,12 @@ mod tests {
 
         crate::cli::modern_ui::configure_output(0, true);
         assert!(
-            verify_attestation_with_candidates(
+            verify_attestation_in(
                 &archive,
                 "v0.2.0",
                 &[gh_path],
                 Duration::from_secs(5),
+                dir.path(),
             )
             .await
             .expect("quiet attestation verify")
@@ -457,11 +470,12 @@ mod tests {
 
         crate::cli::modern_ui::configure_output(0, false);
         assert!(
-            verify_attestation_with_candidates(
+            verify_attestation_in(
                 &archive,
                 "v0.2.0",
                 &[gh_path],
                 Duration::from_secs(5),
+                dir.path(),
             )
             .await
             .expect("normal attestation verify")
@@ -486,11 +500,12 @@ mod tests {
             .expect("chmod fake gh");
         let gh_path = fake_gh.to_str().expect("utf8 path");
 
-        let err = verify_attestation_with_candidates(
+        let err = verify_attestation_in(
             &archive,
             "v0.2.0",
             &[gh_path],
             Duration::from_secs(5),
+            dir.path(),
         )
         .await
         .expect_err("non-zero gh exit must fail");
@@ -500,5 +515,105 @@ mod tests {
         assert!(message.contains("gh stderr: API rate limit exceeded"));
         assert!(!message.contains('\x1b'));
         assert!(message.len() < MAX_ATTESTATION_STDERR_BYTES + 1024);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn verify_attestation_places_isolated_config_in_staging_base() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let staging_base = dir.path().join("trusted-staging");
+        std::fs::create_dir(&staging_base).expect("create staging base");
+        assert_ne!(staging_base, std::env::temp_dir());
+
+        let archive = dir.path().join("archive.tar.gz");
+        std::fs::write(&archive, b"archive").expect("write archive");
+        let marker = dir.path().join("captured-config-env");
+        let fake_gh = dir.path().join("gh");
+        let script = format!(
+            "#!/bin/sh\nprintf '%s\\n%s\\n' \"$GH_CONFIG_DIR\" \"$HOME\" > '{}'\nexit 0\n",
+            marker.display()
+        );
+        std::fs::write(&fake_gh, script).expect("write fake gh");
+        std::fs::set_permissions(&fake_gh, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fake gh");
+        let gh_path = fake_gh.to_str().expect("utf8 gh path");
+
+        assert!(
+            verify_attestation_in(
+                &archive,
+                "v0.2.0",
+                &[gh_path],
+                Duration::from_secs(5),
+                &staging_base,
+            )
+            .await
+            .expect("attestation verify succeeds")
+        );
+
+        let captured = std::fs::read_to_string(&marker).expect("read captured env");
+        let mut lines = captured.lines();
+        let gh_config_dir = lines.next().expect("GH_CONFIG_DIR line");
+        let home_dir = lines.next().expect("HOME line");
+        assert_eq!(gh_config_dir, home_dir);
+        assert!(lines.next().is_none());
+
+        let config_path = Path::new(gh_config_dir);
+        assert_eq!(
+            config_path.parent(),
+            Some(staging_base.as_path()),
+            "isolated GH config dir must be created inside staging_base, got {gh_config_dir}"
+        );
+        assert!(
+            config_path
+                .file_name()
+                .and_then(std::ffi::OsStr::to_str)
+                .is_some_and(|name| name.starts_with("omg-gh-attestation-")),
+            "isolated GH config dir must use omg-gh-attestation- prefix, got {gh_config_dir}"
+        );
+        assert!(
+            !config_path.exists(),
+            "isolated GH config dir must be cleaned up after verification"
+        );
+
+        let missing_staging = dir.path().join("missing-staging");
+        let err = verify_attestation_in(
+            &archive,
+            "v0.2.0",
+            &[gh_path],
+            Duration::from_secs(5),
+            &missing_staging,
+        )
+        .await
+        .expect_err("nonexistent staging base must fail");
+        assert!(
+            err.to_string()
+                .contains("Failed to create isolated GitHub CLI config directory")
+        );
+
+        assert!(
+            verify_attestation_with_candidates(
+                &archive,
+                "v0.2.0",
+                &[gh_path],
+                Duration::from_secs(5),
+            )
+            .await
+            .expect("wrapper attestation verify succeeds")
+        );
+        let wrapper_captured = std::fs::read_to_string(&marker).expect("read wrapper env");
+        let wrapper_dir = wrapper_captured
+            .lines()
+            .next()
+            .expect("wrapper GH_CONFIG_DIR line");
+        let expected_default_base =
+            super::super::attestation_staging_base(crate::core::privilege::is_root());
+        assert_eq!(
+            Path::new(wrapper_dir).parent(),
+            Some(expected_default_base.as_path()),
+            "wrapper must place isolated GH config dir inside attestation_staging_base, got {wrapper_dir}"
+        );
     }
 }
