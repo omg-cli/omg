@@ -216,6 +216,43 @@ fn is_go_proxy_not_found(error: &anyhow::Error) -> bool {
     })
 }
 
+struct ReviewWorkDir(Option<PathBuf>);
+
+impl ReviewWorkDir {
+    fn new_in(staging: &Path) -> Result<Self> {
+        let path = tempfile::Builder::new()
+            .prefix(".go-review-")
+            .tempdir_in(staging)?
+            .keep();
+        Ok(Self(Some(path)))
+    }
+
+    fn path(&self) -> &Path {
+        self.0.as_deref().expect("active Go review directory")
+    }
+
+    fn cleanup(mut self) -> Result<()> {
+        if let Some(path) = self.0.take() {
+            crate::cli::tool::remove_dir_tree_writable(&path)?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for ReviewWorkDir {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take()
+            && let Err(error) = crate::cli::tool::remove_dir_tree_writable(&path)
+        {
+            tracing::debug!(
+                path = %path.display(),
+                %error,
+                "Failed to clean up Go review directory"
+            );
+        }
+    }
+}
+
 pub(crate) fn install_reviewed(
     request: &str,
     staging: &Path,
@@ -230,9 +267,7 @@ pub(crate) fn install_reviewed(
     );
     let (package, query) = selector(request)?;
     let runtime = ManagedRuntime::open("go", tools, security)?;
-    let owner = tempfile::Builder::new()
-        .prefix(".go-review-")
-        .tempdir_in(staging)?;
+    let owner = ReviewWorkDir::new_in(staging)?;
     let work = owner.path();
     let plan = work.join("plan");
     fs::create_dir_all(&plan)?;
@@ -571,7 +606,8 @@ pub(crate) fn install_reviewed(
     }
     runtime.verify()?;
     review.verify(source.as_ref())?;
-    drop(owner);
+    owner.cleanup()?;
+    crate::cli::tool::remove_manager_home(staging)?;
     artifacts::InstalledReview::finish("go", request, staging, runtime, review, source, &graph)
 }
 
@@ -978,6 +1014,94 @@ assert code == 0 and b'1 passed; 0 failed' in transcript, transcript.decode(erro
             fs::read_to_string(data.join("phases"))?,
             "list -m\nmod download\nmod edit\n"
         );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn go_owner_cleans_readonly_gomodcache_and_manager_home_on_success_and_failure() -> Result<()> {
+        use crate::runtimes::tool_artifacts::tests as fixtures;
+
+        let readonly_script = fixtures::GO.replace(
+            r#"printf 'controlled archive' > "$GOMODCACHE/root.zip"; fi"#,
+            r#"printf 'controlled archive' > "$GOMODCACHE/root.zip"; chmod 444 "$GOMODCACHE/root/go.mod" "$GOMODCACHE/dependency/go.mod"; chmod 555 "$GOMODCACHE/root" "$GOMODCACHE/dependency" "$GOMODCACHE"; fi"#,
+        );
+        let (owner, data, stage) = fixtures::fixture("go", "go", &readonly_script)?;
+        fixtures::go_source(&data, "root", "example.com/tool", "v1.2.3")?;
+        fixtures::go_source(&data, "dependency", "example.com/dependency", "v2.3.4")?;
+        let destination = fixtures::previous(owner.path(), "go")?;
+        let source = Arc::new(fixtures::TransitiveFinding {
+            no_findings: true,
+            ..Default::default()
+        });
+        let capability = install_reviewed(
+            "example.com/tool@v1.2.3",
+            &stage,
+            &destination,
+            &owner.path().join("tools"),
+            source,
+            &crate::runtimes::security::RuntimeSecurity::fixture(),
+        )?;
+        capability.verify(&stage)?;
+        assert!(
+            !stage.join(".manager-home").exists(),
+            "go staging must remove .manager-home before sealing"
+        );
+        assert!(
+            !fs::read_dir(&stage)?
+                .filter_map(std::result::Result::ok)
+                .any(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with(".go-review-")
+                }),
+            "go staging must remove read-only GOMODCACHE review dir before sealing"
+        );
+
+        let failing_script = readonly_script.replace(
+            r#"'build -mod=readonly')"#,
+            r#"'build -mod=readonly') echo 'controlled build error' >&2; exit 99;"#,
+        );
+        let (fail_owner, fail_data, fail_stage) = fixtures::fixture("go", "go", &failing_script)?;
+        fixtures::go_source(&fail_data, "root", "example.com/tool", "v1.2.3")?;
+        fixtures::go_source(&fail_data, "dependency", "example.com/dependency", "v2.3.4")?;
+        let fail_destination = fixtures::previous(fail_owner.path(), "go")?;
+        let fail_source = Arc::new(fixtures::TransitiveFinding {
+            no_findings: true,
+            ..Default::default()
+        });
+        let fail_err = install_reviewed(
+            "example.com/tool@v1.2.3",
+            &fail_stage,
+            &fail_destination,
+            &fail_owner.path().join("tools"),
+            fail_source,
+            &crate::runtimes::security::RuntimeSecurity::fixture(),
+        )
+        .err()
+        .context("failing build must return an error")?;
+        assert!(
+            format!("{fail_err:#}").contains("controlled build error"),
+            "{fail_err:#}"
+        );
+        assert!(
+            !fs::read_dir(&fail_stage)?
+                .filter_map(std::result::Result::ok)
+                .any(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with(".go-review-")
+                }),
+            "Drop must clean up read-only 0o555 GOMODCACHE review dir on failure"
+        );
+        fs::remove_dir_all(&fail_stage)?;
+
+        // Exercise ReviewWorkDir::drop error logging path deterministically (even as root).
+        let blocker = fail_owner.path().join("blocker");
+        fs::write(&blocker, b"x")?;
+        drop(ReviewWorkDir(Some(blocker.join("child"))));
         Ok(())
     }
 }

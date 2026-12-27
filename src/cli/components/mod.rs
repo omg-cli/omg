@@ -61,20 +61,16 @@ impl Components {
 }
 
 impl Components {
-    /// Loading message with spinner icon
+    /// Loading message
     ///
     /// ```text
     ///
-    /// ℹ ⟳ Syncing repositories...
+    /// ℹ Syncing repositories...
     ///
     /// ```
     #[must_use]
     pub fn loading<M>(message: impl Into<String>) -> Cmd<M> {
-        Cmd::batch([
-            Cmd::spacer(),
-            Cmd::info(format!("⟳ {}", message.into())),
-            Cmd::spacer(),
-        ])
+        Cmd::batch([Cmd::spacer(), Cmd::info(message.into()), Cmd::spacer()])
     }
 
     /// "No results found" message with muted styling
@@ -103,26 +99,24 @@ impl Components {
     /// Command completed successfully with checkmark
     #[must_use]
     pub fn complete<M>(message: impl Into<String>) -> Cmd<M> {
-        Cmd::batch([
-            Cmd::spacer(),
-            Cmd::success(format!("✓ {}", message.into())),
-            Cmd::spacer(),
-        ])
+        Cmd::batch([Cmd::spacer(), Cmd::success(message.into()), Cmd::spacer()])
     }
 
     /// Error message with actionable suggestion
     ///
-    /// Displays error followed by a lightbulb icon and suggestion.
+    /// Displays error followed by a suggestion line without polluting stdout
+    /// with a leading spacer.
     #[must_use]
     pub fn error_with_suggestion<M>(
         error: impl Into<String>,
         suggestion: impl Into<String>,
     ) -> Cmd<M> {
-        Cmd::batch([
-            Cmd::spacer(),
-            Cmd::error(format!("{}\n💡 {}", error.into(), suggestion.into())),
-            Cmd::spacer(),
-        ])
+        let prefix = if crate::cli::style::use_unicode() {
+            "💡"
+        } else {
+            "Tip:"
+        };
+        Cmd::error(format!("{}\n{prefix} {}", error.into(), suggestion.into()))
     }
 }
 
@@ -169,5 +163,49 @@ mod tests {
             }
             other => panic!("expected card, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn loading_and_complete_do_not_embed_duplicate_status_icons() {
+        let loading: Cmd<()> = Components::loading("Syncing repositories...");
+        assert!(matches!(
+            loading,
+            Cmd::Batch(ref cmds)
+                if cmds.len() == 3
+                    && matches!(&cmds[0], Cmd::View(View::Spacer))
+                    && matches!(&cmds[1], Cmd::View(View::Info(msg)) if msg == "Syncing repositories...")
+                    && matches!(&cmds[2], Cmd::View(View::Spacer))
+        ));
+
+        let complete: Cmd<()> = Components::complete("Environment saved");
+        assert!(matches!(
+            complete,
+            Cmd::Batch(ref cmds)
+                if cmds.len() == 3
+                    && matches!(&cmds[0], Cmd::View(View::Spacer))
+                    && matches!(&cmds[1], Cmd::View(View::Success(msg)) if msg == "Environment saved")
+                    && matches!(&cmds[2], Cmd::View(View::Spacer))
+        ));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn error_with_suggestion_omits_spacers_and_respects_unicode_setting() {
+        temp_env::with_var("OMG_UNICODE", Some("1"), || {
+            let cmd: Cmd<()> = Components::error_with_suggestion("missing file", "run omg init");
+            assert!(matches!(
+                cmd,
+                Cmd::View(View::Error(ref msg)) if msg == "missing file\n💡 run omg init"
+            ));
+        });
+
+        temp_env::with_var("OMG_UNICODE", Some("0"), || {
+            let cmd: Cmd<()> = Components::error_with_suggestion("missing file", "run omg init");
+            assert!(matches!(
+                cmd,
+                Cmd::View(View::Error(ref msg))
+                    if msg == "missing file\nTip: run omg init" && !msg.contains('💡')
+            ));
+        });
     }
 }

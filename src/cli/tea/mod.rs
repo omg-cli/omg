@@ -127,9 +127,9 @@ pub trait Model: Sized {
 ///
 /// Programs run a Model through the Elm Architecture lifecycle,
 /// handling initialization, updates, and rendering.
-pub struct Program<M: Model> {
+pub struct Program<M: Model, W: io::Write = io::BufWriter<io::Stdout>> {
     model: M,
-    renderer: Renderer,
+    renderer: Renderer<W>,
 }
 
 impl<M: Model> Program<M> {
@@ -141,6 +141,13 @@ impl<M: Model> Program<M> {
             renderer: Renderer::new(),
         }
     }
+}
+
+impl<M: Model, W: io::Write> Program<M, W> {
+    #[cfg(test)]
+    fn with_renderer(model: M, renderer: Renderer<W>) -> Self {
+        Self { model, renderer }
+    }
 
     /// Run the program to completion
     ///
@@ -148,7 +155,7 @@ impl<M: Model> Program<M> {
     /// 1. Call `init()` on the model
     /// 2. Execute any initial commands
     /// 3. Process all messages until completion
-    /// 4. Render the final view
+    /// 4. Flush buffered output after command processing
     pub fn run(mut self) -> io::Result<()> {
         // Initialize
         let init_cmd = self.model.init();
@@ -157,8 +164,9 @@ impl<M: Model> Program<M> {
         self.render()?;
         self.renderer.flush()?;
 
-        self.process_cmd(init_cmd)?;
-        Ok(())
+        let result = self.process_cmd(init_cmd);
+        let flush_result = self.renderer.flush();
+        result.and(flush_result)
     }
 
     /// Process a single command
@@ -217,7 +225,7 @@ impl<M: Model> Program<M> {
 /// Control-flow variants (`None`/`Msg`/`Batch`/`Exec`) are left to the caller.
 /// `View::Error` yields `Err` without printing. Process-level error reporting
 /// has one owner, so a failing command is never rendered twice.
-fn execute_output_cmd<M>(renderer: &mut Renderer, cmd: Cmd<M>) -> io::Result<()> {
+fn execute_output_cmd<M, W: io::Write>(renderer: &mut Renderer<W>, cmd: Cmd<M>) -> io::Result<()> {
     match cmd {
         Cmd::None | Cmd::Msg(_) | Cmd::Batch(_) | Cmd::Exec(_) => {}
         Cmd::View(view) => execute_view(renderer, view)?,
@@ -554,5 +562,147 @@ mod tests {
             );
             assert_eq!(console::strip_ansi_codes(&output), "  muted note\n");
         });
+    }
+
+    struct DispatchOnceModel {
+        next: Option<Cmd<()>>,
+    }
+
+    impl Model for DispatchOnceModel {
+        type Msg = ();
+
+        fn init(&self) -> Cmd<Self::Msg> {
+            Cmd::msg(())
+        }
+
+        fn update(&mut self, (): Self::Msg) -> Cmd<Self::Msg> {
+            self.next.take().unwrap_or(Cmd::None)
+        }
+
+        fn view(&self) -> String {
+            String::new()
+        }
+    }
+
+    #[test]
+    fn program_run_flushes_buffered_output_after_process_cmd() {
+        use std::cell::RefCell;
+        use std::io::Write;
+        use std::rc::Rc;
+
+        struct TrackingSink {
+            bytes: Rc<RefCell<Vec<u8>>>,
+            flushes_at_len: Rc<RefCell<Vec<usize>>>,
+        }
+
+        impl Write for TrackingSink {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.bytes.borrow_mut().write(buf)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                let len = self.bytes.borrow().len();
+                self.flushes_at_len.borrow_mut().push(len);
+                Ok(())
+            }
+        }
+
+        let bytes = Rc::new(RefCell::new(Vec::new()));
+        let flushes_at_len = Rc::new(RefCell::new(Vec::new()));
+        let writer = io::BufWriter::new(TrackingSink {
+            bytes: Rc::clone(&bytes),
+            flushes_at_len: Rc::clone(&flushes_at_len),
+        });
+
+        Program::with_renderer(
+            DispatchOnceModel {
+                next: Some(Cmd::println("post-init line")),
+            },
+            Renderer::with_writer(writer),
+        )
+        .run()
+        .expect("program run should flush buffered output");
+
+        assert_eq!(bytes.borrow().as_slice(), b"post-init line\n");
+        assert_eq!(
+            flushes_at_len.borrow().as_slice(),
+            &[0, b"post-init line\n".len()]
+        );
+    }
+
+    #[test]
+    fn program_run_propagates_flush_error_after_process_cmd() {
+        use std::io::Write;
+
+        struct FailFlushAfterWrite {
+            wrote: bool,
+        }
+
+        impl Write for FailFlushAfterWrite {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.wrote = true;
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                if self.wrote {
+                    Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "post-cmd flush failed",
+                    ))
+                } else {
+                    Ok(())
+                }
+            }
+        }
+
+        let err = Program::with_renderer(
+            DispatchOnceModel {
+                next: Some(Cmd::println("buffered line")),
+            },
+            Renderer::with_writer(FailFlushAfterWrite { wrote: false }),
+        )
+        .run()
+        .expect_err("post-process_cmd flush error must be propagated");
+
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+        assert_eq!(err.to_string(), "post-cmd flush failed");
+    }
+
+    #[test]
+    fn program_run_flushes_prior_output_before_returning_cmd_error() {
+        use std::cell::RefCell;
+        use std::io::Write;
+        use std::rc::Rc;
+
+        struct SharedSink(Rc<RefCell<Vec<u8>>>);
+
+        impl Write for SharedSink {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.0.borrow_mut().write(buf)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let published = Rc::new(RefCell::new(Vec::new()));
+        let writer = io::BufWriter::new(SharedSink(Rc::clone(&published)));
+
+        let err = Program::with_renderer(
+            DispatchOnceModel {
+                next: Some(Cmd::batch([
+                    Cmd::println("before error"),
+                    Cmd::error("command failed"),
+                ])),
+            },
+            Renderer::with_writer(writer),
+        )
+        .run()
+        .expect_err("Cmd::Error must still fail the run");
+
+        assert_eq!(err.to_string(), "command failed");
+        assert_eq!(published.borrow().as_slice(), b"before error\n");
     }
 }

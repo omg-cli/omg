@@ -107,10 +107,7 @@ impl Drop for TerminalQuiesceGuard {
         }
         let flushed = std::mem::take(&mut state.deferred);
         for entry in flushed {
-            match entry.stream {
-                OutputStream::Stdout => println!("{}", entry.line),
-                OutputStream::Stderr => eprintln!("{}", entry.line),
-            }
+            write_stream_line(entry.stream, &entry.line);
         }
         if output_mode() == OutputMode::Interactive {
             progress_registry().set_draw_target(ProgressDrawTarget::stderr());
@@ -149,11 +146,26 @@ pub(crate) fn register_spinner(bar: ProgressBar) -> ProgressBar {
     progress_registry().add(bar)
 }
 
+fn write_stream_line(stream: OutputStream, line: &str) {
+    match stream {
+        OutputStream::Stdout => {
+            #[cfg(test)]
+            if let Some(term) = tests::recorded_stdout_terminal() {
+                let _ = indicatif::TermLike::write_line(&term, line);
+                return;
+            }
+            println!("{line}");
+        }
+        OutputStream::Stderr => eprintln!("{line}"),
+    }
+}
+
 /// Print `line` to `stream`, or buffer it while a terminal quiesce is active.
 ///
-/// Visible interactive progress suspends live spinners for the write;
-/// hidden draw targets write directly to the tagged stream so warnings and
-/// errors always reach `stderr` even when piped, plain, or quiesced.
+/// Visible interactive progress suspends live spinners for the write so
+/// `stdout` lines always write to `stdout` and warnings/errors always reach
+/// `stderr` without `MultiProgress::println` misrouting `stdout` onto the
+/// `stderr` progress draw target.
 pub(crate) fn emit_or_defer_to(stream: OutputStream, line: String) {
     {
         let mut state = lock_quiesce_state();
@@ -163,19 +175,9 @@ pub(crate) fn emit_or_defer_to(stream: OutputStream, line: String) {
         }
     }
     if output_mode() == OutputMode::Interactive && !progress_registry().is_hidden() {
-        match stream {
-            OutputStream::Stdout => {
-                let _ = progress_registry().println(&line);
-            }
-            OutputStream::Stderr => {
-                progress_registry().suspend(|| eprintln!("{line}"));
-            }
-        }
+        progress_registry().suspend(|| write_stream_line(stream, &line));
     } else {
-        match stream {
-            OutputStream::Stdout => println!("{line}"),
-            OutputStream::Stderr => eprintln!("{line}"),
-        }
+        write_stream_line(stream, &line);
     }
 }
 
@@ -200,10 +202,11 @@ const fn output_mode_for(verbose: u8, quiet: bool, terminal: bool) -> OutputMode
 pub fn configure_output(verbose: u8, quiet: bool) {
     let mode = output_mode_for(verbose, quiet, std::io::stderr().is_terminal());
     OUTPUT_MODE.store(mode as u8, Ordering::Relaxed);
+    #[cfg(test)]
+    tests::clear_recorded_stdout_terminal();
 
-    let colors_enabled = crate::cli::style::colors_enabled();
-    console::set_colors_enabled(colors_enabled);
-    console::set_colors_enabled_stderr(colors_enabled);
+    console::set_colors_enabled(crate::cli::style::colors_enabled());
+    console::set_colors_enabled_stderr(crate::cli::style::colors_enabled_for_stderr());
 }
 
 /// Current rendering policy.
@@ -342,14 +345,21 @@ pub(crate) fn format_duration(duration: Duration) -> String {
 #[must_use]
 #[expect(clippy::expect_used, clippy::literal_string_with_formatting_args)]
 pub fn modern_spinner(phase: &str, action: &str) -> ProgressBar {
-    if output_mode() == OutputMode::Quiet {
+    let mode = output_mode();
+    if mode == OutputMode::Quiet {
         return ProgressBar::hidden();
     }
 
     let pb = register_spinner(ProgressBar::new_spinner());
+    let colored = crate::cli::style::colors_enabled_for_stderr();
 
-    // Bun-style dots spinner
-    let template = if crate::cli::style::colors_enabled() {
+    // Bun-style dots spinner when Unicode is enabled, ASCII fallback otherwise.
+    let tick_chars = if crate::cli::style::use_unicode() {
+        "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+    } else {
+        "-\\|/"
+    };
+    let template = if colored {
         "{spinner:.blue.bold} {msg}"
     } else {
         "{spinner} {msg}"
@@ -359,19 +369,21 @@ pub fn modern_spinner(phase: &str, action: &str) -> ProgressBar {
         ProgressStyle::default_spinner()
             .template(template)
             .expect("static template")
-            .tick_chars("⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"),
+            .tick_chars(tick_chars),
     );
 
     let phase = crate::cli::style::sanitize_terminal_text(phase);
     let action = crate::cli::style::sanitize_terminal_text(action);
-    let msg = if crate::cli::style::colors_enabled() {
+    let msg = if colored {
         format!("{} {}", phase.dimmed(), action)
     } else {
         format!("{phase} {action}")
     };
 
     pb.set_message(msg);
-    pb.enable_steady_tick(Duration::from_millis(80));
+    if mode == OutputMode::Interactive && !pb.is_hidden() {
+        pb.enable_steady_tick(Duration::from_millis(80));
+    }
     pb
 }
 
@@ -584,7 +596,7 @@ pub fn print_success_with_packages(msg: &str, packages: &[String]) {
 /// Error state - clean X with message (routed to `stderr`).
 pub fn print_error(msg: &str) {
     let msg = crate::cli::style::sanitize_terminal_multiline(msg);
-    let line = if crate::cli::style::colors_enabled() {
+    let line = if crate::cli::style::colors_enabled_for_stderr() {
         format!("\n  {} {}\n", "✗".red().bold(), msg)
     } else {
         format!("\n  ✗ {msg}\n")
@@ -595,7 +607,7 @@ pub fn print_error(msg: &str) {
 /// Warning state - subtle warning indicator (routed to `stderr`).
 pub fn print_warning(msg: &str) {
     let msg = crate::cli::style::sanitize_terminal_multiline(msg);
-    let line = if crate::cli::style::colors_enabled() {
+    let line = if crate::cli::style::colors_enabled_for_stderr() {
         format!("\n  {} {}\n", "!".yellow().bold(), msg)
     } else {
         format!("\n  ! {msg}\n")
@@ -846,10 +858,28 @@ pub(crate) mod tests {
         }
     }
 
+    static RECORDED_STDOUT: Mutex<Option<RecordingTerm>> = Mutex::new(None);
+
+    pub(super) fn recorded_stdout_terminal() -> Option<RecordingTerm> {
+        RECORDED_STDOUT
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    pub(super) fn clear_recorded_stdout_terminal() {
+        *RECORDED_STDOUT
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
+    }
+
     pub(crate) fn recording_completion_terminal() -> RecordingTerm {
         let terminal = RecordingTerm::default();
         progress_registry()
             .set_draw_target(ProgressDrawTarget::term_like(Box::new(terminal.clone())));
+        *RECORDED_STDOUT
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(terminal.clone());
         OUTPUT_MODE.store(OutputMode::Interactive as u8, Ordering::Relaxed);
         terminal
     }
@@ -1332,6 +1362,175 @@ pub(crate) mod tests {
                 assert!(console::strip_ansi_codes(&deferred[2].1).contains("and 2 more"));
                 assert!(console::strip_ansi_codes(&deferred[3].1).contains("System is up to date"));
                 assert!(console::strip_ansi_codes(&deferred[4].1).contains("Building yay"));
+                drop(guard);
+            },
+        );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn emit_or_defer_to_does_not_misroute_stdout_to_stderr_progress_target() {
+        configure_output(0, false);
+        let stderr_target = RecordingTerm::default();
+        progress_registry().set_draw_target(ProgressDrawTarget::term_like(Box::new(
+            stderr_target.clone(),
+        )));
+        OUTPUT_MODE.store(OutputMode::Interactive as u8, Ordering::Relaxed);
+        let _restore = scopeguard::guard((), |()| {
+            progress_registry().set_draw_target(ProgressDrawTarget::hidden());
+            configure_output(0, false);
+        });
+
+        let bar = register_spinner(ProgressBar::new_spinner());
+        bar.set_message("live stderr bar");
+        bar.tick();
+
+        emit_or_defer_to(
+            OutputStream::Stdout,
+            "stdout-must-not-hit-stderr-target".to_string(),
+        );
+        emit_or_defer_to(OutputStream::Stderr, "stderr-line".to_string());
+        bar.finish_and_clear();
+
+        assert!(
+            !stderr_target
+                .writes()
+                .iter()
+                .any(|line| line.contains("stdout-must-not-hit-stderr-target")),
+            "stdout lines must never be routed through MultiProgress::println onto stderr: {:?}",
+            stderr_target.writes()
+        );
+        assert!(
+            stderr_target.events().iter().any(|event| event == "clear"),
+            "interactive output must suspend live progress before writing: {:?}",
+            stderr_target.events()
+        );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn modern_spinner_respects_unicode_setting_and_skips_steady_tick_when_hidden() {
+        let _restore = scopeguard::guard((), |()| {
+            progress_registry().set_draw_target(ProgressDrawTarget::hidden());
+            configure_output(0, false);
+        });
+
+        temp_env::with_vars(
+            [
+                ("NO_COLOR", Some("1")),
+                ("OMG_COLORS", None::<&str>),
+                ("OMG_UNICODE", Some("0")),
+            ],
+            || {
+                OUTPUT_MODE.store(OutputMode::Plain as u8, Ordering::Relaxed);
+                let hidden = modern_spinner("Sync", "repos");
+                assert!(hidden.is_hidden());
+                assert_eq!(hidden.message(), "Sync repos");
+                hidden.finish_and_clear();
+            },
+        );
+
+        temp_env::with_vars(
+            [
+                ("NO_COLOR", None::<&str>),
+                ("OMG_COLORS", Some("never")),
+                ("OMG_UNICODE", Some("0")),
+            ],
+            || {
+                let ascii_term = RecordingTerm::default();
+                progress_registry()
+                    .set_draw_target(ProgressDrawTarget::term_like(Box::new(ascii_term.clone())));
+                OUTPUT_MODE.store(OutputMode::Interactive as u8, Ordering::Relaxed);
+
+                let pb = modern_spinner("Sync", "repos");
+                assert!(!pb.is_hidden());
+                pb.tick();
+                pb.finish_and_clear();
+
+                let rendered = ascii_term.writes().join("\n");
+                assert!(rendered.contains("Sync repos"), "{rendered:?}");
+                assert!(
+                    rendered.chars().any(|c| "-\\|/".contains(c)),
+                    "expected ASCII spinner frame when OMG_UNICODE=0: {rendered:?}"
+                );
+                assert!(
+                    !rendered.chars().any(|c| "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏".contains(c)),
+                    "unexpected Braille frame when OMG_UNICODE=0: {rendered:?}"
+                );
+            },
+        );
+
+        temp_env::with_vars(
+            [
+                ("NO_COLOR", None::<&str>),
+                ("OMG_COLORS", Some("always")),
+                ("OMG_UNICODE", Some("1")),
+            ],
+            || {
+                let unicode_term = RecordingTerm::default();
+                progress_registry().set_draw_target(ProgressDrawTarget::term_like(Box::new(
+                    unicode_term.clone(),
+                )));
+                OUTPUT_MODE.store(OutputMode::Interactive as u8, Ordering::Relaxed);
+
+                let pb = modern_spinner("Sync", "repos");
+                assert!(!pb.is_hidden());
+                pb.tick();
+                pb.finish_and_clear();
+
+                let guard = quiesce_terminal();
+                let quiesced = modern_spinner("Sync", "repos");
+                assert!(quiesced.is_hidden());
+                quiesced.finish_and_clear();
+                drop(guard);
+
+                let rendered = unicode_term.writes().join("\n");
+                assert!(rendered.contains("Sync repos"), "{rendered:?}");
+                assert!(
+                    rendered.chars().any(|c| "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏".contains(c)),
+                    "expected Unicode spinner frame when OMG_UNICODE=1: {rendered:?}"
+                );
+            },
+        );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn stderr_warnings_and_errors_honor_stderr_color_setting() {
+        temp_env::with_vars(
+            [("NO_COLOR", None::<&str>), ("OMG_COLORS", Some("always"))],
+            || {
+                configure_output(0, false);
+                let guard = quiesce_terminal();
+                print_error("boom");
+                print_warning("heads up");
+                let deferred = deferred_snapshot_for_test();
+                assert_eq!(deferred.len(), 2);
+                assert_eq!(deferred[0].0, OutputStream::Stderr);
+                assert!(deferred[0].1.contains('\u{1b}'), "{:?}", deferred[0].1);
+                assert!(console::strip_ansi_codes(&deferred[0].1).contains("✗ boom"));
+                assert_eq!(deferred[1].0, OutputStream::Stderr);
+                assert!(deferred[1].1.contains('\u{1b}'), "{:?}", deferred[1].1);
+                assert!(console::strip_ansi_codes(&deferred[1].1).contains("! heads up"));
+                drop(guard);
+            },
+        );
+
+        temp_env::with_vars(
+            [("NO_COLOR", None::<&str>), ("OMG_COLORS", Some("never"))],
+            || {
+                configure_output(0, false);
+                let guard = quiesce_terminal();
+                print_error("boom");
+                print_warning("heads up");
+                let deferred = deferred_snapshot_for_test();
+                assert_eq!(deferred.len(), 2);
+                for (stream, line) in &deferred {
+                    assert_eq!(*stream, OutputStream::Stderr);
+                    assert!(!line.contains('\u{1b}'), "{line:?}");
+                }
+                assert!(deferred[0].1.contains("✗ boom"));
+                assert!(deferred[1].1.contains("! heads up"));
                 drop(guard);
             },
         );

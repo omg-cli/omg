@@ -75,6 +75,20 @@ pub(super) fn mock_arch_backend() -> anyhow::Result<bool> {
     )
 }
 
+fn format_styled_text(config: &crate::cli::tea::StyledTextConfig) -> String {
+    use crate::cli::tea::TextStyle;
+    use crate::cli::ui::{Color, Style};
+
+    let text = crate::cli::style::sanitize_terminal_multiline(&config.text);
+    let style = match config.style {
+        TextStyle::Bold => Style::new().foreground(Color::White).bold(true),
+        TextStyle::Success => Style::new().foreground(Color::Green).bold(true),
+        TextStyle::Info => Style::new().foreground(Color::Cyan),
+        TextStyle::Muted => Style::new().foreground(Color::Gray),
+    };
+    format!("  {}", style.render(&text))
+}
+
 /// Execute a `Cmd<()>` in fallback context (non-Elm mode).
 ///
 /// This provides a simple println-based execution for reliability
@@ -115,15 +129,7 @@ pub(crate) fn execute_cmd(cmd: crate::cli::tea::Cmd<()>) -> anyhow::Result<()> {
                 crate::cli::ui::print_card(&title, &content);
             }
             Cmd::View(View::StyledText(config)) => {
-                use crate::cli::tea::TextStyle;
-                use crate::cli::ui::{Color, Style};
-                let style = match config.style {
-                    TextStyle::Bold => Style::new().foreground(Color::White).bold(true),
-                    TextStyle::Success => Style::new().foreground(Color::Green).bold(true),
-                    TextStyle::Info => Style::new().foreground(Color::Cyan),
-                    TextStyle::Muted => Style::new().foreground(Color::Gray),
-                };
-                println!("  {}", style.render(&config.text));
+                println!("{}", format_styled_text(&config));
             }
             Cmd::View(View::Spacer) => {
                 println!();
@@ -239,5 +245,29 @@ mod tests {
             }),
         ]);
         execute_cmd(batch).expect("Lipgloss view commands should render without error");
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn fallback_styled_text_sanitizes_terminal_controls_and_preserves_newlines() {
+        use crate::cli::tea::{StyledTextConfig, TextStyle};
+
+        temp_env::with_var("NO_COLOR", Some("1"), || {
+            for style in [
+                TextStyle::Bold,
+                TextStyle::Success,
+                TextStyle::Info,
+                TextStyle::Muted,
+            ] {
+                let rendered = super::format_styled_text(&StyledTextConfig {
+                    text: "line1 \x1b]0;pwn\x07\nline2 \u{202e}spoof".to_owned(),
+                    style,
+                });
+                assert!(!rendered.contains('\u{1b}'), "{rendered:?}");
+                assert!(!rendered.contains('\u{07}'), "{rendered:?}");
+                assert!(!rendered.contains('\u{202e}'), "{rendered:?}");
+                assert_eq!(rendered, "  line1 ]0;pwn\nline2 spoof");
+            }
+        });
     }
 }

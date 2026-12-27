@@ -53,7 +53,7 @@ const MIN_EXPECTED_FORMULAS: usize = 4_000;
 const MIN_EXPECTED_CASKS: usize = 2_000;
 const FORMULA_CACHE_FILE: &str = "formula.jws.json";
 const CASK_CACHE_FILE: &str = "cask.jws.json";
-const BINARY_CACHE_FILE: &str = "formula-v2.rkyv";
+const BINARY_CACHE_FILE: &str = "formula-v3.rkyv";
 const HOMEBREW_CACHE_TTL_SECS: u64 = 604_800;
 const BINARY_CACHE_TTL_SECS: u64 = 86_400;
 /// Cache TTL for installed packages (30 seconds)
@@ -141,13 +141,28 @@ struct FormulaInfo {
     #[serde(default)]
     desc: String,
     versions: FormulaVersions,
+    #[serde(default)]
+    revision: u32,
 }
 
 impl FormulaInfo {
+    fn available_version(&self) -> Option<std::borrow::Cow<'_, str>> {
+        let stable = self.versions.stable.as_deref()?;
+        if self.revision > 0 {
+            Some(std::borrow::Cow::Owned(format!(
+                "{stable}_{}",
+                self.revision
+            )))
+        } else {
+            Some(std::borrow::Cow::Borrowed(stable))
+        }
+    }
+
     fn to_package(&self, installed: bool) -> Package {
+        let version = self.available_version();
         Package {
             name: self.name.clone(),
-            version: parse_version_or_zero(self.versions.stable.as_deref().unwrap_or("0")),
+            version: parse_version_or_zero(version.as_deref().unwrap_or("0")),
             description: self.desc.clone(),
             source: PackageSource::Official,
             installed,
@@ -483,25 +498,30 @@ impl HomebrewPackageManager {
         Ok(body)
     }
 
-    async fn read_homebrew_api_payload<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
-        let raw =
-            super::read_regular_file_bounded_async(path.to_path_buf(), MAX_API_RESPONSE_BYTES)
-                .await?
-                .with_context(|| format!("Failed to open {}", path.display()))?;
-        let content = String::from_utf8(raw)
-            .with_context(|| format!("{} is not valid UTF-8", path.display()))?;
-        Self::parse_homebrew_api_payload(&content, path)
-    }
-
-    async fn homebrew_cache_file_is_fresh(path: &Path) -> bool {
-        let Ok(metadata) = fs::metadata(path).await else {
-            return false;
-        };
-        metadata
-            .modified()
-            .ok()
-            .and_then(|modified| modified.elapsed().ok())
-            .is_some_and(|elapsed| elapsed.as_secs() <= HOMEBREW_CACHE_TTL_SECS)
+    async fn read_fresh_homebrew_api_payload<T: serde::de::DeserializeOwned + Send + 'static>(
+        path: PathBuf,
+    ) -> Result<Option<T>> {
+        tokio::task::spawn_blocking(move || -> Result<Option<T>> {
+            // Open once with O_NOFOLLOW | O_NONBLOCK and check mtime freshness
+            // on the opened descriptor to prevent stat-then-open symlink TOCTOU.
+            let Some((raw, _)) =
+                super::read_regular_file_bounded_sync_if(&path, MAX_API_RESPONSE_BYTES, |meta| {
+                    let fresh = meta
+                        .modified()
+                        .ok()
+                        .and_then(|modified| modified.elapsed().ok())
+                        .is_some_and(|elapsed| elapsed.as_secs() <= HOMEBREW_CACHE_TTL_SECS);
+                    Ok(fresh)
+                })?
+            else {
+                return Ok(None);
+            };
+            let content = String::from_utf8(raw)
+                .with_context(|| format!("{} is not valid UTF-8", path.display()))?;
+            Self::parse_homebrew_api_payload(&content, &path).map(Some)
+        })
+        .await
+        .context("Homebrew API cache reader task failed")?
     }
 
     /// Build `FormulaCache` from raw formula and cask lists
@@ -539,19 +559,17 @@ impl HomebrewPackageManager {
 
         let formula_path = cache_dir.join(FORMULA_CACHE_FILE);
         let cask_path = cache_dir.join(CASK_CACHE_FILE);
-        if !Self::homebrew_cache_file_is_fresh(&formula_path).await
-            || !Self::homebrew_cache_file_is_fresh(&cask_path).await
-        {
-            tracing::debug!("Homebrew API cache is missing or stale");
-            return Ok(None);
-        }
 
         tracing::info!("Loading from Homebrew's local cache: {:?}", cache_dir);
 
         let (formulas, casks) = tokio::try_join!(
-            Self::read_homebrew_api_payload::<Vec<FormulaInfo>>(&formula_path),
-            Self::read_homebrew_api_payload::<Vec<CaskInfo>>(&cask_path)
+            Self::read_fresh_homebrew_api_payload::<Vec<FormulaInfo>>(formula_path),
+            Self::read_fresh_homebrew_api_payload::<Vec<CaskInfo>>(cask_path)
         )?;
+        let (Some(formulas), Some(casks)) = (formulas, casks) else {
+            tracing::debug!("Homebrew API cache is missing or stale");
+            return Ok(None);
+        };
         validate_formula_catalog(&formulas)?;
         validate_cask_catalog(&casks)?;
 
@@ -1523,24 +1541,24 @@ impl PackageManager for HomebrewPackageManager {
                     BrewKind::Formula => cache
                         .formula_map
                         .get(&pkg.name)
-                        .and_then(|&idx| cache.catalog.formulas[idx].versions.stable.as_deref()),
+                        .and_then(|&idx| cache.catalog.formulas[idx].available_version()),
                     BrewKind::Cask => cache
                         .cask_map
                         .get(&pkg.name)
-                        .and_then(|&idx| cache.catalog.casks[idx].version.as_deref()),
+                        .and_then(|&idx| cache.catalog.casks[idx].version.as_deref())
+                        .map(std::borrow::Cow::Borrowed),
                 };
-                if let Some(available_version) = available_version {
-                    if Self::compare_homebrew_versions(available_version, &pkg.version)
-                        == std::cmp::Ordering::Greater
-                    {
-                        updates.push(UpdateInfo {
-                            architecture: None,
-                            name: pkg.name,
-                            old_version: pkg.version,
-                            new_version: available_version.to_owned(),
-                            repo: "homebrew".to_string(),
-                        });
-                    }
+                if let Some(available_version) = available_version
+                    && Self::compare_homebrew_versions(available_version.as_ref(), &pkg.version)
+                        == Ordering::Greater
+                {
+                    updates.push(UpdateInfo {
+                        architecture: None,
+                        name: pkg.name,
+                        old_version: pkg.version,
+                        new_version: available_version.into_owned(),
+                        repo: "homebrew".to_string(),
+                    });
                 }
             }
 
@@ -1847,6 +1865,7 @@ mod tests {
                 versions: FormulaVersions {
                     stable: Some("1.0".to_string()),
                 },
+                revision: 0,
             }],
             vec![CaskInfo {
                 token: "firefox".to_string(),
@@ -1872,6 +1891,7 @@ mod tests {
                 versions: FormulaVersions {
                     stable: Some("1.0".to_string()),
                 },
+                revision: 0,
             })
             .collect();
         let cache = HomebrewPackageManager::build_cache(
@@ -1919,6 +1939,7 @@ mod tests {
                 versions: FormulaVersions {
                     stable: Some("1.0".to_string()),
                 },
+                revision: 0,
             }],
             Vec::new(),
         );
@@ -2334,6 +2355,7 @@ mod tests {
                     versions: FormulaVersions {
                         stable: Some("14.1.0".to_string()),
                     },
+                    revision: 0,
                 },
                 FormulaInfo {
                     name: "shared".to_string(),
@@ -2341,6 +2363,7 @@ mod tests {
                     versions: FormulaVersions {
                         stable: Some("1.0".to_string()),
                     },
+                    revision: 0,
                 },
             ],
             vec![CaskInfo {
@@ -2385,6 +2408,7 @@ mod tests {
                 versions: FormulaVersions {
                     stable: Some("1.0".to_string()),
                 },
+                revision: u32::from(i == 0),
             })
             .collect();
         let casks = (0..MIN_EXPECTED_CASKS)
@@ -2406,9 +2430,118 @@ mod tests {
                 .block_on(manager.load_cache_from_disk())?
                 .context("saved binary cache must reload")?;
             assert_eq!(loaded.catalog.formulas.len(), MIN_EXPECTED_FORMULAS);
+            assert_eq!(loaded.catalog.formulas[0].revision, 1);
             assert_eq!(loaded.catalog.casks.len(), MIN_EXPECTED_CASKS);
             assert!(loaded.disk_mtime.is_some());
             Ok(())
         })
+    }
+
+    #[tokio::test]
+    async fn list_updates_detects_formula_revision_security_rebuilds() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let cellar = root.path().join(CELLAR_DIR);
+        fs::create_dir_all(cellar.join("openssl@3").join("3.4.0")).await?;
+        fs::create_dir_all(cellar.join("curl").join("8.10.0_1")).await?;
+        fs::create_dir_all(cellar.join("git").join("2.47.0_2")).await?;
+        fs::create_dir_all(cellar.join("jq").join("1.7.1")).await?;
+
+        let formulas: Vec<FormulaInfo> = serde_json::from_value(serde_json::json!([
+            { "name": "openssl@3", "versions": { "stable": "3.4.0" }, "revision": 1 },
+            { "name": "curl", "versions": { "stable": "8.10.0" }, "revision": 2 },
+            { "name": "git", "versions": { "stable": "2.47.0" }, "revision": 2 },
+            { "name": "jq", "versions": { "stable": "1.7.1" } }
+        ]))?;
+        assert_eq!(formulas[0].available_version().as_deref(), Some("3.4.0_1"));
+        assert_eq!(formulas[3].revision, 0);
+        assert_eq!(formulas[3].available_version().as_deref(), Some("1.7.1"));
+        assert_eq!(formulas[0].to_package(true).version.to_string(), "3.4.0_1");
+        assert_eq!(formulas[3].to_package(true).version.to_string(), "1.7.1");
+
+        let mut cache = HomebrewPackageManager::build_cache(formulas, Vec::new());
+        cache.disk_mtime = HomebrewPackageManager::binary_cache_mtime().await;
+        let manager = HomebrewPackageManager {
+            prefix: root.path().to_path_buf(),
+            cellar,
+            cache: Arc::new(RwLock::new(Some(cache))),
+            client: crate::core::http::download_client().clone(),
+        };
+
+        let mut updates = manager.list_updates().await?;
+        updates.sort_by(|a, b| a.name.cmp(&b.name));
+        assert_eq!(updates.len(), 2);
+        assert_eq!(
+            (
+                updates[0].name.as_str(),
+                updates[0].old_version.as_str(),
+                updates[0].new_version.as_str()
+            ),
+            ("curl", "8.10.0_1", "8.10.0_2")
+        );
+        assert_eq!(
+            (
+                updates[1].name.as_str(),
+                updates[1].old_version.as_str(),
+                updates[1].new_version.as_str()
+            ),
+            ("openssl@3", "3.4.0", "3.4.0_1")
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn load_from_homebrew_cache_rejects_symlinks_and_skips_stale_or_missing_files() -> Result<()> {
+        let cache_root = tempfile::tempdir()?;
+        let api_dir = cache_root.path().join("api");
+        std::fs::create_dir_all(&api_dir)?;
+
+        temp_env::with_var(
+            "HOMEBREW_CACHE",
+            Some(cache_root.path()),
+            || -> Result<()> {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()?;
+                let manager = HomebrewPackageManager::new();
+
+                // Missing cache files return Ok(None).
+                assert!(rt.block_on(manager.load_from_homebrew_cache())?.is_none());
+
+                // Stale cache files return Ok(None) via opened-fd mtime check.
+                let formula_path = api_dir.join(FORMULA_CACHE_FILE);
+                let cask_path = api_dir.join(CASK_CACHE_FILE);
+                std::fs::write(&formula_path, br#"{"payload":"[]"}"#)?;
+                std::fs::write(&cask_path, br#"{"payload":"[]"}"#)?;
+                let stale = SystemTime::now()
+                    - std::time::Duration::from_secs(HOMEBREW_CACHE_TTL_SECS + 60);
+                std::fs::File::options()
+                    .write(true)
+                    .open(&formula_path)?
+                    .set_modified(stale)?;
+                assert!(rt.block_on(manager.load_from_homebrew_cache())?.is_none());
+
+                // Invalid UTF-8 fails cleanly.
+                std::fs::write(&formula_path, [0xff, 0xfe])?;
+                let utf8_err = rt
+                    .block_on(manager.load_from_homebrew_cache())
+                    .expect_err("non-UTF-8 cache file must fail");
+                assert!(utf8_err.to_string().contains("not valid UTF-8"));
+
+                // Symlinks are rejected atomically at open (no stat-then-open TOCTOU).
+                #[cfg(unix)]
+                {
+                    let real = cache_root.path().join("real-formula.json");
+                    std::fs::write(&real, br#"{"payload":"[]"}"#)?;
+                    std::fs::remove_file(&formula_path)?;
+                    std::os::unix::fs::symlink(&real, &formula_path)?;
+                    assert!(
+                        rt.block_on(manager.load_from_homebrew_cache()).is_err(),
+                        "symlinked Homebrew cache file must be rejected"
+                    );
+                }
+                Ok(())
+            },
+        )
     }
 }

@@ -376,6 +376,10 @@ fn verify_extracted_archive(
 }
 
 fn reject_config(source: &Path) -> Result<()> {
+    ensure!(
+        !fs::symlink_metadata(source)?.file_type().is_symlink(),
+        "Cargo source tree contains a symlink; frozen admission requires symlink-free source"
+    );
     let mut pending = vec![source.to_path_buf()];
     let mut count = 0;
     while let Some(directory) = pending.pop() {
@@ -383,14 +387,26 @@ fn reject_config(source: &Path) -> Result<()> {
             let item = item?;
             count += 1;
             ensure!(count <= 200_000, "Cargo source inventory exceeds its bound");
-            let path = item.path();
+            let file_type = item.file_type()?;
             ensure!(
-                !(item.file_name() == "config" || item.file_name() == "config.toml")
-                    || path.parent().and_then(Path::file_name)
-                        != Some(std::ffi::OsStr::new(".cargo")),
+                !file_type.is_symlink(),
+                "Cargo source tree contains a symlink; frozen admission requires symlink-free source"
+            );
+            let path = item.path();
+            let is_config_name = {
+                let name = item.file_name();
+                let bytes = name.as_encoded_bytes();
+                bytes.eq_ignore_ascii_case(b"config") || bytes.eq_ignore_ascii_case(b"config.toml")
+            };
+            let in_cargo_dir = path
+                .parent()
+                .and_then(Path::file_name)
+                .is_some_and(|dir| dir.as_encoded_bytes().eq_ignore_ascii_case(b".cargo"));
+            ensure!(
+                !(is_config_name && in_cargo_dir),
                 "Publisher Cargo configuration can execute wrappers or redirect registry sources; frozen admission requires configuration-free source"
             );
-            if item.file_type()?.is_dir() {
+            if file_type.is_dir() {
                 pending.push(path);
             }
         }
@@ -618,7 +634,8 @@ pub(crate) fn install_reviewed(
     }
     runtime.verify()?;
     review.verify(source.as_ref())?;
-    drop(owner);
+    crate::cli::tool::remove_dir_tree_writable(&owner.keep())?;
+    crate::cli::tool::remove_manager_home(staging)?;
     artifacts::InstalledReview::finish("cargo", request, staging, runtime, review, source, &graph)
 }
 
@@ -1033,6 +1050,21 @@ printf '{}'
                 let capability = result?;
                 capability.verify(&stage)?;
                 assert!(data.join("MATERIALIZED").is_dir());
+                assert!(
+                    !stage.join(".manager-home").exists(),
+                    "cargo staging must remove .manager-home before sealing"
+                );
+                assert!(
+                    !fs::read_dir(&stage)?
+                        .filter_map(std::result::Result::ok)
+                        .any(|entry| {
+                            entry
+                                .file_name()
+                                .to_string_lossy()
+                                .starts_with(".cargo-review-")
+                        }),
+                    "cargo staging must remove review workdir before sealing"
+                );
             }
             let seen = source.seen.lock().unwrap();
             assert_eq!(seen.len(), 2);
@@ -1078,6 +1110,59 @@ printf '{}'
         let oversize = copy_verified_archive(&source, &digest, &mut oversize_dest, 4)
             .expect_err("oversize archive must fail");
         assert!(oversize.to_string().contains("bounded regular file"));
+        Ok(())
+    }
+
+    #[test]
+    fn reject_config_matches_case_insensitively_and_fails_closed_on_symlinks() -> Result<()> {
+        let owner = tempfile::tempdir()?;
+        let project = owner.path().join("project");
+        fs::create_dir_all(&project)?;
+        fs::write(project.join("CONFIG.TOML"), b"ordinary package data")?;
+        reject_config(&project)?;
+
+        for (dir_name, file_name) in [
+            (".CARGO", "CONFIG"),
+            (".CARGO", "CONFIG.TOML"),
+            (".Cargo", "Config.toml"),
+            (".cargo", "CONFIG"),
+        ] {
+            let cargo_dir = project.join(dir_name);
+            fs::create_dir_all(&cargo_dir)?;
+            fs::write(
+                cargo_dir.join(file_name),
+                b"[source.crates-io]\nreplace-with='private'\n",
+            )?;
+            let err = reject_config(&project).expect_err("case-variant .cargo config must fail");
+            assert!(
+                err.to_string().contains("configuration-free"),
+                "{dir_name}/{file_name}: {err:#}"
+            );
+            fs::remove_dir_all(&cargo_dir)?;
+        }
+
+        #[cfg(unix)]
+        {
+            let linked_file = project.join("linked-file");
+            std::os::unix::fs::symlink(project.join("CONFIG.TOML"), &linked_file)?;
+            let err = reject_config(&project).expect_err("symlinked file must fail closed");
+            assert!(err.to_string().contains("symlink"), "{err:#}");
+            fs::remove_file(&linked_file)?;
+
+            let external_cfg = owner.path().join("external-cfg");
+            fs::create_dir_all(&external_cfg)?;
+            fs::write(external_cfg.join("config.toml"), b"[build]\n")?;
+            let cargo_link = project.join(".cargo");
+            std::os::unix::fs::symlink(&external_cfg, &cargo_link)?;
+            let err = reject_config(&project).expect_err("symlinked .cargo dir must fail closed");
+            assert!(err.to_string().contains("symlink"), "{err:#}");
+            fs::remove_file(&cargo_link)?;
+
+            let root_link = owner.path().join("project-link");
+            std::os::unix::fs::symlink(&project, &root_link)?;
+            let err = reject_config(&root_link).expect_err("symlinked root must fail closed");
+            assert!(err.to_string().contains("symlink"), "{err:#}");
+        }
         Ok(())
     }
 }

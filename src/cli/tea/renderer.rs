@@ -26,6 +26,10 @@ fn colors_disabled() -> bool {
     !crate::cli::style::colors_enabled()
 }
 
+fn is_quiet() -> bool {
+    crate::cli::modern_ui::output_mode() == crate::cli::modern_ui::OutputMode::Quiet
+}
+
 impl Renderer<BufWriter<io::Stdout>> {
     /// Create a new renderer writing to stdout
     #[must_use]
@@ -65,6 +69,9 @@ impl<W: Write> Renderer<W> {
 
     /// Print an info message
     pub fn info(&mut self, msg: &str) -> io::Result<()> {
+        if is_quiet() {
+            return Ok(());
+        }
         let msg = crate::cli::style::sanitize_terminal_multiline(msg);
         if self.no_color {
             writeln!(self.writer, "  ℹ {msg}")
@@ -75,6 +82,9 @@ impl<W: Write> Renderer<W> {
 
     /// Print a success message
     pub fn success(&mut self, msg: &str) -> io::Result<()> {
+        if is_quiet() {
+            return Ok(());
+        }
         let msg = crate::cli::style::sanitize_terminal_multiline(msg);
         if self.no_color {
             writeln!(self.writer, "  ✓ {msg}")
@@ -112,6 +122,9 @@ impl<W: Write> Renderer<W> {
 
     /// Print a styled header
     pub fn header(&mut self, title: &str, body: &str) -> io::Result<()> {
+        if is_quiet() {
+            return Ok(());
+        }
         writeln!(
             self.writer,
             "{}",
@@ -140,7 +153,7 @@ impl<W: Write> Renderer<W> {
             .apply_modifier(UTF8_ROUND_CORNERS)
             .set_header(vec![rendered_title]);
         for line in content {
-            table.add_row(vec![line.clone()]);
+            table.add_row(vec![crate::cli::style::sanitize_terminal_multiline(line)]);
         }
         writeln!(self.writer, "\n{table}")
     }
@@ -246,6 +259,7 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn header_uses_a_bar_instead_of_a_filled_badge() {
+        crate::cli::modern_ui::configure_output(0, false);
         temp_env::with_var("NO_COLOR", Some("1"), || {
             let mut cursor = Cursor::new(Vec::new());
             let mut renderer = Renderer::with_writer(&mut cursor);
@@ -272,7 +286,9 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn test_info_message() {
+        crate::cli::modern_ui::configure_output(0, false);
         let mut cursor = Cursor::new(Vec::new());
         let mut renderer = Renderer::with_writer(&mut cursor);
 
@@ -283,7 +299,9 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn test_success_message() {
+        crate::cli::modern_ui::configure_output(0, false);
         let mut cursor = Cursor::new(Vec::new());
         let mut renderer = Renderer::with_writer(&mut cursor);
 
@@ -359,6 +377,7 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn renderer_sanitizes_info_success_warning_and_card_title() {
+        crate::cli::modern_ui::configure_output(0, false);
         temp_env::with_var("NO_COLOR", Some("1"), || {
             let mut cursor = Cursor::new(Vec::new());
             let mut renderer = Renderer::with_writer(&mut cursor);
@@ -366,7 +385,10 @@ mod tests {
             renderer.success("s\u{202e}").unwrap();
             renderer.warning("w\x1b[31m").unwrap();
             renderer
-                .card("Title\x1b[31m", &["row".to_string()])
+                .card(
+                    "Title\x1b[31m",
+                    &["row1 \x1b]52;c;secret\x07\nrow2 \u{202e}spoof".to_string()],
+                )
                 .unwrap();
             let output = String::from_utf8(cursor.into_inner()).unwrap();
             assert!(!output.contains('\u{1b}'), "{output:?}");
@@ -375,7 +397,55 @@ mod tests {
             assert!(output.contains("i]0;pwn"));
             assert!(output.contains("w[31m"));
             assert!(output.contains("Title[31m"));
+            assert!(output.contains("row1 ]52;c;secret"));
+            assert!(output.contains("row2 spoof"));
         });
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn renderer_honors_quiet_mode_for_decorative_output() {
+        let _restore = scopeguard::guard((), |()| {
+            crate::cli::modern_ui::configure_output(0, false);
+        });
+
+        temp_env::with_var("NO_COLOR", Some("1"), || {
+            crate::cli::modern_ui::configure_output(0, true);
+            let mut cursor = Cursor::new(Vec::new());
+            let mut renderer = Renderer::with_writer(&mut cursor);
+            renderer.info("suppressed info").unwrap();
+            renderer.success("suppressed success").unwrap();
+            renderer.header("Suppressed", "header").unwrap();
+            renderer.warning("kept warning").unwrap();
+            renderer
+                .card("Kept Card", &["kept row".to_string()])
+                .unwrap();
+            renderer.println("kept line").unwrap();
+
+            let output = String::from_utf8(cursor.into_inner()).unwrap();
+            assert!(!output.contains("suppressed info"), "{output:?}");
+            assert!(!output.contains("suppressed success"), "{output:?}");
+            assert!(!output.contains("Suppressed"), "{output:?}");
+            assert!(output.contains("kept warning"), "{output:?}");
+            assert!(output.contains("Kept Card"), "{output:?}");
+            assert!(output.contains("kept row"), "{output:?}");
+            assert!(output.contains("kept line"), "{output:?}");
+        });
+
+        temp_env::with_vars(
+            [("NO_COLOR", None::<&str>), ("OMG_COLORS", Some("always"))],
+            || {
+                crate::cli::modern_ui::configure_output(0, false);
+                let mut cursor = Cursor::new(Vec::new());
+                let mut renderer = Renderer::with_writer(&mut cursor);
+                renderer.info("colored info").unwrap();
+                renderer.success("colored ok").unwrap();
+                let output = String::from_utf8(cursor.into_inner()).unwrap();
+                assert!(output.contains('\u{1b}'), "{output:?}");
+                assert!(console::strip_ansi_codes(&output).contains("ℹ colored info"));
+                assert!(console::strip_ansi_codes(&output).contains("✓ colored ok"));
+            },
+        );
     }
 
     #[test]

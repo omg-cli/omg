@@ -5,7 +5,7 @@
 //! bounded `NonZeroU32` construction.
 
 use anyhow::{Context, Result};
-use std::io::Write;
+use std::io::{Read as _, Write};
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 
@@ -46,6 +46,140 @@ pub fn validate_path_syntax<P: AsRef<Path>>(path: P) -> Result<PathBuf> {
     Ok(path.to_path_buf())
 }
 
+/// Read a UTF-8 regular file through a single `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`
+/// descriptor, rejecting symlinks, non-regular files (FIFOs, devices, directories),
+/// and files exceeding `max_bytes`. Returns `Ok(None)` when the path does not exist.
+pub fn read_bounded_regular_file(
+    path: &Path,
+    max_bytes: u64,
+    label: &str,
+) -> Result<Option<String>> {
+    read_bounded_regular_file_with_owner(path, max_bytes, label, None)
+}
+
+/// Read a UTF-8 regular file with bounded size and optional Unix ancestor
+/// ownership/writability enforcement (`uid == euid || uid == 0` and
+/// `mode & 0o022 == 0`). Untrusted ancestor files return `Ok(None)` with a warning.
+pub(crate) fn read_bounded_regular_file_with_owner(
+    path: &Path,
+    max_bytes: u64,
+    label: &str,
+    ancestor_euid: Option<u32>,
+) -> Result<Option<String>> {
+    #[cfg(not(unix))]
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            anyhow::bail!(
+                "{label} must not be a symlink (not a regular file): {}",
+                path.display()
+            );
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("Failed to stat {label}: {}", path.display()));
+        }
+    }
+
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK | nix::libc::O_CLOEXEC);
+    }
+    let file = match options.open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        #[cfg(unix)]
+        Err(error) if error.raw_os_error() == Some(nix::libc::ELOOP) => {
+            anyhow::bail!(
+                "{label} must not be a symlink (not a regular file): {}",
+                path.display()
+            );
+        }
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("Failed to stat {label}: {}", path.display()));
+        }
+    };
+    let metadata = file
+        .metadata()
+        .with_context(|| format!("Failed to stat {label}: {}", path.display()))?;
+    anyhow::ensure!(
+        metadata.is_file(),
+        "{label} {} is not a regular file; refusing to load",
+        path.display()
+    );
+    #[cfg(unix)]
+    if let Some(euid) = ancestor_euid {
+        use std::os::unix::fs::MetadataExt as _;
+        let uid = metadata.uid();
+        let mode = metadata.mode();
+        if (uid != euid && uid != 0) || (mode & 0o022 != 0) {
+            let display_path = path.display();
+            let mode_bits = mode & 0o7777;
+            tracing::warn!(
+                "Ignoring untrusted ancestor configuration file {display_path} (uid={uid}, mode={mode_bits:o})"
+            );
+            return Ok(None);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = ancestor_euid;
+
+    // Read from the opened handle with a hard take() bound so a file that
+    // lies about its size (or grows while being read) cannot exhaust memory.
+    let capacity = usize::try_from(metadata.len().min(max_bytes)).unwrap_or(0);
+    let mut buffer = Vec::with_capacity(capacity.saturating_add(1));
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buffer)
+        .with_context(|| format!("Failed to read {label}: {}", path.display()))?;
+    anyhow::ensure!(
+        buffer.len() as u64 <= max_bytes,
+        "{label} {} exceeds {} bytes; refusing to load",
+        path.display(),
+        max_bytes
+    );
+    let content = String::from_utf8(buffer)
+        .with_context(|| format!("{label} {} is not valid UTF-8", path.display()))?;
+    Ok(Some(content))
+}
+
+/// Apply optional Unix permissions (masked to `0o777` so set-id/sticky bits can
+/// never propagate), sync the staged temporary file, atomically rename it onto
+/// `path`, and sync the parent directory for crash durability.
+pub fn atomic_persist_temp(
+    temporary: tempfile::NamedTempFile,
+    path: &Path,
+    mode: Option<u32>,
+) -> Result<()> {
+    #[cfg(unix)]
+    if let Some(mode) = mode {
+        use std::os::unix::fs::PermissionsExt as _;
+        temporary
+            .as_file()
+            .set_permissions(std::fs::Permissions::from_mode(mode & 0o777))
+            .with_context(|| format!("Failed to set permissions for {}", path.display()))?;
+    }
+    #[cfg(not(unix))]
+    let _ = mode;
+    temporary
+        .as_file()
+        .sync_all()
+        .with_context(|| format!("Failed to sync temporary file for {}", path.display()))?;
+    temporary
+        .persist(path)
+        .map_err(|error| error.error)
+        .with_context(|| format!("Failed to replace {}", path.display()))?;
+    // The rename above is only durable once the parent directory entry is
+    // synced; without this, a crash can resurrect the previous version of the
+    // file. https://lwn.net/Articles/457667/
+    sync_parent_directory_sync(path)?;
+    Ok(())
+}
+
 /// Create an executable file without following or racing a pre-existing path.
 ///
 /// Returns `false` when `overwrite` is disabled and any filesystem entry is
@@ -55,8 +189,6 @@ pub fn validate_path_syntax<P: AsRef<Path>>(path: P) -> Result<PathBuf> {
 /// error after publication can leave a complete file at the destination.
 #[cfg(unix)]
 pub fn write_executable(path: &Path, contents: &[u8], overwrite: bool) -> Result<bool> {
-    use std::os::unix::fs::PermissionsExt;
-
     let parent = parent_directory(path);
     std::fs::create_dir_all(parent)
         .with_context(|| format!("Failed to create parent directory: {}", parent.display()))?;
@@ -72,15 +204,7 @@ pub fn write_executable(path: &Path, contents: &[u8], overwrite: bool) -> Result
         )
     })?;
     temporary.as_file_mut().write_all(contents)?;
-    temporary
-        .as_file_mut()
-        .set_permissions(std::fs::Permissions::from_mode(0o755))?;
-    temporary.as_file_mut().sync_all()?;
-    temporary
-        .persist(path)
-        .map_err(|error| error.error)
-        .with_context(|| format!("Failed to replace executable {}", path.display()))?;
-    sync_parent_directory_sync(path)?;
+    atomic_persist_temp(temporary, path, Some(0o755))?;
     Ok(true)
 }
 
@@ -236,24 +360,24 @@ fn atomic_write_file_sync_inner<P: AsRef<Path>, C: AsRef<[u8]>>(
         .as_file_mut()
         .write_all(contents.as_ref())
         .with_context(|| format!("Failed to write temporary file for {}", path.display()))?;
-    if let Some(permissions) = existing_permissions {
-        temporary
-            .as_file_mut()
-            .set_permissions(permissions)
-            .with_context(|| format!("Failed to preserve permissions for {}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = existing_permissions.map(|permissions| permissions.mode());
+        atomic_persist_temp(temporary, &path, mode)?;
     }
-    temporary
-        .as_file_mut()
-        .sync_all()
-        .with_context(|| format!("Failed to sync temporary file for {}", path.display()))?;
-    temporary
-        .persist(&path)
-        .map_err(|error| error.error)
-        .with_context(|| format!("Failed to replace {}", path.display()))?;
-    // The rename above is only durable once the parent directory entry is
-    // synced; without this, a crash can resurrect the previous version of the
-    // file. https://lwn.net/Articles/457667/
-    sync_parent_directory_sync(&path)?;
+    #[cfg(not(unix))]
+    {
+        if let Some(permissions) = existing_permissions {
+            temporary
+                .as_file_mut()
+                .set_permissions(permissions)
+                .with_context(|| {
+                    format!("Failed to preserve permissions for {}", path.display())
+                })?;
+        }
+        atomic_persist_temp(temporary, &path, None)?;
+    }
     Ok(())
 }
 
@@ -401,5 +525,114 @@ mod tests {
 
         let read_content = std::fs::read_to_string(&file_path).unwrap();
         assert_eq!(read_content, "Hello, world!");
+    }
+
+    #[test]
+    fn read_bounded_regular_file_enforces_bounds_utf8_and_open_errors() -> Result<()> {
+        let dir = TempDir::new()?;
+        let missing = dir.path().join("absent.txt");
+        assert_eq!(read_bounded_regular_file(&missing, 16, "Config")?, None);
+
+        let exact = dir.path().join("exact.txt");
+        std::fs::write(&exact, "12345")?;
+        assert_eq!(
+            read_bounded_regular_file(&exact, 5, "Config")?.as_deref(),
+            Some("12345")
+        );
+
+        let oversized = read_bounded_regular_file(&exact, 4, "Config")
+            .expect_err("file larger than limit must be rejected");
+        assert!(oversized.to_string().contains("refusing to load"));
+
+        let invalid_utf8 = dir.path().join("binary.bin");
+        std::fs::write(&invalid_utf8, [0xff, 0xfe])?;
+        let utf8_err = read_bounded_regular_file(&invalid_utf8, 16, "Config")
+            .expect_err("non-UTF-8 file must be rejected");
+        assert!(utf8_err.to_string().contains("not valid UTF-8"));
+
+        let not_dir_err = read_bounded_regular_file(&exact.join("child"), 16, "Config")
+            .expect_err("non-NotFound open error must propagate");
+        assert!(not_dir_err.to_string().contains("Failed to stat"));
+
+        let dir_err = read_bounded_regular_file(dir.path(), 16, "Config")
+            .expect_err("directory must be rejected");
+        assert!(dir_err.to_string().contains("not a regular file"));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_bounded_regular_file_rejects_symlinks_fifos_and_untrusted_ancestors() -> Result<()> {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        let dir = TempDir::new()?;
+        let target = dir.path().join("target.txt");
+        std::fs::write(&target, "trusted")?;
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644))?;
+
+        let link = dir.path().join("link.txt");
+        symlink(&target, &link)?;
+        let link_err =
+            read_bounded_regular_file(&link, 64, "Config").expect_err("symlink must be rejected");
+        assert!(link_err.to_string().contains("not a regular file"));
+
+        let fifo = dir.path().join("pipe.fifo");
+        nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::S_IRUSR)?;
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let err = read_bounded_regular_file(&fifo, 64, "Config")
+                .expect_err("FIFO must be rejected without blocking");
+            tx.send(err.to_string()).unwrap();
+        });
+        let fifo_msg = rx.recv_timeout(std::time::Duration::from_secs(2))?;
+        assert!(fifo_msg.contains("not a regular file"), "{fifo_msg}");
+
+        let dev_err = read_bounded_regular_file(Path::new("/dev/zero"), 64, "Config")
+            .expect_err("character device must be rejected");
+        assert!(dev_err.to_string().contains("not a regular file"));
+
+        let euid = nix::unistd::geteuid().as_raw();
+        assert_eq!(
+            read_bounded_regular_file_with_owner(&target, 64, "Config", Some(euid))?.as_deref(),
+            Some("trusted")
+        );
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o664))?;
+        assert_eq!(
+            read_bounded_regular_file_with_owner(&target, 64, "Config", Some(euid))?,
+            None
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn atomic_persist_temp_masks_mode_bits_and_reports_persist_errors() -> Result<()> {
+        let dir = TempDir::new()?;
+        let target = dir.path().join("persisted.txt");
+
+        let mut first = tempfile::NamedTempFile::new_in(dir.path())?;
+        first.as_file_mut().write_all(b"first")?;
+        atomic_persist_temp(first, &target, Some(0o6750))?;
+        assert_eq!(std::fs::read(&target)?, b"first");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&target)?.permissions().mode();
+            assert_eq!(mode & 0o7000, 0);
+            assert_eq!(mode & 0o777, 0o750);
+        }
+
+        let mut second = tempfile::NamedTempFile::new_in(dir.path())?;
+        second.as_file_mut().write_all(b"second")?;
+        atomic_persist_temp(second, &target, None)?;
+        assert_eq!(std::fs::read(&target)?, b"second");
+
+        let dest_dir = dir.path().join("existing-dir");
+        std::fs::create_dir(&dest_dir)?;
+        let mut failing = tempfile::NamedTempFile::new_in(dir.path())?;
+        failing.as_file_mut().write_all(b"fail")?;
+        let err = atomic_persist_temp(failing, &dest_dir, None)
+            .expect_err("persisting over a directory must fail");
+        assert!(err.to_string().contains("Failed to replace"));
+        Ok(())
     }
 }

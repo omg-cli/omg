@@ -38,6 +38,11 @@ static PUBLIC_DOWNLOAD_CLIENT: LazyLock<Client> =
 static PUBLIC_BINARY_DOWNLOAD_CLIENT: LazyLock<Client> =
     LazyLock::new(|| build_public_download_client(true));
 
+/// Shared proxy-free, no-redirect client for security advisory requests,
+/// enforcing TLS 1.2+, pinned public DNS resolution, and read/total timeouts.
+#[allow(dead_code)] // Shared primitive consumed by security advisory callers.
+static ADVISORY_CLIENT: LazyLock<Client> = LazyLock::new(build_advisory_client);
+
 fn validate_redirect(previous: &[Url], next: &Url) -> Result<(), &'static str> {
     if previous.len() > MAX_REDIRECTS {
         return Err("too many redirects");
@@ -512,6 +517,19 @@ fn build_public_download_client(binary_transfer: bool) -> Client {
         .expect("Failed to build public download HTTP client - check TLS configuration")
 }
 
+#[allow(dead_code)] // Shared primitive consumed by security advisory callers.
+#[expect(clippy::expect_used)] // System misconfiguration or build issue; same contract as build_client
+fn build_advisory_client() -> Client {
+    base_client_builder(DEFAULT_CONNECT_TIMEOUT, DEFAULT_READ_TIMEOUT)
+        .no_proxy()
+        .user_agent("omg-package-manager")
+        .dns_resolver(std::sync::Arc::new(PublicDnsResolver))
+        .redirect(redirect::Policy::none())
+        .timeout(Duration::from_secs(30))
+        .build()
+        .expect("Failed to build advisory HTTP client - check TLS configuration")
+}
+
 /// Calculate bounded exponential backoff for a zero-based retry number.
 ///
 /// The exponent is capped so attacker-influenced retry counters cannot overflow
@@ -583,6 +601,14 @@ pub fn shared_client() -> &'static Client {
 #[inline]
 pub fn download_client() -> &'static Client {
     &DOWNLOAD_CLIENT
+}
+
+/// Shared HTTP client for security advisory endpoints (TLS 1.2+, pinned public DNS, no redirects).
+#[allow(dead_code)] // Shared primitive consumed by security advisory callers.
+#[must_use]
+#[inline]
+pub(crate) fn advisory_client() -> &'static Client {
+    &ADVISORY_CLIENT
 }
 
 #[cfg(test)]
@@ -1694,6 +1720,46 @@ mod metadata_limit_tests {
     #[tokio::test]
     async fn actual_download_client_refuses_a_redirect_to_a_private_listener() {
         assert_private_redirect_is_refused(download_client()).await;
+    }
+
+    #[tokio::test]
+    async fn actual_advisory_client_does_not_follow_redirects() -> anyhow::Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let origin = TcpListener::bind("127.0.0.1:0").await?;
+        let destination = std::net::TcpListener::bind("127.0.0.1:0")?;
+        destination.set_nonblocking(true)?;
+        let origin_addr = origin.local_addr()?;
+        let destination_addr = destination.local_addr()?;
+        let origin_task = tokio::spawn(async move {
+            let (mut stream, _) = origin.accept().await.expect("accept origin");
+            let mut request = [0u8; 1024];
+            let _ = stream.read(&mut request).await;
+            let redirect = format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://{destination_addr}/private\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let _ = stream.write_all(redirect.as_bytes()).await;
+        });
+
+        let response = tokio::time::timeout(
+            Duration::from_secs(5),
+            advisory_client()
+                .get(format!("http://{origin_addr}/advisory"))
+                .send(),
+        )
+        .await??;
+        origin_task.await?;
+
+        assert_eq!(response.status(), reqwest::StatusCode::FOUND);
+        assert_eq!(
+            destination
+                .accept()
+                .expect_err("advisory_client must not follow redirects")
+                .kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        Ok(())
     }
 
     #[test]
