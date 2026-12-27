@@ -189,7 +189,7 @@ pub enum Version {
 impl PartialEq for Version {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::Arch(a), Self::Arch(b)) => a == b,
+            (Self::Arch(a), Self::Arch(b)) => cmp_alpm_total(a, b).is_eq(),
             (Self::Rpm(a), Self::Rpm(b)) => super::dnf::rpm::evr::compare_pair(a, b).is_eq(),
             _ => false,
         }
@@ -228,7 +228,14 @@ impl std::hash::Hash for Version {
         match self {
             Self::Arch(version) => {
                 0_u8.hash(state);
-                version.hash(state);
+                version.epoch.map(|epoch| epoch.0).hash(state);
+                let pkgver: &str = version.pkgver.as_ref();
+                pkgver.hash(state);
+                version
+                    .pkgrel
+                    .as_ref()
+                    .map(|pkgrel| (pkgrel.major, pkgrel.minor))
+                    .hash(state);
             }
             Self::Rpm(version) => {
                 1_u8.hash(state);
@@ -242,8 +249,15 @@ impl std::hash::Hash for Version {
 fn cmp_alpm_total(a: &AlpmVersion, b: &AlpmVersion) -> std::cmp::Ordering {
     a.epoch
         .cmp(&b.epoch)
-        .then_with(|| alpm::vercmp(a.pkgver.as_ref(), b.pkgver.as_ref()))
-        .then_with(|| a.pkgver.as_ref().cmp(b.pkgver.as_ref()))
+        .then_with(|| {
+            let lhs: &str = a.pkgver.as_ref();
+            let rhs: &str = b.pkgver.as_ref();
+            if lhs == rhs {
+                std::cmp::Ordering::Equal
+            } else {
+                alpm::vercmp(lhs, rhs).then_with(|| lhs.cmp(rhs))
+            }
+        })
         .then_with(|| a.pkgrel.cmp(&b.pkgrel))
 }
 
@@ -576,6 +590,9 @@ impl Ord for Version {
     }
 }
 
+// Preserve the bare JSON string wire format expected by CLI JSON output
+// (`omg info --json`) and `Package` consumers on non-Arch Fedora builds;
+// bare strings deserialize via `Version::new` (`Version::Deb`) retaining exact text.
 #[cfg(all(not(feature = "arch"), feature = "fedora"))]
 impl serde::Serialize for Version {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
@@ -769,14 +786,18 @@ pub fn zero_version() -> Version {
 #[must_use]
 pub fn compare_versions(a: &Version, b: &Version) -> std::cmp::Ordering {
     #[cfg(feature = "fedora")]
-    return match (a, b) {
-        (Version::Arch(a), Version::Arch(b)) => compare_alpm_versions(a, b),
-        (Version::Rpm(a), Version::Rpm(b)) => super::dnf::rpm::evr::compare_pair(a, b),
-        (Version::Arch(_), Version::Rpm(_)) => std::cmp::Ordering::Less,
-        (Version::Rpm(_), Version::Arch(_)) => std::cmp::Ordering::Greater,
-    };
+    {
+        match (a, b) {
+            (Version::Arch(a), Version::Arch(b)) => compare_alpm_versions(a, b),
+            (Version::Rpm(a), Version::Rpm(b)) => super::dnf::rpm::evr::compare_pair(a, b),
+            (Version::Arch(_), Version::Rpm(_)) => std::cmp::Ordering::Less,
+            (Version::Rpm(_), Version::Arch(_)) => std::cmp::Ordering::Greater,
+        }
+    }
     #[cfg(not(feature = "fedora"))]
-    compare_alpm_versions(a, b)
+    {
+        compare_alpm_versions(a, b)
+    }
 }
 
 #[cfg(feature = "arch")]
@@ -973,12 +994,28 @@ mod tests {
     fn rpm_release_round_trips_without_relaxing_arch_parsing() {
         let evr = "2:1.0-1.fc44";
         assert!(parse_version(evr).is_none());
-        for version in [rpm_version(evr), parse_version("1:2.3-4").unwrap()] {
-            let encoded = serde_json::to_string(&version).unwrap();
-            let decoded: Version = serde_json::from_str(&encoded).unwrap();
+        let epoch_arch = parse_version("1:2.3-4").expect("epoch arch version");
+        let leading_zero = parse_version("1.01-1").expect("leading-zero arch version");
+        let plain = parse_version("1.1-1").expect("plain arch version");
+        let overflow =
+            parse_version("1.999999999999999999999999999-1").expect("overflowing arch version");
+        let encoded_leading = serde_json::to_string(&leading_zero).expect("serialize 1.01-1");
+        let decoded_leading: Version =
+            serde_json::from_str(&encoded_leading).expect("deserialize 1.01-1");
+        assert_ne!(decoded_leading, plain);
+        for version in [rpm_version(evr), epoch_arch, leading_zero, overflow] {
+            let encoded = serde_json::to_string(&version).expect("serialize version");
+            let decoded: Version = serde_json::from_str(&encoded).expect("deserialize version");
             assert_eq!(decoded, version);
+            assert_eq!(decoded.version_string(), version.version_string());
         }
         assert_eq!(rpm_version(evr).version_string(), evr);
+        let full = Version::from(
+            "1:2.3-4"
+                .parse::<alpm_types::FullVersion>()
+                .expect("valid full version"),
+        );
+        assert_eq!(full, parse_version("1:2.3-4").expect("epoch arch version"));
     }
 
     #[cfg(feature = "arch")]
@@ -1001,11 +1038,18 @@ mod tests {
             ("0:2.0-1", "3.0-1", Ordering::Less),
             ("0:3.0-1", "2.0-1", Ordering::Greater),
             ("0:1.0-1", "1.0-2", Ordering::Less),
+            ("1.0-1", "2.0-1", Ordering::Less),
             ("1:1.0-1", "9.0-1", Ordering::Greater),
             ("1:1.0-1", "0:9.0-1", Ordering::Greater),
             ("1.0", "1.0-1", Ordering::Equal),
             ("1.0", "2.0-1", Ordering::Less),
             ("2.0", "1.0-1", Ordering::Greater),
+            ("1.10-1", "1.999999999999999999999999999-1", Ordering::Less),
+            (
+                "1.999999999999999999999999998-1",
+                "1.999999999999999999999999999-1",
+                Ordering::Less,
+            ),
         ] {
             let left_version = parse_version(left).expect("valid comparison version must parse");
             let right_version = parse_version(right).expect("valid comparison version must parse");
@@ -1286,6 +1330,7 @@ mod tests {
     #[cfg(all(feature = "arch", feature = "fedora"))]
     #[test]
     fn arch_fedora_version_ord_eq_hash_and_compare_versions_contracts() {
+        use std::collections::{BTreeSet, HashSet};
         use std::hash::{DefaultHasher, Hash, Hasher};
 
         let hash_of = |v: &Version| {
@@ -1296,8 +1341,24 @@ mod tests {
 
         let arch_zero = parse_version("0:1.0-1").expect("valid arch version");
         let arch_plain = parse_version("1.0-1").expect("valid arch version");
+        let arch_no_rel = parse_version("1.0").expect("valid arch version");
+        let arch_rel_minor_zero = parse_version("1.0-1.0").expect("valid arch version");
+        let arch_rel_minor_two = parse_version("1.0-1.2").expect("valid arch version");
+        let arch_rel_minor_zero_two = parse_version("1.0-1.02").expect("valid arch version");
+        let arch_rel_padded = parse_version("1.0-01").expect("valid arch version");
+        let arch_epoch_one = parse_version("1:1.0-1").expect("valid arch version");
+        let arch_epoch_padded = parse_version("01:1.0-01").expect("valid arch version");
+        let arch_1_01 = parse_version("1.01-1").expect("valid arch version");
+        let arch_1_1 = parse_version("1.1-1").expect("valid arch version");
+        let arch_plus = parse_version("1+0-1").expect("valid arch version");
         let arch_9 = parse_version("1.9-1").expect("valid arch version");
         let arch_10 = parse_version("1.10-1").expect("valid arch version");
+        let arch_overflow_lo =
+            parse_version("1.999999999999999999999999998-1").expect("valid arch version");
+        let arch_overflow_pad =
+            parse_version("1.099999999999999999999999999-1").expect("valid arch version");
+        let arch_overflow_hi =
+            parse_version("1.999999999999999999999999999-1").expect("valid arch version");
         let rpm_caret = rpm_version("1.0^git1-1.fc44");
         let rpm_point = rpm_version("1.0.1-1.fc44");
         let rpm_zero = rpm_version("0:1.0-1");
@@ -1307,15 +1368,67 @@ mod tests {
         // compare_versions uses native semantics on matching variants and
         // discriminant order across variants (never lexicographical cycles).
         assert_eq!(compare_versions(&arch_zero, &arch_plain), Ordering::Equal);
+        assert_eq!(compare_versions(&arch_1_01, &arch_1_1), Ordering::Equal);
+        assert_eq!(
+            compare_versions(&arch_overflow_lo, &arch_overflow_hi),
+            Ordering::Less
+        );
+        assert_eq!(
+            compare_versions(&arch_overflow_pad, &arch_overflow_hi),
+            Ordering::Equal
+        );
         assert_eq!(compare_versions(&arch_9, &arch_10), Ordering::Less);
         assert_eq!(compare_versions(&rpm_caret, &rpm_point), Ordering::Less);
         assert_eq!(compare_versions(&rpm_zero, &rpm_plain), Ordering::Equal);
         assert_eq!(compare_versions(&arch_10, &rpm_1_2), Ordering::Less);
         assert_eq!(compare_versions(&rpm_1_2, &arch_9), Ordering::Greater);
 
+        // Regression guards: PartialEq agrees with cmp_alpm_total (never equating
+        // raw-distinct pkgvers or panicking on PosOverflow), and Hash matches Eq.
+        assert_ne!(arch_1_01, arch_1_1);
+        assert!(arch_1_01 < arch_1_1);
+        assert_ne!(arch_plus, arch_plain);
+        assert!(arch_plus < arch_plain);
+        assert_ne!(arch_overflow_lo, arch_overflow_hi);
+        assert!(arch_overflow_lo < arch_overflow_hi);
+        assert_ne!(arch_overflow_pad, arch_overflow_hi);
+        assert!(arch_overflow_pad < arch_overflow_hi);
+        assert_eq!(arch_plain, arch_rel_padded);
+        assert_eq!(hash_of(&arch_plain), hash_of(&arch_rel_padded));
+        assert_eq!(arch_epoch_one, arch_epoch_padded);
+        assert_eq!(hash_of(&arch_epoch_one), hash_of(&arch_epoch_padded));
+        assert_eq!(arch_rel_minor_two, arch_rel_minor_zero_two);
+        assert_eq!(
+            hash_of(&arch_rel_minor_two),
+            hash_of(&arch_rel_minor_zero_two)
+        );
+        assert!(arch_no_rel < arch_plain);
+        assert!(arch_plain < arch_rel_minor_zero);
+        assert!(arch_rel_minor_zero < arch_rel_minor_two);
+
         // Eq, Ord, PartialOrd, and Hash agree on every pair and are transitive.
         let samples = [
-            arch_zero, arch_plain, arch_9, arch_10, rpm_caret, rpm_point, rpm_zero, rpm_plain,
+            arch_no_rel,
+            arch_zero,
+            arch_plain,
+            arch_rel_padded,
+            arch_rel_minor_zero,
+            arch_rel_minor_two,
+            arch_rel_minor_zero_two,
+            arch_epoch_one,
+            arch_epoch_padded,
+            arch_plus,
+            arch_1_01,
+            arch_1_1,
+            arch_9,
+            arch_10,
+            arch_overflow_lo,
+            arch_overflow_pad,
+            arch_overflow_hi,
+            rpm_caret,
+            rpm_point,
+            rpm_zero,
+            rpm_plain,
             rpm_1_2,
         ];
         for a in &samples {
@@ -1334,11 +1447,20 @@ mod tests {
                 }
             }
         }
+
+        let hash_set: HashSet<&Version> = samples.iter().collect();
+        let btree_set: BTreeSet<&Version> = samples.iter().collect();
+        assert_eq!(hash_set.len(), btree_set.len());
+        for sample in &samples {
+            assert!(hash_set.contains(sample));
+            assert!(btree_set.contains(sample));
+        }
     }
 
     #[cfg(all(not(feature = "arch"), feature = "fedora"))]
     #[test]
     fn deb_fedora_version_ord_eq_hash_contracts() {
+        use std::collections::{BTreeSet, HashSet};
         use std::hash::{DefaultHasher, Hash, Hasher};
 
         let hash_of = |v: &Version| {
@@ -1367,6 +1489,36 @@ mod tests {
                 }
             }
         }
+
+        let hash_set: HashSet<&Version> = samples.iter().collect();
+        let btree_set: BTreeSet<&Version> = samples.iter().collect();
+        assert_eq!(hash_set.len(), btree_set.len());
+        for sample in &samples {
+            assert!(hash_set.contains(sample));
+            assert!(btree_set.contains(sample));
+        }
+    }
+
+    #[cfg(all(not(feature = "arch"), feature = "fedora"))]
+    #[test]
+    fn deb_fedora_version_serde_preserves_wire_string_format() {
+        let deb = Version::new("1:2.3-4");
+        let encoded_deb = serde_json::to_string(&deb).expect("serialize deb version");
+        assert_eq!(encoded_deb, "\"1:2.3-4\"");
+        let decoded_deb: Version = serde_json::from_str(&encoded_deb).expect("deserialize deb");
+        assert_eq!(decoded_deb, deb);
+        assert_eq!(deb.to_string(), "1:2.3-4");
+        assert_eq!(deb.version_string(), "1:2.3-4");
+
+        let evr = "2:1.0^git1-1.fc44";
+        let rpm = rpm_version(evr);
+        let encoded_rpm = serde_json::to_string(&rpm).expect("serialize rpm version");
+        assert_eq!(encoded_rpm, format!("\"{evr}\""));
+        assert_eq!(rpm.to_string(), evr);
+        assert_eq!(rpm.version_string(), evr);
+        let decoded_rpm: Version = serde_json::from_str(&encoded_rpm).expect("deserialize rpm");
+        assert_eq!(decoded_rpm.as_str(), evr);
+        assert_eq!(decoded_rpm, Version::new(evr));
     }
 
     #[test]

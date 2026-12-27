@@ -189,8 +189,11 @@ pub(crate) fn registry_environment_clean(command: &std::process::Command) -> boo
         let Some(key_str) = key.to_str() else {
             continue;
         };
-        if value.is_none() {
-            // POSIX env var names are case-sensitive; removing a different case leaves the var set.
+        if value.is_none()
+            || (key_str.eq_ignore_ascii_case("COREPACK_ENABLE_NETWORK")
+                && value == Some(std::ffi::OsStr::new("0")))
+        {
+            // POSIX env var names are case-sensitive; removing or overriding a different case leaves the var set.
             #[cfg(unix)]
             removed.insert(key_str.to_owned());
             #[cfg(not(unix))]
@@ -754,6 +757,17 @@ pub(crate) fn discover_local_workspaces(root: &Path) -> BTreeMap<String, String>
     discover_local_workspaces_checked(root, None).0
 }
 
+#[cfg(test)]
+pub(crate) fn with_clean_registry_env<R>(f: impl FnOnce() -> R) -> R {
+    let scrub: Vec<(std::ffi::OsString, Option<&str>)> = std::env::vars_os()
+        .filter_map(|(key, _)| {
+            let is_option = key.to_str().is_some_and(registry_option);
+            is_option.then_some((key, None))
+        })
+        .collect();
+    temp_env::with_vars(scrub, f)
+}
+
 pub(crate) fn inventory(
     root: &Path,
     manager: &str,
@@ -1198,6 +1212,97 @@ mod tests {
                 "{var} must mark registry environment unclean"
             );
         }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn registry_environment_clean_permits_only_disabled_corepack_network() {
+        with_clean_registry_env(|| {
+            for key in ["COREPACK_ENABLE_NETWORK", "corepack_enable_network"] {
+                let mut command = std::process::Command::new("pnpm");
+                command.env(key, "0");
+                assert!(
+                    registry_environment_clean(&command),
+                    "{key}=0 on command must be permitted as clean"
+                );
+            }
+
+            for value in ["1", "", "false", "00"] {
+                let mut command = std::process::Command::new("pnpm");
+                command.env("COREPACK_ENABLE_NETWORK", value);
+                assert!(
+                    !registry_environment_clean(&command),
+                    "COREPACK_ENABLE_NETWORK={value:?} must be rejected"
+                );
+            }
+
+            for (var, val) in [
+                ("COREPACK_HOME", "/tmp/evil-corepack"),
+                ("COREPACK_NPM_REGISTRY", "https://evil.example"),
+                ("COREPACK_ENABLE_AUTO_PIN", "0"),
+                ("COREPACK_DEFAULT_TO_LATEST", "0"),
+            ] {
+                let mut command = std::process::Command::new("pnpm");
+                command.env("COREPACK_ENABLE_NETWORK", "0").env(var, val);
+                assert!(
+                    !registry_environment_clean(&command),
+                    "{var}={val} must still mark registry environment unclean"
+                );
+            }
+
+            for ambient_value in ["1", "0"] {
+                temp_env::with_var("COREPACK_ENABLE_NETWORK", Some(ambient_value), || {
+                    let unconfigured = std::process::Command::new("pnpm");
+                    assert!(
+                        !registry_environment_clean(&unconfigured),
+                        "ambient COREPACK_ENABLE_NETWORK={ambient_value} without override must be rejected"
+                    );
+
+                    let mut overridden = std::process::Command::new("pnpm");
+                    overridden.env("COREPACK_ENABLE_NETWORK", "0");
+                    assert!(
+                        registry_environment_clean(&overridden),
+                        "command COREPACK_ENABLE_NETWORK=0 overriding ambient {ambient_value} must be clean"
+                    );
+
+                    let mut removed = std::process::Command::new("pnpm");
+                    removed.env_remove("COREPACK_ENABLE_NETWORK");
+                    assert!(
+                        registry_environment_clean(&removed),
+                        "command removing ambient COREPACK_ENABLE_NETWORK={ambient_value} must be clean"
+                    );
+                });
+            }
+
+            temp_env::with_var("COREPACK_HOME", Some("/tmp/evil-corepack"), || {
+                let mut command = std::process::Command::new("pnpm");
+                command.env("COREPACK_ENABLE_NETWORK", "0");
+                assert!(
+                    !registry_environment_clean(&command),
+                    "ambient COREPACK_HOME must still be rejected even with COREPACK_ENABLE_NETWORK=0"
+                );
+            });
+
+            #[cfg(unix)]
+            {
+                temp_env::with_var("COREPACK_ENABLE_NETWORK", Some("1"), || {
+                    let mut wrong_case = std::process::Command::new("pnpm");
+                    wrong_case.env("corepack_enable_network", "0");
+                    assert!(
+                        !registry_environment_clean(&wrong_case),
+                        "lowercase corepack_enable_network=0 must not clear uppercase ambient var on POSIX"
+                    );
+                });
+                temp_env::with_var("corepack_enable_network", Some("1"), || {
+                    let mut wrong_case = std::process::Command::new("pnpm");
+                    wrong_case.env("COREPACK_ENABLE_NETWORK", "0");
+                    assert!(
+                        !registry_environment_clean(&wrong_case),
+                        "uppercase COREPACK_ENABLE_NETWORK=0 must not clear lowercase ambient var on POSIX"
+                    );
+                });
+            }
+        });
     }
 
     #[tokio::test]

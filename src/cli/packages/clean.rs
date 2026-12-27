@@ -160,6 +160,51 @@ fn validate_debian_clean_flags(cache: bool, aur: bool, all: bool) -> Result<()> 
     Ok(())
 }
 
+#[cfg(any(feature = "debian", test))]
+fn debian_orphan_history_changes(
+    plan: &[crate::package_managers::types::RemovalPackage],
+) -> Vec<crate::core::history::PackageChange> {
+    plan.iter()
+        .map(|package| {
+            let (name, architecture) = package
+                .name
+                .split_once(':')
+                .map_or((package.name.as_str(), None), |(name, arch)| {
+                    (name, Some(arch.to_owned()))
+                });
+            crate::core::history::PackageChange {
+                architecture,
+                name: name.to_owned(),
+                old_version: Some(package.version.clone()),
+                new_version: None,
+                source: "apt".to_owned(),
+            }
+        })
+        .collect()
+}
+
+#[cfg(any(feature = "debian", test))]
+async fn record_debian_orphan_removal(
+    history: &crate::core::history::HistoryManager,
+    changes: Vec<crate::core::history::PackageChange>,
+    operation: impl std::future::Future<Output = Result<usize>>,
+) -> Result<usize> {
+    let mut removed = 0;
+    let record_result = match operation.await {
+        Ok(count) => {
+            removed = count;
+            Ok(())
+        }
+        Err(error) => Err(error),
+    };
+    history.finish_operation(
+        crate::core::history::TransactionType::Remove,
+        changes,
+        record_result,
+    )?;
+    Ok(removed)
+}
+
 /// Clean up orphans and caches.
 #[cfg_attr(
     not(any(feature = "arch", feature = "debian", feature = "fedora")),
@@ -286,8 +331,14 @@ pub async fn clean(
                 return Ok(());
             }
         }
-        let removed =
-            crate::package_managers::apt::replay_orphan_removal(orphan_list, plan).await?;
+        let history = crate::core::history::HistoryManager::new()?;
+        let changes = debian_orphan_history_changes(&plan);
+        let removed = record_debian_orphan_removal(
+            &history,
+            changes,
+            crate::package_managers::apt::replay_orphan_removal(orphan_list, plan),
+        )
+        .await?;
         let noun = if removed == 1 { "package" } else { "packages" };
         crate::cli::modern_ui::print_success(&format!("Removed {removed} orphan {noun}"));
         return Ok(());
@@ -637,6 +688,82 @@ mod tests {
     fn cache_clean_success_returns_ok() {
         assert!(report_cache_clean(Ok((3, 4096)), false).is_ok());
         assert!(report_cache_clean(Ok((2, 8192)), true).is_ok());
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn debian_orphan_cleanup_records_success_and_failure_history() -> Result<()> {
+        use crate::core::history::{HistoryManager, TransactionType};
+        use crate::package_managers::types::RemovalPackage;
+
+        let dir = tempfile::tempdir()?;
+        let data = dir.path().to_str().expect("tempdir path is UTF-8");
+        temp_env::with_vars(
+            [
+                ("OMG_TEST_MODE", Some("1")),
+                ("OMG_NATIVE_TEST_DATA_DIR", Some("1")),
+                ("OMG_DATA_DIR", Some(data)),
+            ],
+            || {
+                let history = HistoryManager::new_in(dir.path().join("history.json"))?;
+                let plan = vec![
+                    RemovalPackage {
+                        name: "libunused".to_owned(),
+                        version: "1.2-3".to_owned(),
+                    },
+                    RemovalPackage {
+                        name: "libforeign:i386".to_owned(),
+                        version: "4.5-6".to_owned(),
+                    },
+                ];
+                let changes = debian_orphan_history_changes(&plan);
+                assert_eq!(changes.len(), 2);
+                assert_eq!(changes[0].name, "libunused");
+                assert_eq!(changes[0].architecture, None);
+                assert_eq!(changes[0].old_version.as_deref(), Some("1.2-3"));
+                assert_eq!(changes[0].new_version, None);
+                assert_eq!(changes[0].source, "apt");
+                assert_eq!(changes[1].name, "libforeign");
+                assert_eq!(changes[1].architecture.as_deref(), Some("i386"));
+                assert_eq!(changes[1].old_version.as_deref(), Some("4.5-6"));
+
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()?;
+                runtime.block_on(async {
+                    let removed = record_debian_orphan_removal(
+                        &history,
+                        changes.clone(),
+                        std::future::ready(Ok(2)),
+                    )
+                    .await?;
+                    assert_eq!(removed, 2);
+
+                    let err = record_debian_orphan_removal(
+                        &history,
+                        changes,
+                        std::future::ready(Err(anyhow::anyhow!("APT orphan commit failed"))),
+                    )
+                    .await
+                    .expect_err("failed orphan removal must propagate error");
+                    assert!(
+                        err.to_string().contains("APT orphan commit failed"),
+                        "{err:#}"
+                    );
+                    Ok::<_, anyhow::Error>(())
+                })?;
+
+                let transactions = history.load()?;
+                assert_eq!(transactions.len(), 2);
+                assert_eq!(transactions[0].transaction_type, TransactionType::Remove);
+                assert!(transactions[0].success);
+                assert_eq!(transactions[0].changes.len(), 2);
+                assert_eq!(transactions[1].transaction_type, TransactionType::Remove);
+                assert!(!transactions[1].success);
+                assert_eq!(transactions[1].changes.len(), 2);
+                Ok(())
+            },
+        )
     }
 
     #[cfg(feature = "arch")]

@@ -327,6 +327,24 @@ async fn run_alpm_transaction(packages: Vec<String>, kind: TransactionKind) -> A
     Ok(())
 }
 
+fn build_install_request(
+    pinned_targets: &[String],
+) -> AnyhowResult<super::arch_install::InstallRequest> {
+    use super::arch_install::{InstallIntent, InstallItem, InstallRequest, InstallTarget};
+    let items = pinned_targets
+        .iter()
+        .map(|package| InstallItem {
+            target: if crate::core::security::artifact::is_handoff(package) {
+                InstallTarget::LocalArchive(package.clone())
+            } else {
+                InstallTarget::Named(package.clone())
+            },
+            intent: InstallIntent::Requested,
+        })
+        .collect();
+    InstallRequest::new(items)
+}
+
 pub(crate) async fn install_request(
     request: super::arch_install::InstallRequest,
 ) -> AnyhowResult<()> {
@@ -557,21 +575,8 @@ impl PackageManager for ArchPackageManager {
             }
             crate::core::security::validate_package_names_or_files(&packages)?;
 
-            use super::arch_install::{InstallIntent, InstallItem, InstallRequest, InstallTarget};
             let pinned = crate::core::security::artifact::SnapshotInputs::capture(&packages)?;
-            let items = pinned
-                .targets
-                .iter()
-                .map(|package| InstallItem {
-                    target: if crate::core::security::artifact::is_handoff(package) {
-                        InstallTarget::Archive(package.clone())
-                    } else {
-                        InstallTarget::Named(package.clone())
-                    },
-                    intent: InstallIntent::Requested,
-                })
-                .collect();
-            install_request(InstallRequest::new(items)?).await
+            install_request(build_install_request(&pinned.targets)?).await
         })
     }
 
@@ -1492,6 +1497,67 @@ pub(super) mod tests {
             resolve_install_targets(NativeOmarchyOperation::PruneCache, |_| Ok(true))
                 .unwrap()
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn arch_install_classifies_local_archives_as_local_archive_not_aur() {
+        use std::io::Write as _;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+        let dir = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .expect("private archive dir");
+        let archive_path = dir.path().join("local-1.0-1-any.pkg.tar.zst");
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&archive_path)
+            .expect("create archive");
+        file.write_all(b"local-archive").expect("write archive");
+        let archive_str = archive_path.to_str().expect("UTF-8 path").to_owned();
+
+        let local_pinned = crate::core::security::artifact::SnapshotInputs::capture(
+            std::slice::from_ref(&archive_str),
+        )
+        .expect("capture local archive");
+        let local_req =
+            build_install_request(&local_pinned.targets).expect("local install request");
+        assert!(matches!(
+            local_req.items()[0].target,
+            crate::package_managers::arch_install::InstallTarget::LocalArchive(_)
+        ));
+        assert_eq!(local_req.kind(), TransactionKind::InstallLocalArchive);
+
+        let named_req = build_install_request(&["ripgrep".to_owned()]).expect("named request");
+        assert_eq!(
+            named_req.items()[0].target,
+            crate::package_managers::arch_install::InstallTarget::Named("ripgrep".to_owned())
+        );
+        assert_eq!(named_req.kind(), TransactionKind::Install);
+
+        let mixed_pinned = crate::core::security::artifact::SnapshotInputs::capture(&[
+            "ripgrep".to_owned(),
+            archive_str,
+        ])
+        .expect("capture mixed targets");
+        let mixed_req =
+            build_install_request(&mixed_pinned.targets).expect("mixed install request");
+        assert_eq!(mixed_req.kind(), TransactionKind::InstallLocalArchive);
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        let dup_err = runtime
+            .block_on(ArchPackageManager::new().install(&["dup".to_owned(), "dup".to_owned()]))
+            .expect_err("duplicate targets must fail request validation before elevation");
+        assert!(
+            dup_err
+                .to_string()
+                .contains("Duplicate installation target")
         );
     }
 }

@@ -132,17 +132,43 @@ pub(crate) enum UpdateMode {
     Turbo,
 }
 
-fn select_native_update<T>(
-    mode: UpdateMode,
-    no_sync: bool,
-    cached: impl FnOnce() -> Option<T>,
-    standard: impl FnOnce() -> Option<T>,
-) -> Option<T> {
-    match mode {
-        UpdateMode::Turbo => cached(),
-        UpdateMode::Standard if no_sync => cached().or_else(standard),
-        UpdateMode::Standard | UpdateMode::Fast => standard(),
+async fn apply_official_update_with_history(
+    pm: &dyn crate::package_managers::PackageManager,
+    history: &crate::core::history::HistoryManager,
+    updates: Vec<UpdateInfo>,
+) -> Result<()> {
+    let changes = updates
+        .into_iter()
+        .map(|update| crate::core::history::PackageChange {
+            architecture: update.architecture,
+            name: update.name,
+            old_version: Some(update.old_version),
+            new_version: Some(update.new_version),
+            source: update.repo,
+        })
+        .collect();
+    let result = pm.update().await;
+    history.finish_operation(
+        crate::core::history::TransactionType::Update,
+        changes,
+        result,
+    )
+}
+
+fn finish_official_update(
+    pb: &indicatif::ProgressBar,
+    count: usize,
+    outcome: Result<()>,
+) -> Result<()> {
+    if let Err(error) = outcome {
+        crate::cli::modern_ui::finish_clear(pb);
+        crate::core::usage::track_update_result(count, false);
+        return Err(error);
     }
+    crate::cli::modern_ui::finish_success(pb, "Upgraded", &format!("{count} packages"));
+    crate::core::usage::track_update_result(count, true);
+    crate::cli::modern_ui::print_success(&format!("Upgraded {count} packages"));
+    Ok(())
 }
 
 #[expect(clippy::fn_params_excessive_bools)] // Maps to --check / --yes / --dry-run / --no-sync
@@ -286,29 +312,8 @@ pub(crate) async fn update_official_only(
 
     let pb = crate::cli::modern_ui::modern_spinner("Upgrading", &detail);
     let history = crate::core::history::HistoryManager::new()?;
-
-    let native_operation = select_native_update(
-        mode,
-        no_sync,
-        || pm.transact_cached_update_with_history(Some(&history)),
-        || {
-            pm.transact_with_history(
-                crate::core::history::TransactionType::Update,
-                &[],
-                Some(&history),
-            )
-        },
-    );
-    if let Some(operation) = native_operation {
-        operation.await?;
-    } else {
-        pm.update().await?;
-    }
-    crate::cli::modern_ui::finish_success(&pb, "Upgraded", &format!("{count} packages"));
-
-    crate::core::usage::track_update_result(count, true);
-    crate::cli::modern_ui::print_success(&format!("Upgraded {count} packages"));
-    Ok(())
+    let outcome = apply_official_update_with_history(pm.as_ref(), &history, official_updates).await;
+    finish_official_update(&pb, count, outcome)
 }
 
 #[cfg(feature = "fedora")]
@@ -553,36 +558,63 @@ mod tests {
     }
 
     #[test]
-    fn standard_updates_select_cached_or_refreshable_native_upgrade() {
-        for (no_sync, expected) in [(true, "cached plan"), (false, "refreshable plan")] {
-            let selected = select_native_update(
-                UpdateMode::Standard,
-                no_sync,
-                || Some("cached plan"),
-                || Some("refreshable plan"),
-            );
-            assert_eq!(selected, Some(expected));
-        }
-    }
+    #[serial_test::serial]
+    fn official_update_failure_records_failed_history_and_clears_spinner() -> Result<()> {
+        use crate::core::history::{HistoryManager, TransactionType};
 
-    #[test]
-    fn standard_no_sync_keeps_the_native_upgrade_when_cached_admission_is_unavailable() {
-        let selected =
-            select_native_update(UpdateMode::Standard, true, || None, || Some("native plan"));
-        assert_eq!(selected, Some("native plan"));
-    }
-
-    #[test]
-    fn fast_updates_use_the_standard_plan_and_turbo_keeps_cached_metadata() {
-        for (mode, expected) in [
-            (UpdateMode::Fast, "native plan"),
-            (UpdateMode::Turbo, "cached plan"),
-        ] {
-            assert_eq!(
-                select_native_update(mode, false, || Some("cached plan"), || Some("native plan")),
-                Some(expected)
-            );
-        }
+        let fixture = tempfile::tempdir()?;
+        let data = fixture.path().to_str().expect("tempdir path is UTF-8");
+        temp_env::with_vars(
+            [
+                ("OMG_TEST_MODE", Some("1")),
+                ("OMG_NATIVE_TEST_DATA_DIR", Some("1")),
+                ("OMG_DATA_DIR", Some(data)),
+            ],
+            || {
+                let history = HistoryManager::new_in(fixture.path().join("history.json"))?;
+                let pm = crate::core::testing::TestPackageManager::with_updates();
+                pm.set_fail_operations(true);
+                let updates = vec![UpdateInfo {
+                    architecture: Some("amd64".to_owned()),
+                    name: "curl".to_owned(),
+                    old_version: "1.0.0".to_owned(),
+                    new_version: "2.0.0".to_owned(),
+                    repo: "apt".to_owned(),
+                }];
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()?;
+                let pb = crate::cli::modern_ui::modern_spinner("Upgrading", "1 official package");
+                let outcome =
+                    runtime.block_on(apply_official_update_with_history(&pm, &history, updates));
+                let error = finish_official_update(&pb, 1, outcome)
+                    .expect_err("failed official update must propagate its error");
+                assert!(
+                    error.to_string().contains("Update operation failed"),
+                    "{error:#}"
+                );
+                let transactions = history.load()?;
+                assert_eq!(transactions.len(), 1);
+                assert_eq!(transactions[0].transaction_type, TransactionType::Update);
+                assert!(!transactions[0].success);
+                assert_eq!(transactions[0].changes.len(), 1);
+                assert_eq!(transactions[0].changes[0].name, "curl");
+                assert_eq!(
+                    transactions[0].changes[0].architecture.as_deref(),
+                    Some("amd64")
+                );
+                assert_eq!(
+                    transactions[0].changes[0].old_version.as_deref(),
+                    Some("1.0.0")
+                );
+                assert_eq!(
+                    transactions[0].changes[0].new_version.as_deref(),
+                    Some("2.0.0")
+                );
+                assert_eq!(transactions[0].changes[0].source, "apt");
+                Ok(())
+            },
+        )
     }
 
     #[test]
@@ -600,6 +632,7 @@ mod tests {
     }
 
     fn verify_mock_update(test_name: &str, distro: &str, package: &str) -> Result<()> {
+        use crate::core::history::{HistoryManager, TransactionType};
         use crate::package_managers::{Backend, PackageManager, mock::MockPackageManager};
         use anyhow::Context;
 
@@ -631,6 +664,21 @@ mod tests {
                         assert!(manager.list_updates().await?.is_empty());
                         let installed = manager.removal_plan(&[package.to_owned()]).await?;
                         assert_eq!(installed[0].version, "2.0.0");
+                        let transactions =
+                            HistoryManager::new_in(fixture.path().join("history.json"))?.load()?;
+                        assert_eq!(transactions.len(), 1);
+                        assert_eq!(transactions[0].transaction_type, TransactionType::Update);
+                        assert!(transactions[0].success);
+                        assert_eq!(transactions[0].changes.len(), 1);
+                        assert_eq!(transactions[0].changes[0].name, package);
+                        assert_eq!(
+                            transactions[0].changes[0].old_version.as_deref(),
+                            Some("1.0.0")
+                        );
+                        assert_eq!(
+                            transactions[0].changes[0].new_version.as_deref(),
+                            Some("2.0.0")
+                        );
                         Ok(())
                     })
             },
