@@ -2440,8 +2440,12 @@ mod tests {
             Err(join_err)
         ));
 
-        // persist_status_if_current warns on malformed disk cache without panicking
-        std::fs::write(dir.path().join("status-cache.json"), b"not json").expect("malformed");
+        // persist_status_if_current warns on future-version disk cache without panicking
+        std::fs::write(
+            dir.path().join("status-cache.json"),
+            br#"{"format_version":999}"#,
+        )
+        .expect("future format");
         let status = Arc::new(
             crate::daemon::status_policy::status_snapshot(1, 1, 0, 0, vec![], Some((0, 0))).0,
         );
