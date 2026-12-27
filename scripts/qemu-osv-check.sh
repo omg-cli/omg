@@ -29,7 +29,10 @@ if ! cmp -s "$evidence/osv/parent-system-before.sha256" "$evidence/osv/parent-sy
 fi
 if [[ "$worker_rc" != 0 ]]; then
   tail -n 40 "$evidence/osv/worker.log" >&2
+  # A product-phase failure writes its receipt in finally; earlier refusal is setup failure.
+  [[ -f "$evidence/osv/receipt.json" ]] || exit 120
   exit "$worker_rc"
 fi
+[[ -f "$evidence/osv/receipt.json" ]] || exit 120
 # Host replay additionally requires every outcome, native query and bound archive.
 printf 'PASS: production OSV advisory and fail-on-findings lifecycle\n'

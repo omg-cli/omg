@@ -86,12 +86,26 @@ qa_transaction_rows() {
 # Best-effort secret scrubber for log excerpts. By design the harnesses
 # never print credentials; this is a second net, not the first.
 scrub() {
-  local token_esc="${GH_TOKEN:-}"
-  token_esc="${token_esc//\\/\\\\}"
-  token_esc="${token_esc//|/\\|}"
-  token_esc="${token_esc//&/\\&}"
   sed -e 's/\x1b\[[0-9;]*[a-zA-Z]//g' -e 's/\x1b\][^\x07]*\x07//g' |
-  if [[ -n "${GH_TOKEN:-}" ]]; then sed -e "s|${token_esc}|[redacted-gh-token]|g"; else cat; fi |
+  if [[ -n "${GH_TOKEN:-}" ]]; then
+    GH_TOKEN="$GH_TOKEN" awk '
+      BEGIN {
+        tok = ENVIRON["GH_TOKEN"]
+        tok_len = length(tok)
+      }
+      {
+        out = ""
+        rest = $0
+        while (tok_len > 0 && (pos = index(rest, tok)) > 0) {
+          out = out substr(rest, 1, pos - 1) "[redacted-gh-token]"
+          rest = substr(rest, pos + tok_len)
+        }
+        print out rest
+      }
+    '
+  else
+    cat
+  fi |
   sed -E -e 's/ghp_[A-Za-z0-9]{20,}/[redacted-token]/g' \
     -e 's/github_pat_[A-Za-z0-9_]+/[redacted-token]/g' \
     -e 's/gho_[A-Za-z0-9_]+/[redacted-token]/g' \

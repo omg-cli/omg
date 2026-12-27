@@ -8,15 +8,48 @@ import { admitQemuArtifacts } from "./ai-fix-review-qemu.mjs";
 
 const command = promisify(execFile);
 
-function requireServiceUrl(name) {
-    const raw = process.env[name]?.trim();
+const ALLOWED_SERVICE_HOSTS = Object.freeze({
+    OMG_CLOUD_CI_URL: "omg-cloud-ci.latham.workers.dev",
+    OMG_CI_INSPECTOR_URL: "omg-ci-inspector.latham.workers.dev",
+});
+
+export function requireServiceUrl(name, env = process.env) {
+    const allowedHost = ALLOWED_SERVICE_HOSTS[name];
+
+    if (!allowedHost) throw new Error(`Unknown review service route ${name}.`);
+    const raw = env[name]?.trim();
 
     if (!raw) throw new Error(`Required review service route ${name} is not configured.`);
     const parsed = new URL(raw);
 
-    if (parsed.protocol !== "https:") throw new Error(`Review service route ${name} must use https.`);
+    if (
+        parsed.protocol !== "https:" ||
+        parsed.hostname !== allowedHost ||
+        parsed.port ||
+        parsed.username ||
+        parsed.password ||
+        parsed.search ||
+        parsed.hash ||
+        (parsed.pathname !== "/" && parsed.pathname !== "")
+    )
+        throw new Error(`Review service route ${name} must use the exact pinned HTTPS origin.`);
 
     return parsed.origin;
+}
+
+export function requirePublisher(env = process.env) {
+    const login = env.OMG_CI_PUBLISHER_LOGIN?.trim() ?? "";
+    const rawId = env.OMG_CI_PUBLISHER_ID?.trim() ?? "";
+    const id = Number(rawId);
+
+    if (
+        !/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,98}[A-Za-z0-9])?(?:\[bot\])?$/.test(login) ||
+        !/^[1-9][0-9]*$/.test(rawId) ||
+        !Number.isSafeInteger(id)
+    )
+        throw new Error("Trusted publisher identity configuration is required.");
+
+    return { login, id };
 }
 
 async function service(url, token, body) {
@@ -74,6 +107,7 @@ export async function main() {
     if (stdout.trim() !== revision) throw new Error("Review controller checkout is not this default-branch workflow commit.");
     const ci = requireServiceUrl("OMG_CLOUD_CI_URL");
     const inspector = requireServiceUrl("OMG_CI_INSPECTOR_URL");
+    const publisher = requirePublisher();
     const github = createGhClient();
     const main = await github.request("GET", "/repos/omg-cli/omg/git/ref/heads/main");
 
@@ -100,13 +134,11 @@ export async function main() {
         candidates = candidates.filter((pull) => pull.head?.sha === run.head_sha && pull.state === "open");
     } else throw new Error("Only default-branch dispatch and completed verification workflows are admitted.");
     const results = [];
-    candidates = candidates.filter((pull) => !pull.user || pull.user.id === 345568822);
+    candidates = candidates.filter((pull) => !pull.user || pull.user.id === publisher.id);
 
     if (candidates.length > 1) throw new Error("One exact published fix PR per independent review is required.");
 
     for (const pull of candidates) {
-        if (pull.user && pull.user.id !== 345568822) continue;
-
         const services = {
             ciJson: async (route) => json(await service(`${ci}${route}`, ciToken)),
             ciRaw: (route) => service(`${ci}${route}`, ciToken),
@@ -122,7 +154,7 @@ export async function main() {
         };
 
         results.push(await reviewAiFix({ github, services, number: pull.number, expectedHead: pull.head.sha,
-            publisher: { login: process.env.OMG_CI_PUBLISHER_LOGIN, id: Number(process.env.OMG_CI_PUBLISHER_ID) },
+            publisher,
             policy: { endpoint: `${ci}/`, imageDigest: process.env.OMG_CI_IMAGE_DIGEST,
                 verifierRevision: process.env.OMG_CI_VERIFIER_REVISION, controllerRevision, reviewControllerRevision: revision },
             approve: process.argv.includes("--approve") }));

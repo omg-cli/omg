@@ -20,7 +20,8 @@ on:
   merge_group:
     types: [checks_requested]
   schedule:
-    - cron: "17 3 * * *"
+    # Nightly, staggered off qemu-matrix.yml (03:17 UTC) and release-smoke.yml (04:23 UTC).
+    - cron: "37 5 * * *"
   workflow_dispatch:
 
 concurrency:
@@ -153,17 +154,35 @@ jobs:
           MATRIX_ARCH: ${{ matrix.arch }}
         run: |
           set -euo pipefail
-          if [[ -n "$R2_ACCOUNT_ID" && -n "$R2_ACCESS_KEY_ID" && -n "$R2_SECRET_ACCESS_KEY" ]]; then
+          if [[ "$R2_ACCOUNT_ID" =~ ^[a-f0-9]{32}$ && -n "$R2_ACCESS_KEY_ID" && -n "$R2_SECRET_ACCESS_KEY" && "$MATRIX_DISTRO" =~ ^[a-z0-9-]+$ && "$MATRIX_ARCH" =~ ^[a-z0-9_]+$ ]]; then
+            # Isolate read-write R2 credentials inside the sccache daemon
+            # process over a private Unix socket; never write AWS_* secrets to
+            # $GITHUB_ENV or expose them to downstream build/test steps.
+            socket_dir="$(mktemp -d "${RUNNER_TEMP:-/tmp}/omg-r2-sccache.XXXXXX")"
+            chmod 700 "$socket_dir"
+            socket_path="${socket_dir}/sccache.sock"
+            prefix="distro-e2e-${MATRIX_DISTRO}-${MATRIX_ARCH}-v1/"
+            cleanup_daemon() {
+              SCCACHE_SERVER_UDS="$socket_path" sccache --stop-server >/dev/null 2>&1 || true
+              rm -rf -- "$socket_dir"
+            }
+            trap cleanup_daemon ERR
+            SCCACHE_BUCKET="omg-ci-compiler-cache" \
+              SCCACHE_ENDPOINT="https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com" \
+              SCCACHE_REGION="auto" \
+              SCCACHE_S3_USE_SSL="true" \
+              SCCACHE_S3_KEY_PREFIX="$prefix" \
+              SCCACHE_IDLE_TIMEOUT="0" \
+              SCCACHE_SERVER_UDS="$socket_path" \
+              AWS_ACCESS_KEY_ID="$R2_ACCESS_KEY_ID" \
+              AWS_SECRET_ACCESS_KEY="$R2_SECRET_ACCESS_KEY" \
+              sccache --start-server
+            SCCACHE_SERVER_UDS="$socket_path" sccache --show-stats >/dev/null
+            trap - ERR
             {
-              echo "RUSTC_WRAPPER=sccache"
-              echo "SCCACHE_BUCKET=omg-ci-compiler-cache"
-              echo "SCCACHE_ENDPOINT=https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com"
-              echo "SCCACHE_REGION=auto"
-              echo "SCCACHE_S3_USE_SSL=true"
-              echo "SCCACHE_S3_KEY_PREFIX=distro-e2e-${MATRIX_DISTRO}-${MATRIX_ARCH}-v1/"
-              echo "SCCACHE_IDLE_TIMEOUT=0"
-              echo "AWS_ACCESS_KEY_ID=${R2_ACCESS_KEY_ID}"
-              echo "AWS_SECRET_ACCESS_KEY=${R2_SECRET_ACCESS_KEY}"
+              printf 'RUSTC_WRAPPER=sccache\n'
+              printf 'SCCACHE_SERVER_UDS=%s\n' "$socket_path"
+              printf 'SCCACHE_S3_KEY_PREFIX=%s\n' "$prefix"
             } >> "$GITHUB_ENV"
           else
             echo "Cloudflare R2 credentials not configured; falling back to rust-cache"
@@ -191,7 +210,10 @@ jobs:
       - name: Print sccache stats
         if: always() && env.RUSTC_WRAPPER == 'sccache'
         shell: bash
-        run: sccache --show-stats || true
+        run: |
+          set -euo pipefail
+          trap 'sccache --stop-server || true' EXIT
+          sccache --show-stats || true
 
   # Source changes run Arch and Fedora x86_64 smoke checks in required native CI.
   native-x86-standalone:

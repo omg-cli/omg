@@ -38,7 +38,7 @@ jobs:
           fetch-depth: 0
 
       - name: Install zizmor
-        run: python3 -m pip install --no-cache-dir --break-system-packages zizmor
+        run: python3 -m pip install --no-cache-dir --break-system-packages zizmor==1.33.1
 
       - name: Run zizmor workflow security audit
         shell: bash
@@ -59,10 +59,5 @@ jobs:
             fi
             zizmor --min-severity high --no-online-audits "${targets[@]}"
           else
-            zizmor --min-severity high --no-online-audits \
-              .github/workflows/ci.yml \
-              .github/workflows/distro-e2e.yml \
-              .github/workflows/ci-security.yml
-            echo "::notice::Full repository advisory scan (legacy workflows):"
-            zizmor --min-severity high --no-online-audits --no-exit-codes .github/workflows .github/actions || true
+            zizmor --min-severity high --no-online-audits .github/workflows .github/actions
           fi

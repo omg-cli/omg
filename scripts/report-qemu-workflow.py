@@ -590,6 +590,16 @@ def failed_guest_receipts(jobs):
             for distro, arch in sorted(failed_lane_guests(jobs))]
 
 
+def valid_job_steps(steps):
+    return isinstance(steps, list) and all(
+        isinstance(step, dict)
+        and isinstance(step.get("name"), str)
+        and type(step.get("number")) is int and step["number"] > 0
+        and (step.get("conclusion") is None or isinstance(step.get("conclusion"), str))
+        for step in steps
+    )
+
+
 def case_job_details(run, jobs, row):
     source = "ci" if row["case_id"] == "ci-non-qemu-workflow" else "qemu-matrix"
     guest = ((row["distro"], row.get("arch", "x86_64"))
@@ -607,10 +617,25 @@ def case_job_details(run, jobs, row):
             continue
         name = re.sub(r"[^A-Za-z0-9 ._()/:-]", "?", job["name"])[:120]
         details.append(f"Job {job['id']}: {name} ({job['conclusion']})")
-        for step in job.get("steps", [])[:100]:
-            if step["conclusion"] not in ("success", "skipped"):
-                name = re.sub(r"[^A-Za-z0-9 ._()/:-]", "?", step["name"])[:120]
-                details.append(f"  Step {step['number']}: {name} ({step['conclusion']})")
+        steps = job.get("steps")
+        if not isinstance(steps, list):
+            continue
+        for step in steps[:100]:
+            if not isinstance(step, dict):
+                continue
+            step_conclusion = step.get("conclusion")
+            if step_conclusion in ("success", "skipped"):
+                continue
+            step_name = step.get("name")
+            step_number = step.get("number")
+            if not isinstance(step_name, str) or type(step_number) is not int or step_number <= 0:
+                continue
+            if step_conclusion is not None and not isinstance(step_conclusion, str):
+                continue
+            name = re.sub(r"[^A-Za-z0-9 ._()/:-]", "?", step_name)[:120]
+            conclusion = (re.sub(r"[^A-Za-z0-9 ._()/:-]", "?", step_conclusion)[:40]
+                          if step_conclusion is not None else "unknown")
+            details.append(f"  Step {step_number}: {name} ({conclusion})")
     return details[:6]
 
 
@@ -760,7 +785,7 @@ def main():
         stage = "policy-catalog"
         _, snapshots = all_snapshots(Path("tests/qemu-inventory-policy.json"))
         allowed_cases = canonical_case_ids({"inventories": snapshots})
-    except (OSError, ValueError, KeyError, TypeError) as error:
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
         allowed_cases = None
         evidence_error = True
         evidence_diagnostic = admission_failure(stage, error)
@@ -776,7 +801,7 @@ def main():
                or type(job.get("id")) is not int or job["id"] <= 0
                or job.get("conclusion") not in ("success", "failure", "timed_out", "cancelled",
                                                  "action_required", "skipped", "neutral", "stale")
-               or not isinstance(job.get("steps", []), list)
+               or not valid_job_steps(job.get("steps", []))
                for job in job_rows):
             raise ValueError("invalid workflow job identity")
         jobs_valid = True

@@ -38,6 +38,10 @@ while (($#)); do
   esac
 done
 [[ -n "$results" && -n "$run_url" && -n "$source" ]] || exit 2
+[[ "$run_url" =~ ^https://[^[:space:]]+$ ]] || {
+  printf 'error: --run-url must be an https:// URL\n' >&2
+  exit 2
+}
 [[ "$source" =~ ^[a-z0-9][a-z0-9-]{0,63}$ ]] || exit 2
 [[ -f "$results" ]] || exit 2
 [[ -n "$evidence_dir" ]] || evidence_dir="$(dirname "$results")"
@@ -95,7 +99,10 @@ fi
   exit 2
 }
 open_issues="$(gh issue list --repo "$repo" --label "$label" --state all --json number,body,state --limit 1000)"
-filed=0; updated=0; closed=0; errors=0
+src_tmp=""
+cleanup() { [[ -z "${src_tmp:-}" ]] || rm -f "$src_tmp"; }
+trap cleanup EXIT
+filed=0; updated=0; errors=0
 while IFS= read -r row; do
   case_id=$(jq -r '.case_id' <<< "$row")
   distro=$(jq -r '.distro' <<< "$row")
@@ -115,6 +122,7 @@ while IFS= read -r row; do
     excerpt_source="$(cat "$src_tmp")"
   fi
   rm -f "$src_tmp"
+  src_tmp=""
   if [[ -z "$existing" ]]; then
     title="[qa] $case_id fails on $distro ($source)"
     if [[ "$arch" == aarch64 ]]; then title="[qa] $case_id fails on $distro/aarch64 ($source)"; fi
@@ -195,6 +203,5 @@ EOF
     fi
   fi
 done < <(jq -c '.[]' <<< "$failures")
-if [[ "$(jq 'length' <<< "$failures")" == 0 ]]; then printf 'No failures to file.\n'; fi
-printf 'filed=%s updated=%s closed=%s errors=%s\n' "$filed" "$updated" "$closed" "$errors"
+printf 'filed=%s updated=%s closed=0 errors=%s\n' "$filed" "$updated" "$errors"
 [[ "$errors" -eq 0 ]]

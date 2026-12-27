@@ -80,6 +80,9 @@ const sourceSchema = Schema.Struct({
     content: Schema.String.check(Schema.isMaxLength(REVIEW_SOURCE_BYTES), Schema.makeFilter(value => Buffer.byteLength(value) <= REVIEW_SOURCE_BYTES)),
 });
 
+const excludedBasename =
+    /(?:^|\/)(?:AGENTS\.md|DEBUGGING\.md|SECURITY\.md|package\.json|package-lock\.json|bun\.lockb?|vite\.config\.[a-z0-9]+|vitest\.config\.[a-z0-9]+|playwright\.config\.[a-z0-9]+|wrangler\.(?:toml|jsonc?)|tsconfig(?:\.[a-z0-9_-]+)?\.json)$/i;
+
 const parse = (schema, value) =>
     Schema.decodeUnknownSync(schema, { onExcessProperty: "error" })(value);
 
@@ -172,9 +175,7 @@ export function adaptReviewCandidate({
     for (const edit of fix.edits) {
         if (
             !/^src\/(?:[a-zA-Z0-9_-]+\/)*[a-zA-Z0-9_.-]+\.rs$/.test(edit.path) ||
-            /(?:^|\/)(?:AGENTS|DEBUGGING|SECURITY|package|vite\.config|vitest\.config|playwright\.config|wrangler|tsconfig)/i.test(
-                edit.path,
-            )
+            excludedBasename.test(edit.path)
         )
             throw new Error("Candidate edit is outside automatic source scope.");
         const source = updated.get(edit.path) ?? original.get(edit.path)?.content;

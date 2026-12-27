@@ -31,9 +31,20 @@ const dependencySections = ["dependencies", "dev-dependencies", "build-dependenc
 export const dependencyExecutedEvidence =
     "Executed: observed actionable findings cleared after patch, patched audit with zero vulnerabilities and zero actionable warnings against the same database, cargo metadata --locked, and all existing cargo-deny policy checks. Only Cargo.lock changes.";
 
-const stableVersion = /^(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)$/;
+const MAX_REGISTRY_INDEX_BYTES = 8 * 1024 * 1024;
 
-const comparator = /^(?:>=|<=|>|<|=)?\s*(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)$/;
+const versionCoreSource = "(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)";
+
+const prereleaseSource =
+    "(?:-(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(?:\\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?";
+
+const stableVersion = new RegExp(`^${versionCoreSource}$`);
+
+const rangeVersion = new RegExp(`^${versionCoreSource}${prereleaseSource}$`);
+
+const comparator = new RegExp(
+    `^(?:\\*|(?:>=|<=|>|<|=|\\^|~)?\\s*${versionCoreSource}${prereleaseSource})$`,
+);
 
 function parseVersion(text) {
     assert.ok(isString(text), "Malformed advisory range version");
@@ -45,18 +56,166 @@ function parseVersion(text) {
     return text;
 }
 
-function parseRange(text) {
-    assert.ok(isString(text), "Malformed advisory range");
-    assert.notEqual(text.trim(), "", "Empty advisory range");
-    const parts = text.split(",").map((part) => part.trim());
+function parseRangeVersion(text) {
+    assert.ok(isString(text), "Malformed advisory range version");
+    assert.match(text, rangeVersion, "Malformed advisory range version");
+    const dash = text.indexOf("-");
+    const core = dash >= 0 ? text.slice(0, dash) : text;
+    const pre = dash >= 0 ? text.slice(dash + 1) : "";
 
-    for (const part of parts) {
-        assert.notEqual(part, "", "Empty advisory range comparator");
-        assert.match(part, comparator, "Unsupported advisory range comparator");
-        parseVersion(part.replace(/^(?:>=|<=|>|<|=)?\s*/, ""));
+    for (const part of core.split("."))
+        assert.ok(Number.isSafeInteger(Number(part)), "Advisory range version exceeds safe integer");
+
+    if (pre) {
+        for (const ident of pre.split(".")) {
+            if (/^[0-9]+$/.test(ident))
+                assert.ok(Number.isSafeInteger(Number(ident)), "Advisory range version exceeds safe integer");
+        }
     }
 
-    return parts.map((part) => part.replace(/^(>=|<=|>|<|=)\s*/, "$1")).join(" ");
+    return text;
+}
+
+export function parseRange(text) {
+    assert.ok(isString(text), "Malformed advisory range");
+    assert.notEqual(text.trim(), "", "Empty advisory range");
+    const clauses = text.split("||").map((clause) => clause.trim());
+    const normalizedClauses = [];
+
+    for (const clause of clauses) {
+        assert.notEqual(clause, "", "Empty advisory range comparator");
+        const parts = clause.split(",").map((part) => part.trim());
+        const normalizedParts = [];
+
+        for (const part of parts) {
+            assert.notEqual(part, "", "Empty advisory range comparator");
+            assert.match(part, comparator, "Unsupported advisory range comparator");
+
+            if (part === "*") {
+                normalizedParts.push("*");
+                continue;
+            }
+
+            const match = /^(>=|<=|>|<|=|\^|~)?\s*(.+)$/.exec(part);
+            assert.ok(match, "Unsupported advisory range comparator");
+            const op = match[1] ?? "^";
+            const version = parseRangeVersion(match[2]);
+            normalizedParts.push(`${op}${version}`);
+        }
+
+        normalizedClauses.push(normalizedParts.join(" "));
+    }
+
+    return normalizedClauses.join(" || ");
+}
+
+function crateIndexPrefix(name) {
+    assert.ok(isString(name), "Invalid crate name");
+    assert.match(name, /^[a-z][a-z0-9_-]{0,63}$/, "Invalid crate name");
+
+    switch (name.length) {
+        case 1:
+        case 2: return `${name.length}/${name}`;
+        case 3: return `3/${name[0]}/${name}`;
+        default: return `${name.slice(0, 2)}/${name.slice(2, 4)}/${name}`;
+    }
+}
+
+async function readBoundedText(response, maxBytes) {
+    const reader = response.body?.getReader();
+    assert.ok(reader, "Official registry index response body missing");
+    const chunks = [];
+    let size = 0;
+
+    try {
+        for (;;) {
+            const chunk = await reader.read();
+
+            if (chunk.done) break;
+            size += chunk.value.byteLength;
+
+            if (size > maxBytes) {
+                await reader.cancel();
+                throw new Error("Official registry index response exceeds byte limit");
+            }
+
+            chunks.push(chunk.value);
+        }
+    } finally {
+        reader.releaseLock();
+    }
+
+    return new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks));
+}
+
+export async function fetchCratesIndex(name, fetcher = fetch) {
+    const prefix = crateIndexPrefix(name);
+
+    const response = await fetcher(`https://index.crates.io/${prefix}`, {
+        headers: { "User-Agent": "omg-cli cloud dependency CI" },
+        redirect: "error",
+        signal: AbortSignal.timeout(30000),
+    });
+
+    assert.equal(response.status, 200, "Official registry index unavailable");
+    const text = await readBoundedText(response, MAX_REGISTRY_INDEX_BYTES);
+    const lines = text.trim().split("\n").filter(Boolean);
+    assert.ok(lines.length > 0, "Official registry index entry is empty");
+
+    return lines.map((line) => JSON.parse(line));
+}
+
+export async function verifyRegistryEntries(plan, recordedIndex, fetchIndex = fetchCratesIndex) {
+    assert.ok(
+        isObjectOrArray(recordedIndex) && !Array.isArray(recordedIndex),
+        "Malformed recorded registry index",
+    );
+    assert.ok(
+        isObjectOrArray(plan) && Array.isArray(plan.updates) && plan.updates.length > 0,
+        "Malformed dependency repair plan",
+    );
+    const verified = {};
+
+    for (const update of plan.updates) {
+        assert.ok(isObjectOrArray(update), "Malformed dependency update");
+        crateIndexPrefix(update.name);
+        parseVersion(update.to);
+        const recordedList = recordedIndex[update.name];
+        assert.ok(Array.isArray(recordedList), "Recorded registry entry missing");
+
+        const recorded = recordedList.find(
+            (item) => isObjectOrArray(item) && item.vers === update.to && !item.yanked,
+        );
+
+        assert.ok(
+            recorded && isString(recorded.cksum) && /^[a-f0-9]{64}$/.test(recorded.cksum),
+            "Recorded registry entry missing or unverified",
+        );
+
+        const liveVersions = await fetchIndex(update.name);
+        assert.ok(Array.isArray(liveVersions), "Official registry index malformed");
+
+        const live = liveVersions.find(
+            (item) =>
+                isObjectOrArray(item) &&
+                item.vers === update.to &&
+                !item.yanked &&
+                (item.name === undefined || item.name === update.name),
+        );
+
+        assert.ok(
+            live && isString(live.cksum) && /^[a-f0-9]{64}$/.test(live.cksum),
+            "Official crates.io index entry missing or yanked",
+        );
+        assert.equal(
+            live.cksum,
+            recorded.cksum,
+            "Recorded registry checksum differs from official crates.io index",
+        );
+        verified[update.name] = [live];
+    }
+
+    return verified;
 }
 
 function advisoryVersions(versions) {
@@ -521,18 +680,7 @@ async function verify(root) {
         const targets = [], index = {};
 
         for (const { name, version, advisories } of groups) {
-            let prefix;
-
-            switch (name.length) {
-                case 1:
-                case 2: prefix = `${name.length}/${name}`; break;
-                case 3: prefix = `3/${name[0]}/${name}`; break;
-                default: prefix = `${name.slice(0, 2)}/${name.slice(2, 4)}/${name}`;
-            }
-
-            const response = await fetch(`https://index.crates.io/${prefix}`, { headers: { "User-Agent": "omg-cli cloud dependency CI" }, redirect: "error", signal: AbortSignal.timeout(30000) });
-            assert.equal(response.status, 200, "Official registry index unavailable");
-            const versions = (await response.text()).trim().split("\n").map(JSON.parse);
+            const versions = await fetchCratesIndex(name);
             index[name] = selectCandidates(version, versions, advisories);
 
             if (index[name].length === 0) {
@@ -577,8 +725,9 @@ async function verify(root) {
         });
 
         const id = operationIdentity(request);
+        const registryJson = json(index);
         await save(root, "request.json", request);
-        await save(root, "registry.json", index);
+        await save(root, "registry.json", registryJson);
         const expectedPolicy = policy();
         const started = await cloud("/operations", request);
         assert.equal(started.id, id);
@@ -687,6 +836,7 @@ async function verify(root) {
             updatedSha256: hash(updated),
             requestSha256: hash(json(request)),
             planSha256: hash(json(plan)),
+            registrySha256: hash(registryJson),
             baselineSha256: hash(
                 await readFile(path.join(root, "baseline.stdout")),
             ),
@@ -708,10 +858,22 @@ async function verify(root) {
             json({ status: "verified", base, id, updates: plan.updates }),
         );
     } finally {
-        command(
-            ["git", "worktree", "remove", "--force", source],
-            process.cwd(),
-        );
+        try {
+            const cleanup = command(
+                ["git", "worktree", "remove", "--force", source],
+                process.cwd(),
+                true,
+            );
+
+            if (cleanup.exitCode !== 0)
+                console.error(
+                    `Warning: git worktree remove failed (${cleanup.exitCode}): ${cleanup.stderr.slice(-500)}`,
+                );
+        } catch (cleanupError) {
+            console.error(
+                `Warning: git worktree remove failed: ${cleanupError instanceof Error ? cleanupError.message : "unknown error"}`,
+            );
+        }
     }
 }
 
@@ -756,12 +918,18 @@ async function readmit(root) {
     );
 
     assert.equal(baseLock.sha, blob(original));
-    admitLockChange(
-        original,
-        updated,
-        plan,
-        await document(root, "registry.json"),
+    const registryRaw = await readFile(path.join(root, "registry.json"), "utf8");
+    assert.ok(
+        isString(receipt.registrySha256) && /^[a-f0-9]{64}$/.test(receipt.registrySha256),
+        "Registry index digest missing from receipt",
     );
+    assert.equal(
+        hash(registryRaw),
+        receipt.registrySha256,
+        "Registry index differs from receipt",
+    );
+    const verifiedIndex = await verifyRegistryEntries(plan, JSON.parse(registryRaw));
+    admitLockChange(original, updated, plan, verifiedIndex);
     const manifest = request.source.sourceFiles.find((file) => file.path === "Cargo.toml")?.content;
     assert.ok(isString(manifest), "Cargo.toml source missing");
     const auditConfig = await github("GET", `/contents/.cargo/audit.toml?ref=${receipt.base}`);

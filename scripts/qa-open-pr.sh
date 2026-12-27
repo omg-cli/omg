@@ -18,7 +18,7 @@ while (($#)); do
       esac
       shift 2 ;;
     --dry-run) dry_run=true; shift ;;
-    --help) printf 'Usage: qa-open-pr.sh --issue N --branch NAME [--base main] [--repo R] [--dry-run]\nPushes the branch and opens a DRAFT fix PR linked to a [qa] issue. Needs git and gh.\n'; exit 0 ;;
+    --help) printf 'Usage: qa-open-pr.sh --issue N --branch NAME [--base main] [--repo R] [--dry-run]\nPushes the branch and opens a DRAFT fix PR linked to a [qa] issue. Needs git, gh, and jq.\n'; exit 0 ;;
     -*) printf 'error: unknown argument %s\n' "$1" >&2; exit 2 ;;
     *) printf 'error: unexpected argument %s\n' "$1" >&2; exit 2 ;;
   esac
@@ -26,7 +26,7 @@ done
 [[ -n "$issue" && -n "$branch" ]] || exit 2
 [[ "$issue" =~ ^[0-9]+$ ]] || exit 2
 [[ "$branch" =~ ^[a-zA-Z0-9][a-zA-Z0-9_./-]*$ ]] || exit 2
-for tool in git gh; do command -v "$tool" >/dev/null || exit 3; done
+for tool in git gh jq; do command -v "$tool" >/dev/null || exit 3; done
 if [[ -z "$repo" ]]; then
   repo="${GITHUB_REPOSITORY:-$(gh repo view --json nameWithOwner --jq .nameWithOwner 2>/dev/null || exit 3)}"
 fi

@@ -31,32 +31,6 @@ if [[ "$version" == 0.0.* ]] || {
 fi
 
 cat <<EOF_HEADER
-## Beta preview
-
-OMG is approaching its beta release. Core workflows are documented and exercised across supported targets, while CLI flags and on-disk formats may still change before beta.
-
-## Breaking changes
-
-These CLI and release changes shipped in 0.1.215 and remain in later pre-beta releases.
-
-### \`omg license\` removed
-
-Local features are no longer license-gated. Dashboard identity is optional.
-
-\`\`\`bash
-# Removed
-omg license
-omg license check
-omg license pricing
-
-# Use instead
-omg account status
-printf '%s\n' "\$OMG_TOKEN" | omg account link --token-stdin
-omg account unlink
-\`\`\`
-
-Team, Enterprise, and Fleet commands no longer require a paid JWT. Scripts that expected those commands to fail without a license will now succeed locally. Remote dashboard sync still needs a valid token from \`omg account link\`.
-
 ## Installation
 
 **Quick Install (Linux/macOS):**
