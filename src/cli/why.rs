@@ -673,11 +673,7 @@ fn not_installed_sanitizes_terminal_escapes() {
     let cmd = not_installed("pkg\u{1b}[31m");
     let has_sanitized = matches!(
         cmd,
-        Cmd::Batch(items)
-            if items.iter().any(|item| matches!(
-                item,
-                Cmd::View(View::Error(msg)) if !msg.contains('\u{1b}') && msg.contains("pkg")
-            ))
+        Cmd::View(View::Error(msg)) if !msg.contains('\u{1b}') && msg.contains("pkg")
     );
     assert!(has_sanitized, "not_installed must sanitize package name");
 }

@@ -40,7 +40,6 @@ static PUBLIC_BINARY_DOWNLOAD_CLIENT: LazyLock<Client> =
 
 /// Shared proxy-free, no-redirect client for security advisory requests,
 /// enforcing TLS 1.2+, pinned public DNS resolution, and read/total timeouts.
-#[allow(dead_code)] // Shared primitive consumed by security advisory callers.
 static ADVISORY_CLIENT: LazyLock<Client> = LazyLock::new(build_advisory_client);
 
 fn validate_redirect(previous: &[Url], next: &Url) -> Result<(), &'static str> {
@@ -517,7 +516,6 @@ fn build_public_download_client(binary_transfer: bool) -> Client {
         .expect("Failed to build public download HTTP client - check TLS configuration")
 }
 
-#[allow(dead_code)] // Shared primitive consumed by security advisory callers.
 #[expect(clippy::expect_used)] // System misconfiguration or build issue; same contract as build_client
 fn build_advisory_client() -> Client {
     base_client_builder(DEFAULT_CONNECT_TIMEOUT, DEFAULT_READ_TIMEOUT)
@@ -604,10 +602,9 @@ pub fn download_client() -> &'static Client {
 }
 
 /// Shared HTTP client for security advisory endpoints (TLS 1.2+, pinned public DNS, no redirects).
-#[allow(dead_code)] // Shared primitive consumed by security advisory callers.
 #[must_use]
 #[inline]
-pub(crate) fn advisory_client() -> &'static Client {
+pub fn advisory_client() -> &'static Client {
     &ADVISORY_CLIENT
 }
 

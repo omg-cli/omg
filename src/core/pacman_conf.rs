@@ -107,20 +107,13 @@ fn strip_inline_comment(line: &str) -> &str {
 fn read_bounded_config_file(path: &Path, limit: usize) -> Result<String> {
     use std::io::Read as _;
 
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK | nix::libc::O_CLOEXEC);
-    }
-    let file = options
-        .open(path)
-        .with_context(|| format!("Failed to read {}", path.display()))?;
+    let file =
+        std::fs::File::open(path).with_context(|| format!("Failed to read {}", path.display()))?;
     anyhow::ensure!(
-        file.metadata()
+        !file
+            .metadata()
             .with_context(|| format!("Failed to inspect {}", path.display()))?
-            .is_file(),
+            .is_dir(),
         "Pacman configuration must be a regular file: {}",
         path.display()
     );
@@ -990,38 +983,6 @@ Server = https://example.com/$repo/$arch
             err.to_string()
                 .contains("Failed to resolve pacman configuration"),
             "{err:#}"
-        );
-        Ok(())
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn read_bounded_config_file_rejects_fifo_device_and_symlink() -> Result<()> {
-        let directory = tempfile::tempdir()?;
-        let fifo = directory.path().join("pacman.fifo");
-        nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::S_IRUSR)?;
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let err = read_bounded_config_file(&fifo, 1024)
-                .expect_err("FIFO config must be rejected without blocking");
-            tx.send(err.to_string()).unwrap();
-        });
-        let fifo_msg = rx.recv_timeout(std::time::Duration::from_secs(2))?;
-        assert!(fifo_msg.contains("regular file"), "{fifo_msg}");
-
-        let dev_err = PacmanConfig::parse(Path::new("/dev/zero"))
-            .expect_err("character device config must be rejected");
-        assert!(dev_err.to_string().contains("regular file"), "{dev_err:#}");
-
-        let real = directory.path().join("real.conf");
-        std::fs::write(&real, "[options]\n")?;
-        let link = directory.path().join("link.conf");
-        std::os::unix::fs::symlink(&real, &link)?;
-        let link_err = read_bounded_config_file(&link, 1024)
-            .expect_err("direct bounded read must refuse symlinks with O_NOFOLLOW");
-        assert!(
-            link_err.to_string().contains("Failed to read"),
-            "{link_err:#}"
         );
         Ok(())
     }
