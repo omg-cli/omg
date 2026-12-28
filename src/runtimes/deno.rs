@@ -73,7 +73,7 @@ impl DenoManager {
 
     /// Resolve Deno aliases. `latest` maps to the newest stable release;
     /// everything else — including an exact prerelease tag — passes through.
-    pub async fn resolve_alias(&self, alias: &str) -> Result<String> {
+    async fn resolve_alias(&self, alias: &str) -> Result<String> {
         let alias = normalize_version(alias);
         if alias == "latest" {
             let versions = self.list_available().await?;
@@ -1012,5 +1012,28 @@ mod tests {
         assert_eq!(versions.len(), 1);
         assert_eq!(versions[0].version, "2.3.4");
         assert_eq!(fixture.finish().await.expect("requests settled").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn resolve_alias_maps_latest_and_passes_through_concrete_versions() -> Result<()> {
+        let payload = br#"[{"tag_name":"v2.4.0-rc.1","prerelease":true},{"tag_name":"v2.3.4","prerelease":false}]"#.to_vec();
+        let fixture = super::super::test_https::HttpsFixture::new(
+            "api.github.com",
+            vec![(
+                "/repos/denoland/deno/releases?per_page=30&page=1".to_owned(),
+                payload,
+            )],
+        )
+        .await?;
+        let dir = tempfile::tempdir()?;
+        let manager = DenoManager {
+            security: crate::runtimes::security::RuntimeSecurity::fixture(),
+            versions_dir: dir.path().to_path_buf(),
+            client: fixture.client(true)?,
+        };
+        assert_eq!(manager.resolve_alias("v2.3.4").await?, "2.3.4");
+        assert_eq!(manager.resolve_alias("latest").await?, "2.3.4");
+        assert_eq!(fixture.finish().await?.len(), 1);
+        Ok(())
     }
 }

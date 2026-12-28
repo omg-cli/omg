@@ -21,6 +21,7 @@ use crate::core::http::download_client;
 const RUST_DIST_URL: &str = "https://static.rust-lang.org/dist";
 const RUST_MANIFEST_PREFIX: &str = "channel-rust";
 const RUST_METADATA_FILE: &str = ".omg-toolchain.toml";
+const MAX_TOOLCHAIN_FILE_BYTES: u64 = 64 * 1024;
 
 /// Primary key fingerprint of the official Rust Release Signing Key
 /// (<https://static.rust-lang.org/rust-key.gpg.ascii>).
@@ -525,7 +526,12 @@ impl RustManager {
     }
 
     pub fn parse_toolchain_file(path: &Path) -> Result<RustToolchainRequest> {
-        let content = fs::read_to_string(path)?;
+        let content = crate::core::safe_ops::read_bounded_regular_file(
+            path,
+            MAX_TOOLCHAIN_FILE_BYTES,
+            "Rust toolchain file",
+        )?
+        .with_context(|| format!("Rust toolchain file not found: {}", path.display()))?;
         Self::parse_toolchain_content(path, &content)
     }
 
@@ -3082,6 +3088,49 @@ version = "1.80.0 (2024-07-25)"
         assert!(format!("{err:#}").contains("requires an OMG build with PGP support"));
         assert!(fixture.finish().await?.is_empty());
         assert_eq!(fs::read_dir(dir.path())?.count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn parse_toolchain_file_uses_bounded_regular_file_reader() -> Result<()> {
+        let dir = TempDir::new()?;
+        let valid = dir.path().join("rust-toolchain.toml");
+        fs::write(
+            &valid,
+            "[toolchain]\nchannel = \"1.93.1\"\ncomponents = [\"rustfmt\"]\n",
+        )
+        .expect("write rust-toolchain.toml");
+        let parsed = RustManager::parse_toolchain_file(&valid)?;
+        assert_eq!(parsed.channel, "1.93.1");
+        assert_eq!(parsed.components, vec!["rustfmt"]);
+
+        let missing = dir.path().join("missing-toolchain.toml");
+        let missing_err = RustManager::parse_toolchain_file(&missing)
+            .expect_err("missing toolchain file must fail");
+        assert!(
+            missing_err
+                .to_string()
+                .contains("Rust toolchain file not found")
+        );
+
+        let oversized = dir.path().join("oversized-toolchain");
+        fs::write(
+            &oversized,
+            "a".repeat(MAX_TOOLCHAIN_FILE_BYTES as usize + 1),
+        )
+        .expect("write oversized toolchain file");
+        let size_err = RustManager::parse_toolchain_file(&oversized)
+            .expect_err("oversized toolchain file must be rejected");
+        assert!(size_err.to_string().contains("refusing to load"));
+
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("linked-toolchain.toml");
+            std::os::unix::fs::symlink(&valid, &link)?;
+            let link_err = RustManager::parse_toolchain_file(&link)
+                .expect_err("symlinked toolchain file must be rejected");
+            assert!(link_err.to_string().contains("not a regular file"));
+        }
         Ok(())
     }
 }

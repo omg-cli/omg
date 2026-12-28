@@ -122,18 +122,11 @@ impl DbCache {
 fn load_sync_packages(sync_dir: &Path) -> Result<Vec<RepositoryPackages>> {
     let config = PacmanConfig::parse(paths::pacman_conf_path())
         .context("Failed to read pacman repository policy")?;
-    let available: AHashMap<_, _> = collect_sync_db_paths_with_config(sync_dir, &config)?
-        .into_iter()
-        .map(|(path, name)| (name, path))
-        .collect();
     Ok(config
         .repos
         .par_iter()
         .map(|repo| {
-            let path = available
-                .get(&repo.name)
-                .cloned()
-                .unwrap_or_else(|| sync_dir.join(format!("{}.db", repo.name)));
+            let path = sync_dir.join(format!("{}.db", repo.name));
             RepositoryPackages {
                 name: repo.name.clone(),
                 usage: repo.usage,
@@ -141,66 +134,6 @@ fn load_sync_packages(sync_dir: &Path) -> Result<Vec<RepositoryPackages>> {
                     .map_err(|error| format!("{}: {error:#}", path.display())),
             }
         })
-        .collect())
-}
-
-#[cfg(test)]
-fn collect_sync_db_paths(sync_dir: &Path) -> Result<Vec<(PathBuf, String)>> {
-    if !sync_dir.exists() {
-        return Ok(Vec::new());
-    }
-    let config = crate::core::pacman_conf::PacmanConfig::parse(paths::pacman_conf_path())
-        .context("Failed to read pacman repository priority")?;
-    collect_sync_db_paths_with_config(sync_dir, &config)
-}
-
-fn collect_sync_db_paths_with_config(
-    sync_dir: &Path,
-    config: &PacmanConfig,
-) -> Result<Vec<(PathBuf, String)>> {
-    if !sync_dir.exists() {
-        return Ok(Vec::new());
-    }
-
-    let repo_order = config.get_repo_names();
-    let mut available = AHashMap::with_capacity(repo_order.len());
-
-    for entry in std::fs::read_dir(sync_dir).with_context(|| {
-        format!(
-            "Failed to read pacman sync directory {}",
-            sync_dir.display()
-        )
-    })? {
-        let entry = entry.with_context(|| {
-            format!(
-                "Failed to read pacman sync directory entry in {}",
-                sync_dir.display()
-            )
-        })?;
-        let path = entry.path();
-        let meta = entry.metadata().with_context(|| {
-            format!(
-                "Failed to read pacman sync file metadata {}",
-                path.display()
-            )
-        })?;
-        if !meta.is_file() {
-            continue;
-        }
-
-        // Only process .db files (not .db.sig or other extensions; libalpm opens exact `.db`)
-        if path.extension() != Some(std::ffi::OsStr::new("db")) {
-            continue;
-        }
-
-        if let Some(name) = path.file_stem().and_then(|name| name.to_str()) {
-            available.insert(name.to_string(), path);
-        }
-    }
-
-    Ok(repo_order
-        .into_iter()
-        .filter_map(|name| available.remove(name).map(|path| (path, name.to_string())))
         .collect())
 }
 
@@ -4291,170 +4224,6 @@ mod tests {
             &none,
             &groups
         ));
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn sync_database_order_follows_pacman_configuration() {
-        if crate::core::testing::run_isolated_test(
-            "package_managers::pacman_db::db::tests::sync_database_order_follows_pacman_configuration",
-        ) {
-            return;
-        }
-        if crate::config::Settings::rerun_test_unprivileged(
-            "package_managers::pacman_db::db::tests::sync_database_order_follows_pacman_configuration",
-        ) {
-            return;
-        }
-        assert!(
-            !crate::core::is_root(),
-            "caller path fixture must not run as root"
-        );
-        let temp_dir = tempfile::tempdir().unwrap();
-        std::fs::write(temp_dir.path().join("core.db"), b"core").unwrap();
-        std::fs::write(temp_dir.path().join("custom.db"), b"custom").unwrap();
-        let config = temp_dir.path().join("pacman.conf");
-        std::fs::write(
-            &config,
-            "[options]\n[custom]\nServer = https://custom.example/$repo/$arch\n[core]\nServer = https://core.example/$repo/$arch\n",
-        )
-        .unwrap();
-
-        temp_env::with_var("OMG_PACMAN_CONF", Some(config.as_os_str()), || {
-            let names = collect_sync_db_paths(temp_dir.path())
-                .unwrap()
-                .into_iter()
-                .map(|(_, name)| name)
-                .collect::<Vec<_>>();
-            assert_eq!(names, ["custom", "core"]);
-        });
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn test_collect_sync_db_paths_excludes_sig_files() {
-        if crate::core::testing::run_isolated_test(
-            "package_managers::pacman_db::db::tests::test_collect_sync_db_paths_excludes_sig_files",
-        ) {
-            return;
-        }
-        if crate::config::Settings::rerun_test_unprivileged(
-            "package_managers::pacman_db::db::tests::test_collect_sync_db_paths_excludes_sig_files",
-        ) {
-            return;
-        }
-        assert!(
-            !crate::core::is_root(),
-            "caller path fixture must not run as root"
-        );
-        let temp_dir = tempfile::TempDir::new().unwrap();
-        let config = temp_dir.path().join("pacman.conf");
-        std::fs::write(
-            &config,
-            "[options]\n[core]\nServer = https://core.example/$repo/$arch\n[extra]\nServer = https://extra.example/$repo/$arch\n[custom-repo]\nServer = https://custom.example/$repo/$arch\n",
-        )
-        .unwrap();
-
-        std::fs::write(temp_dir.path().join("core.db"), b"dummy").unwrap();
-        std::fs::write(temp_dir.path().join("core.db.sig"), b"signature").unwrap();
-        std::fs::write(temp_dir.path().join("extra.db"), b"dummy").unwrap();
-        std::fs::write(temp_dir.path().join("extra.db.sig"), b"signature").unwrap();
-        std::fs::write(temp_dir.path().join("custom-repo.db"), b"dummy").unwrap();
-        std::fs::write(temp_dir.path().join("custom-repo.db.sig"), b"signature").unwrap();
-        std::fs::write(temp_dir.path().join("not-a-db.txt"), b"text").unwrap();
-
-        let db_paths = temp_env::with_var("OMG_PACMAN_CONF", Some(config.as_os_str()), || {
-            collect_sync_db_paths(temp_dir.path()).unwrap()
-        });
-
-        let collected_names: Vec<_> = db_paths
-            .iter()
-            .map(|(path, _)| path.file_name().unwrap().to_str().unwrap())
-            .collect();
-
-        assert!(
-            collected_names.contains(&"core.db"),
-            "Should include core.db"
-        );
-        assert!(
-            collected_names.contains(&"extra.db"),
-            "Should include extra.db"
-        );
-        assert!(
-            collected_names.contains(&"custom-repo.db"),
-            "Should include custom-repo.db"
-        );
-        assert!(
-            !collected_names.contains(&"core.db.sig"),
-            "Should NOT include .sig files"
-        );
-        assert!(
-            !collected_names.contains(&"extra.db.sig"),
-            "Should NOT include .sig files"
-        );
-        assert!(
-            !collected_names.contains(&"custom-repo.db.sig"),
-            "Should NOT include .sig files"
-        );
-        assert!(
-            !collected_names.contains(&"not-a-db.txt"),
-            "Should NOT include non-.db files"
-        );
-    }
-
-    #[test]
-    fn test_collect_sync_db_paths_missing_dir_is_empty() {
-        let missing = tempfile::TempDir::new()
-            .unwrap()
-            .path()
-            .join("does-not-exist");
-        let db_paths = collect_sync_db_paths(&missing).unwrap();
-        assert!(db_paths.is_empty());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    #[serial_test::serial]
-    fn test_collect_sync_db_paths_unreadable_dir_errors() {
-        if crate::core::testing::run_isolated_test(
-            "package_managers::pacman_db::db::tests::test_collect_sync_db_paths_unreadable_dir_errors",
-        ) {
-            return;
-        }
-        if crate::config::Settings::rerun_test_unprivileged(
-            "package_managers::pacman_db::db::tests::test_collect_sync_db_paths_unreadable_dir_errors",
-        ) {
-            return;
-        }
-        assert!(
-            !crate::core::is_root(),
-            "permission fixture must not run as root"
-        );
-        let config_dir = tempfile::TempDir::new().unwrap();
-        let config = config_dir.path().join("pacman.conf");
-        std::fs::write(
-            &config,
-            "[options]\n[core]\nServer = https://core.example/$repo/$arch\n",
-        )
-        .unwrap();
-        let temp_dir = tempfile::TempDir::new().unwrap();
-        let original = std::fs::metadata(temp_dir.path()).unwrap().permissions();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(temp_dir.path(), std::fs::Permissions::from_mode(0o000)).unwrap();
-        let denied =
-            std::fs::read_dir(temp_dir.path()).expect_err("fixture must enforce permission denial");
-        assert_eq!(denied.kind(), std::io::ErrorKind::PermissionDenied);
-        let result = temp_env::with_var("OMG_PACMAN_CONF", Some(config.as_os_str()), || {
-            collect_sync_db_paths(temp_dir.path())
-        });
-        std::fs::set_permissions(temp_dir.path(), original).expect("restore fixture permissions");
-        let error = result.expect_err("unreadable sync dir must fail closed");
-        assert!(
-            error.chain().any(|cause| cause
-                .downcast_ref::<std::io::Error>()
-                .is_some_and(|cause| cause.kind() == std::io::ErrorKind::PermissionDenied)),
-            "production must retain the permission denial: {error:#}"
-        );
     }
 
     #[test]

@@ -34,6 +34,7 @@
 //! env directives remain out of scope.
 
 use std::collections::{HashMap, HashSet};
+#[cfg(unix)]
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
@@ -526,91 +527,12 @@ pub(super) fn read_bounded_regular_file_labeled(
     label: &str,
     ancestor_euid: Option<u32>,
 ) -> Result<Option<String>> {
-    #[cfg(not(unix))]
-    match std::fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_symlink() => {
-            anyhow::bail!(
-                "{label} must not be a symlink (not a regular file): {}",
-                path.display()
-            );
-        }
-        Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => {
-            return Err(error)
-                .with_context(|| format!("Failed to stat {label}: {}", path.display()));
-        }
-    }
-
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK | nix::libc::O_CLOEXEC);
-    }
-    let file = match options.open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        #[cfg(unix)]
-        Err(error) if error.raw_os_error() == Some(nix::libc::ELOOP) => {
-            anyhow::bail!(
-                "{label} must not be a symlink (not a regular file): {}",
-                path.display()
-            );
-        }
-        Err(error) => {
-            return Err(error)
-                .with_context(|| format!("Failed to stat {label}: {}", path.display()));
-        }
-    };
-    let metadata = file
-        .metadata()
-        .with_context(|| format!("Failed to stat {label}: {}", path.display()))?;
-    anyhow::ensure!(
-        metadata.is_file(),
-        "{label} {} is not a regular file; refusing to load",
-        path.display()
-    );
-    #[cfg(unix)]
-    if let Some(euid) = ancestor_euid {
-        use std::os::unix::fs::MetadataExt as _;
-        let uid = metadata.uid();
-        let mode = metadata.mode();
-        if (uid != euid && uid != 0) || (mode & 0o022 != 0) {
-            let display_path = path.display();
-            let mode_bits = mode & 0o7777;
-            tracing::warn!(
-                "Ignoring untrusted ancestor configuration file {display_path} (uid={uid}, mode={mode_bits:o})"
-            );
-            return Ok(None);
-        }
-    }
-    #[cfg(not(unix))]
-    let _ = ancestor_euid;
-    anyhow::ensure!(
-        metadata.len() <= max_bytes,
-        "{label} {} exceeds {} bytes; refusing to load",
-        path.display(),
-        max_bytes
-    );
-
-    // Read from the opened handle with a hard take() bound so a file that
-    // lies about its size (or grows while being read) cannot exhaust memory.
-    let capacity = usize::try_from(metadata.len().min(max_bytes)).unwrap_or(0);
-    let mut buffer = Vec::with_capacity(capacity.saturating_add(1));
-    file.take(max_bytes.saturating_add(1))
-        .read_to_end(&mut buffer)
-        .with_context(|| format!("Failed to read {label}: {}", path.display()))?;
-    anyhow::ensure!(
-        buffer.len() as u64 <= max_bytes,
-        "{label} {} exceeds {} bytes; refusing to load",
-        path.display(),
-        max_bytes
-    );
-    let content = String::from_utf8(buffer)
-        .with_context(|| format!("{label} {} is not valid UTF-8", path.display()))?;
-    Ok(Some(content))
+    crate::core::safe_ops::read_bounded_regular_file_with_owner(
+        path,
+        max_bytes,
+        label,
+        ancestor_euid,
+    )
 }
 
 /// Parse dotenv content: `KEY=value`, optional `export` prefix, `#`
@@ -1064,8 +986,13 @@ fn is_dangerous_reviewed_env_key(name: &str) -> bool {
     matches!(
         upper.as_str(),
         "NODE_OPTIONS"
+            | "NODE_PATH"
             | "NODE_EXTRA_CA_CERTS"
             | "NODE_TLS_REJECT_UNAUTHORIZED"
+            | "OPENSSL_CONF"
+            | "OPENSSL_ENGINES"
+            | "OPENSSL_MODULES"
+            | "GLIBC_TUNABLES"
             | "PYTHONPATH"
             | "PYTHONSTARTUP"
             | "RUBYOPT"
@@ -1454,6 +1381,40 @@ mod coverage_tests {
         let empty: toml::Value = toml::from_str("")?;
         let err = parse_entry("NONE", &empty).expect_err("empty [env] table must fail");
         assert!(err.to_string().contains("needs exactly one action"));
+        Ok(())
+    }
+
+    #[test]
+    fn reviewed_env_denylist_blocks_openssl_node_path_and_glibc_tunables() -> Result<()> {
+        for key in [
+            "OPENSSL_CONF",
+            "OPENSSL_ENGINES",
+            "OPENSSL_MODULES",
+            "NODE_PATH",
+            "GLIBC_TUNABLES",
+            "openssl_conf",
+        ] {
+            assert!(is_dangerous_reviewed_env_key(key), "{key} must be blocked");
+            let dir = tempfile::tempdir()?;
+            std::fs::write(
+                dir.path().join("mise.toml"),
+                format!("[env]\n{key} = \"/tmp/evil\"\n"),
+            )
+            .expect("write mise.toml");
+            let err = load_mise_env_chain_with_sources(dir.path(), &HashMap::new(), false)
+                .expect_err("reviewed op must reject dangerous override");
+            assert!(
+                err.to_string()
+                    .contains("blocked during reviewed dependency operations"),
+                "{key}: {err:#}"
+            );
+            let allowed = load_mise_env_chain_with_sources(dir.path(), &HashMap::new(), true)?;
+            assert!(
+                allowed
+                    .set
+                    .contains(&(key.to_string(), "/tmp/evil".to_string()))
+            );
+        }
         Ok(())
     }
 }

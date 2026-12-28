@@ -280,9 +280,6 @@ fn collect_contained_tool_binaries(
         }
         for entry in fs::read_dir(&directory)? {
             let path = entry?.path();
-            if skip_venv_base && is_venv_base_entry(install_dir, &path)? {
-                continue;
-            }
             let metadata = fs::symlink_metadata(&path)?;
             if !metadata.is_file() && !metadata.is_symlink() {
                 continue;
@@ -290,6 +287,9 @@ fn collect_contained_tool_binaries(
             let target = fs::canonicalize(&path).with_context(|| {
                 format!("Tool binary entry cannot be resolved: {}", path.display())
             })?;
+            if skip_venv_base && is_venv_base_entry(install_dir, &path)? {
+                continue;
+            }
             if !target.starts_with(&canonical_install) {
                 anyhow::bail!(
                     "Refusing tool binary entry outside its installation: {} -> {}",
@@ -513,36 +513,57 @@ fn find_registry_entry(tool: &str) -> Option<&'static ToolRegistryEntry> {
     TOOL_REGISTRY.iter().find(|entry| entry.name == tool)
 }
 
+fn is_venv_version_suffix(suffix: &str, allow_abi_tag: bool) -> bool {
+    if suffix.is_empty() {
+        return true;
+    }
+    let version = if allow_abi_tag {
+        suffix.strip_suffix(['t', 'd']).unwrap_or(suffix)
+    } else {
+        suffix
+    };
+    if version.is_empty() {
+        return false;
+    }
+    match version.split_once('.') {
+        Some((major, minor)) => {
+            !major.is_empty()
+                && !minor.is_empty()
+                && major.bytes().all(|b| b.is_ascii_digit())
+                && minor.bytes().all(|b| b.is_ascii_digit())
+        }
+        None => version.bytes().all(|b| b.is_ascii_digit()),
+    }
+}
+
+fn is_venv_interpreter_name(name: &str) -> bool {
+    let name = name.strip_suffix(".exe").unwrap_or(name);
+    name.strip_prefix("pythonw")
+        .or_else(|| name.strip_prefix("python"))
+        .is_some_and(|suffix| is_venv_version_suffix(suffix, true))
+}
+
 /// Whether `name` is base-environment plumbing of a Python virtualenv rather
-/// than an installed tool's entry point (`python`, pip, activate variants).
+/// than an installed tool's entry point (`python`, `pip`, `pydoc`, `activate`).
 fn is_venv_base_tool(name: &std::ffi::OsStr) -> bool {
     let Some(name) = name.to_str() else {
         return false;
     };
     let name = name.strip_suffix(".exe").unwrap_or(name);
-    name == "pip"
-        || name == "pip3"
-        || name.starts_with("pip3.")
-        || name.starts_with("python")
-        || name.starts_with("pydoc")
+    is_venv_interpreter_name(name)
+        || name
+            .strip_prefix("pip")
+            .is_some_and(|suffix| is_venv_version_suffix(suffix, false))
+        || name
+            .strip_prefix("pydoc")
+            .is_some_and(|suffix| is_venv_version_suffix(suffix, false))
         || matches!(
             name,
-            "activate" | "activate.csh" | "activate.fish" | "Activate.ps1"
+            "activate" | "activate.csh" | "activate.fish" | "activate.nu" | "Activate.ps1"
         )
 }
 
-fn is_venv_base_entry(install_dir: &Path, path: &Path) -> Result<bool> {
-    let Some(name) = path.file_name() else {
-        return Ok(false);
-    };
-    if is_venv_base_tool(name) {
-        return Ok(true);
-    }
-    if name != "𝜋thon" {
-        return Ok(false);
-    }
-    // CPython 3.14's UTF-8 alias is interpreter plumbing only when it points
-    // to (or is an exact contained copy of) this venv's recorded base Python.
+fn venv_base_executable(install_dir: &Path) -> Result<Option<PathBuf>> {
     let mut config = String::new();
     fs::File::open(install_dir.join("pyvenv.cfg"))?
         .take(64 * 1024)
@@ -551,17 +572,45 @@ fn is_venv_base_entry(install_dir: &Path, path: &Path) -> Result<bool> {
         let (key, value) = line.split_once('=')?;
         (key.trim() == "executable").then(|| PathBuf::from(value.trim()))
     }) else {
-        return Ok(false);
+        return Ok(None);
     };
     let base = fs::canonicalize(base)?;
-    let target = fs::canonicalize(path)?;
-    if !fs::metadata(&base)?.is_file() || !fs::metadata(&target)?.is_file() {
+    if !fs::metadata(&base)?.is_file() {
+        return Ok(None);
+    }
+    Ok(Some(base))
+}
+
+fn is_venv_base_entry(install_dir: &Path, path: &Path) -> Result<bool> {
+    let Some(name) = path.file_name() else {
+        return Ok(false);
+    };
+    let is_base_tool = is_venv_base_tool(name);
+    let is_pi_alias = name == "𝜋thon";
+    if !is_base_tool && !is_pi_alias {
         return Ok(false);
     }
+    let canonical_install = fs::canonicalize(install_dir)?;
+    let target = fs::canonicalize(path)?;
+    if !fs::metadata(&target)?.is_file() {
+        return Ok(false);
+    }
+    if is_base_tool {
+        if target.starts_with(&canonical_install) {
+            return Ok(true);
+        }
+        return Ok(name.to_str().is_some_and(is_venv_interpreter_name)
+            && venv_base_executable(install_dir)?.is_some_and(|base| target == base));
+    }
+    // CPython 3.14's UTF-8 alias is interpreter plumbing only when it points
+    // to (or is an exact contained copy of) this venv's recorded base Python.
+    let Some(base) = venv_base_executable(install_dir)? else {
+        return Ok(false);
+    };
     if target == base {
         return Ok(true);
     }
-    if !target.starts_with(fs::canonicalize(install_dir)?) {
+    if !target.starts_with(&canonical_install) {
         return Ok(false);
     }
     let mut alias = fs::File::open(target)?;
@@ -639,6 +688,14 @@ pub(crate) fn relocate_venv_entry_points(staging_dir: &Path, install_dir: &Path)
         temp.write_all(relocated.as_bytes())?;
         file.seek(std::io::SeekFrom::Start(replace_end as u64))?;
         std::io::copy(&mut file, &mut temp)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = metadata.permissions().mode() & 0o777;
+            temp.as_file()
+                .set_permissions(fs::Permissions::from_mode(mode))?;
+        }
+        #[cfg(not(unix))]
         temp.as_file().set_permissions(metadata.permissions())?;
         temp.as_file().sync_all()?;
         temp.persist(&path)
@@ -1395,13 +1452,58 @@ impl StagingDirGuard {
     }
 }
 
+#[cfg(unix)]
+fn make_dir_tree_writable(root: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        let meta = fs::symlink_metadata(&dir)?;
+        if !meta.is_dir() {
+            continue;
+        }
+        let mode = meta.permissions().mode();
+        if mode & 0o700 != 0o700 {
+            fs::set_permissions(&dir, fs::Permissions::from_mode((mode & 0o777) | 0o700))?;
+        }
+        for entry in fs::read_dir(&dir)? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir() {
+                pending.push(entry.path());
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn remove_dir_tree_writable(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() => {
+            #[cfg(unix)]
+            make_dir_tree_writable(path)?;
+            fs::remove_dir_all(path)?;
+        }
+        Ok(_) => fs::remove_file(path)?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    Ok(())
+}
+
+pub(crate) fn remove_manager_home(staging_dir: &Path) -> Result<()> {
+    remove_dir_tree_writable(&staging_dir.join(".manager-home"))
+}
+
 impl Drop for StagingDirGuard {
     fn drop(&mut self) {
-        if let Some(path) = self.0.take()
-            && let Err(error) = fs::remove_dir_all(&path)
-            && error.kind() != std::io::ErrorKind::NotFound
-        {
-            tracing::debug!(path = %path.display(), %error, "Failed to clean up tool staging directory");
+        if let Some(path) = self.0.take() {
+            #[cfg(unix)]
+            let _ = make_dir_tree_writable(&path);
+            if let Err(error) = fs::remove_dir_all(&path)
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                tracing::debug!(path = %path.display(), %error, "Failed to clean up tool staging directory");
+            }
         }
     }
 }
@@ -1447,14 +1549,18 @@ fn install_managed_blocking(
     // directory is always cleaned up on failure.
     let outcome: Result<StagedAdmission<'_>> = (|| {
         let admission = match manager {
-            ToolManager::Npm => StagedAdmission::Npm(Box::new(install_reviewed_npm(
-                pkg,
-                &staging_dir,
-                &install_dir,
-                tools_dir,
-                advisories.as_ref(),
-                runtime_security,
-            )?)),
+            ToolManager::Npm => {
+                let admission = install_reviewed_npm(
+                    pkg,
+                    &staging_dir,
+                    &install_dir,
+                    tools_dir,
+                    advisories.as_ref(),
+                    runtime_security,
+                )?;
+                remove_manager_home(&staging_dir)?;
+                StagedAdmission::Npm(Box::new(admission))
+            }
             ToolManager::Gem => StagedAdmission::Reviewed(gem::install(
                 pkg,
                 &staging_dir,
@@ -1588,7 +1694,13 @@ fn promote_and_activate_managed_tool(
                 error,
             );
         }
-        cleanup_broken_managed_links(tx.bin_dir, tx.install_dir)?;
+        if let Err(cleanup_err) = cleanup_broken_managed_links(tx.bin_dir, tx.install_dir) {
+            return Err(error).with_context(|| {
+                format!(
+                    "Failed to activate managed tool; broken link cleanup also failed: {cleanup_err:#}"
+                )
+            });
+        }
         return Err(error).context("Failed to activate managed tool");
     }
     cleanup_broken_managed_links(tx.bin_dir, tx.install_dir)?;
@@ -1725,10 +1837,19 @@ fn is_managed_link(dest: &Path, install_dir: &Path) -> bool {
 
 fn cleanup_broken_managed_links(bin_dir: &Path, install_dir: &Path) -> Result<()> {
     #[cfg(unix)]
-    if let Ok(entries) = fs::read_dir(bin_dir) {
+    {
+        let entries = match fs::read_dir(bin_dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!("Failed to inspect managed links in {}", bin_dir.display())
+                });
+            }
+        };
         for entry in entries {
             let path = entry?.path();
-            if is_managed_link(&path, install_dir) && !path.exists() {
+            if is_managed_link(&path, install_dir) && !path.try_exists()? {
                 fs::remove_file(path)?;
             }
         }
@@ -1953,6 +2074,17 @@ fn remove_managed_blocking(name: &str, tools_dir: &Path, bin_dir: &Path) -> Resu
     Ok(())
 }
 
+fn storage_key_for_manager(manager: ToolManager, name: &str) -> String {
+    match manager {
+        ToolManager::Npm => crate::core::security::npm::NpmSpec::parse(name).map_or_else(
+            |_| name.replace('/', "__"),
+            |spec| spec.name.replace('/', "__"),
+        ),
+        ToolManager::Go => go_storage_key(name).unwrap_or_else(|_| name.replace('/', "__")),
+        _ => name.to_owned(),
+    }
+}
+
 // Explicit gem installs can share a name with a registry alias. Never turn a
 // local tool update or removal into a system package operation in that case.
 fn installed_registry_entry(
@@ -1980,18 +2112,23 @@ fn installed_registry_entry(
     Ok(registry.filter(|entry| installed.is_none_or(|manager| manager == entry.manager)))
 }
 
-fn update_source(tools_dir: &Path, name: &str) -> Result<Option<(String, String)>> {
+fn update_source_with_key(
+    tools_dir: &Path,
+    name: &str,
+) -> Result<Option<(ToolManager, String, String)>> {
     if let Some(entry) = installed_registry_entry(tools_dir, name)? {
         return Ok(Some((
-            entry.manager.as_str().to_string(),
+            entry.manager,
             entry.package.to_string(),
+            name.to_string(),
         )));
     }
     for manager in ToolManager::MANAGED {
         let manager_name = manager.as_str();
+        let storage_key = storage_key_for_manager(manager, name);
         let receipt_path = tools_dir
             .join(manager_name)
-            .join(name)
+            .join(&storage_key)
             .join(SECURITY_RECEIPT_FILE);
         let bytes = match fs::read(&receipt_path) {
             Ok(bytes) => bytes,
@@ -2021,9 +2158,15 @@ fn update_source(tools_dir: &Path, name: &str) -> Result<Option<(String, String)
                 "Gem receipt for '{name}' has a mismatched package name"
             );
         }
-        return Ok(Some((receipt.manager, receipt.package)));
+        return Ok(Some((manager, receipt.package, storage_key)));
     }
     Ok(None)
+}
+
+#[cfg(test)]
+fn update_source(tools_dir: &Path, name: &str) -> Result<Option<(String, String)>> {
+    Ok(update_source_with_key(tools_dir, name)?
+        .map(|(manager, pkg, _)| (manager.as_str().to_string(), pkg)))
 }
 
 /// Update an installed tool to latest version
@@ -2079,16 +2222,16 @@ where
             let tools_for_source = tools_dir.to_path_buf();
             let tool_for_source = tool.clone();
             let resolved = tokio::task::spawn_blocking(move || {
-                update_source(&tools_for_source, &tool_for_source)
+                update_source_with_key(&tools_for_source, &tool_for_source)
             })
             .await
             .context("Failed to inspect tool update source")?;
             match resolved {
-                Ok(Some((manager, pkg))) => {
+                Ok(Some((manager, pkg, install_name))) => {
                     if let Err(error) = installer(
-                        manager,
+                        manager.as_str().to_string(),
                         pkg,
-                        tool.clone(),
+                        install_name,
                         tools_dir.to_path_buf(),
                         bin_dir.to_path_buf(),
                     )
@@ -2141,16 +2284,17 @@ where
 
     let tools_for_source = tools_dir.to_path_buf();
     let name_for_source = name.to_owned();
-    let resolved =
-        tokio::task::spawn_blocking(move || update_source(&tools_for_source, &name_for_source))
-            .await
-            .context("Failed to inspect tool update source")??;
+    let resolved = tokio::task::spawn_blocking(move || {
+        update_source_with_key(&tools_for_source, &name_for_source)
+    })
+    .await
+    .context("Failed to inspect tool update source")??;
     match resolved {
-        Some((manager, pkg)) => {
+        Some((manager, pkg, install_name)) => {
             installer(
-                manager,
+                manager.as_str().to_string(),
                 pkg,
-                name.to_string(),
+                install_name,
                 tools_dir.to_path_buf(),
                 bin_dir.to_path_buf(),
             )
@@ -3233,6 +3377,10 @@ esac
                 1,
                 "successful first installation leaves only the published tool"
             );
+            assert!(
+                !fresh_install.join(".manager-home").exists(),
+                "published npm tool must not retain .manager-home"
+            );
         });
     }
 
@@ -4262,6 +4410,14 @@ esac
             .expect_err("activation failure with backup must restore previous version");
         assert!(err.to_string().contains("previous version restored"));
         assert!(tx_install.is_dir());
+
+        fs::remove_dir_all(&tx_install).expect("remove previous install");
+        fs::create_dir_all(&tx_staging).expect("recreate tx staging without backup");
+        fs::create_dir_all(&tx_bin).expect("create tx bin dir");
+        let mut guard3 = StagingDirGuard::new(tx_staging.clone());
+        let err = promote_and_activate_managed_tool(&tx, &mut guard3, &pb, fail_activate)
+            .expect_err("activation failure without backup must clean up and fail");
+        assert!(err.to_string().contains("Failed to activate managed tool"));
     }
 
     #[tokio::test]
@@ -4488,7 +4644,422 @@ esac
         remove_in("diesel", &tools_dir, &bin_dir)
             .await
             .expect("legacy registry path must be removed");
-        assert!(!legacy_diesel.exists());
+        assert!(
+            !legacy_diesel.exists(),
+            "legacy registry path must be removed"
+        );
+    }
+
+    #[test]
+    fn venv_base_tool_matching_narrows_prefixes_and_blocks_escaping_symlinks() -> Result<()> {
+        for base_name in [
+            "python",
+            "python3",
+            "python3.14",
+            "python3.14t",
+            "python3.14d",
+            "pythonw",
+            "pythonw3.12",
+            "python3.exe",
+            "pip",
+            "pip3",
+            "pip3.12",
+            "pydoc",
+            "pydoc3",
+            "pydoc3.12",
+            "activate",
+            "activate.csh",
+            "activate.fish",
+            "activate.nu",
+            "Activate.ps1",
+        ] {
+            assert!(
+                is_venv_base_tool(std::ffi::OsStr::new(base_name)),
+                "expected venv base tool: {base_name}"
+            );
+        }
+        for cli_tool in [
+            "python-dotenv",
+            "python-slugify",
+            "python-lsp-server",
+            "pythont",
+            "pythond",
+            "python3.",
+            "python.14",
+            "pydocstyle",
+            "pydoctor",
+            "pydoc-markdown",
+            "pipx",
+            "pip-audit",
+            "pip3.foo",
+            "pip3.",
+            "reactivate",
+        ] {
+            assert!(
+                !is_venv_base_tool(std::ffi::OsStr::new(cli_tool)),
+                "legitimate CLI tool must not be skipped as venv plumbing: {cli_tool}"
+            );
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt as _;
+            use std::os::unix::fs::PermissionsExt as _;
+
+            assert!(!is_venv_base_tool(std::ffi::OsStr::from_bytes(
+                b"python\xff"
+            )));
+
+            let dir = tempfile::tempdir()?;
+            let venv = dir.path().join("venv");
+            let bin = venv.join("bin");
+            let lib = venv.join("lib");
+            fs::create_dir_all(bin.join("subdir"))?;
+            fs::create_dir_all(&lib)?;
+            let base_python = dir.path().join("base-python3");
+            fs::write(&base_python, b"#!/bin/sh\necho base\n")?;
+            fs::set_permissions(&base_python, fs::Permissions::from_mode(0o755))?;
+            let external = dir.path().join("external-target");
+            fs::write(&external, b"#!/bin/sh\necho external\n")?;
+            fs::set_permissions(&external, fs::Permissions::from_mode(0o755))?;
+
+            fs::write(venv.join("pyvenv.cfg"), b"home = /usr/bin\n")?;
+            assert!(!is_venv_base_entry(&venv, Path::new("/"))?);
+            let pi_alias = bin.join("𝜋thon");
+            fs::write(&pi_alias, b"not matching")?;
+            assert!(!is_venv_base_entry(&venv, &pi_alias)?);
+            fs::remove_file(&pi_alias)?;
+
+            fs::write(
+                venv.join("pyvenv.cfg"),
+                format!("executable = {}\n", base_python.display()),
+            )
+            .expect("write pyvenv.cfg");
+            for cli in ["python-dotenv", "pydocstyle", "pipx"] {
+                let path = bin.join(cli);
+                fs::write(&path, b"#!/bin/sh\necho cli\n")?;
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o755))?;
+            }
+            for plumbing in ["pip", "activate", "pydoc3"] {
+                fs::write(bin.join(plumbing), b"#!/bin/sh\n")?;
+            }
+            symlink(&base_python, bin.join("python3"))?;
+
+            let collected = collect_contained_tool_binaries(&venv, true)?;
+            let mut names: Vec<String> = collected
+                .iter()
+                .filter_map(|item| {
+                    item.path
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .map(str::to_owned)
+                })
+                .collect();
+            names.sort();
+            assert_eq!(names, vec!["pipx", "pydocstyle", "python-dotenv"]);
+
+            // A base-named symlink to a directory inside the venv is not regular plumbing.
+            fs::remove_file(bin.join("pip"))?;
+            symlink(&lib, bin.join("pip"))?;
+            assert!(!is_venv_base_entry(&venv, &bin.join("pip"))?);
+            fs::remove_file(bin.join("pip"))?;
+
+            // Escaping symlinks under any venv base name must be rejected before skipping.
+            for (name, target) in [
+                ("pip", &external),
+                ("pip", &base_python),
+                ("activate", &external),
+                ("pydoc3", &external),
+                ("python3", &external),
+            ] {
+                let path = bin.join(name);
+                if fs::symlink_metadata(&path).is_ok() {
+                    fs::remove_file(&path)?;
+                }
+                symlink(target, &path)?;
+                let err = validate_tool_binary_containment(&venv)
+                    .expect_err("escaping venv-named symlink must fail containment");
+                assert!(
+                    err.to_string().contains("outside its installation"),
+                    "{name}: {err:#}"
+                );
+                fs::remove_file(&path)?;
+            }
+
+            // Broken symlinks under a venv base name must fail resolution before skipping.
+            symlink("/nonexistent/omg-missing-venv-target", bin.join("pip"))?;
+            let err = validate_tool_binary_containment(&venv)
+                .expect_err("broken venv-named symlink must fail resolution");
+            assert!(err.to_string().contains("cannot be resolved"), "{err:#}");
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn relocate_venv_entry_points_strips_special_permission_bits() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir()?;
+        let staging = dir.path().join("staging");
+        let install = dir.path().join("install");
+        fs::create_dir_all(staging.join("bin"))?;
+        fs::write(staging.join("pyvenv.cfg"), b"home = /usr/bin\n")?;
+
+        for (name, special_mode) in [("suid-tool", 0o4755), ("sticky-tool", 0o1755)] {
+            let script = staging.join("bin").join(name);
+            fs::write(
+                &script,
+                format!("#!{}/bin/python\nprint('ok')\n", staging.display()),
+            )
+            .expect("write entry point");
+            fs::set_permissions(&script, fs::Permissions::from_mode(special_mode))?;
+        }
+
+        relocate_venv_entry_points(&staging, &install)?;
+
+        for name in ["suid-tool", "sticky-tool"] {
+            let script = staging.join("bin").join(name);
+            let content = fs::read_to_string(&script)?;
+            assert!(
+                content.starts_with(&format!("#!{}/bin/python\n", install.display())),
+                "{name}: {content}"
+            );
+            let mode = fs::metadata(&script)?.permissions().mode() & 0o7777;
+            assert_eq!(mode, 0o755, "{name} retained special bits: {mode:o}");
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cleanup_broken_managed_links_propagates_io_and_access_errors() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir()?;
+        let install = dir.path().join("tools/cargo/demo");
+        let install_bin = install.join("bin");
+        let bin = dir.path().join("bin");
+        fs::create_dir_all(&install_bin)?;
+        fs::create_dir_all(&bin)?;
+
+        cleanup_broken_managed_links(&dir.path().join("missing-bin"), &install)?;
+
+        let not_a_dir = dir.path().join("not-a-dir");
+        fs::write(&not_a_dir, b"x")?;
+        let err = cleanup_broken_managed_links(&not_a_dir, &install)
+            .expect_err("non-directory bin_dir must fail");
+        assert!(
+            err.to_string().contains("Failed to inspect managed links"),
+            "{err:#}"
+        );
+
+        let live_target = install_bin.join("live");
+        fs::write(&live_target, b"#!/bin/sh\n")?;
+        symlink(&live_target, bin.join("live"))?;
+        symlink(install_bin.join("dead"), bin.join("dead"))?;
+        cleanup_broken_managed_links(&bin, &install)?;
+        assert!(fs::symlink_metadata(bin.join("live")).is_ok());
+        assert!(fs::symlink_metadata(bin.join("dead")).is_err());
+
+        // Symlink loop causes `try_exists()` to error (ELOOP) even as root; link must survive.
+        symlink("loop-b", install_bin.join("loop-a"))?;
+        symlink("loop-a", install_bin.join("loop-b"))?;
+        symlink(install_bin.join("loop-a"), bin.join("looped"))?;
+        assert!(cleanup_broken_managed_links(&bin, &install).is_err());
+        assert!(fs::symlink_metadata(bin.join("looped")).is_ok());
+        fs::remove_file(bin.join("looped"))?;
+
+        (nix::unistd::geteuid().as_raw() != 0)
+            .then(|| -> Result<()> {
+                fs::set_permissions(&install_bin, fs::Permissions::from_mode(0o000))?;
+                let target_err = cleanup_broken_managed_links(&bin, &install);
+                fs::set_permissions(&install_bin, fs::Permissions::from_mode(0o755))?;
+                assert!(target_err.is_err());
+                assert!(fs::symlink_metadata(bin.join("live")).is_ok());
+
+                fs::set_permissions(&bin, fs::Permissions::from_mode(0o000))?;
+                let dir_err = cleanup_broken_managed_links(&bin, &install);
+                fs::set_permissions(&bin, fs::Permissions::from_mode(0o755))?;
+                assert!(dir_err.is_err());
+                Ok(())
+            })
+            .transpose()
+            .expect("unprivileged link cleanup checks");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remove_dir_tree_writable_handles_readonly_dirs_files_symlinks_and_errors() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir()?;
+        let external = dir.path().join("external-target");
+        fs::write(&external, b"keep")?;
+        fs::set_permissions(&external, fs::Permissions::from_mode(0o444))?;
+
+        let tree = dir.path().join("tree");
+        let ro_parent = tree.join("ro-parent");
+        let ro_child = ro_parent.join("ro-child");
+        fs::create_dir_all(&ro_child)?;
+        fs::create_dir_all(tree.join("rw-dir"))?;
+        let ro_file = ro_child.join("go.mod");
+        fs::write(&ro_file, b"module example.com/test\n")?;
+        fs::set_permissions(&ro_file, fs::Permissions::from_mode(0o444))?;
+        symlink(&external, tree.join("ext-link"))?;
+        fs::set_permissions(&ro_child, fs::Permissions::from_mode(0o555))?;
+        fs::set_permissions(&ro_parent, fs::Permissions::from_mode(0o555))?;
+
+        remove_dir_tree_writable(&tree)?;
+        assert!(!tree.exists());
+        assert!(external.is_file());
+        assert_eq!(
+            fs::metadata(&external)?.permissions().mode() & 0o777,
+            0o444,
+            "symlink target must never be chmodded"
+        );
+
+        let top_link = dir.path().join("top-link");
+        symlink(&external, &top_link)?;
+        remove_dir_tree_writable(&top_link)?;
+        assert!(fs::symlink_metadata(&top_link).is_err());
+        assert!(external.is_file());
+
+        remove_dir_tree_writable(&dir.path().join("missing"))?;
+
+        let blocker = dir.path().join("blocker");
+        fs::write(&blocker, b"x")?;
+        assert!(remove_dir_tree_writable(&blocker.join("child")).is_err());
+
+        let staging = dir.path().join("staging");
+        let ro_home = staging.join(".manager-home/cache/ro");
+        fs::create_dir_all(&ro_home)?;
+        fs::set_permissions(&ro_home, fs::Permissions::from_mode(0o555))?;
+        remove_manager_home(&staging)?;
+        assert!(!staging.join(".manager-home").exists());
+        remove_manager_home(&staging)?;
+
+        let guarded = dir.path().join("guarded");
+        let guarded_ro = guarded.join("ro-sub");
+        fs::create_dir_all(&guarded_ro)?;
+        fs::set_permissions(&guarded_ro, fs::Permissions::from_mode(0o555))?;
+        drop(StagingDirGuard::new(guarded.clone()));
+        assert!(!guarded.exists());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn update_source_and_update_in_dirs_map_scoped_npm_and_go_storage_keys() -> Result<()> {
+        assert_eq!(
+            storage_key_for_manager(ToolManager::Npm, "@scope/pkg"),
+            "@scope__pkg"
+        );
+        assert_eq!(
+            storage_key_for_manager(ToolManager::Npm, "@scope/pkg@1.2.3"),
+            "@scope__pkg"
+        );
+        assert_eq!(
+            storage_key_for_manager(ToolManager::Npm, "@scope__pkg"),
+            "@scope__pkg"
+        );
+        assert_eq!(
+            storage_key_for_manager(ToolManager::Go, "github.com/a/b"),
+            "github.com__a__b"
+        );
+        assert_eq!(
+            storage_key_for_manager(ToolManager::Go, "github.com/a/b@v1.0.0"),
+            "github.com__a__b"
+        );
+        assert_eq!(
+            storage_key_for_manager(ToolManager::Go, "@scope/pkg"),
+            "@scope__pkg"
+        );
+        assert_eq!(
+            storage_key_for_manager(ToolManager::Cargo, "ripgrep"),
+            "ripgrep"
+        );
+
+        let dir = tempfile::tempdir()?;
+        let tools_dir = dir.path().join("tools");
+        let bin_dir = dir.path().join("bin");
+        let npm_dir = tools_dir.join("npm/@scope__pkg");
+        let go_dir = tools_dir.join("go/github.com__a__b");
+        fs::create_dir_all(npm_dir.join("node_modules/.bin"))?;
+        fs::create_dir_all(go_dir.join("bin"))?;
+        fs::create_dir_all(&bin_dir)?;
+        fs::write(
+            npm_dir.join(SECURITY_RECEIPT_FILE),
+            br#"{"manager":"npm","package":"@scope/pkg@1.2.3"}"#,
+        )
+        .expect("write npm receipt");
+        fs::write(
+            go_dir.join(SECURITY_RECEIPT_FILE),
+            br#"{"manager":"go","package":"github.com/a/b@v1.0.0"}"#,
+        )
+        .expect("write go receipt");
+
+        for query in ["@scope/pkg", "@scope/pkg@1.2.3", "@scope__pkg"] {
+            assert_eq!(
+                update_source(&tools_dir, query)?,
+                Some(("npm".into(), "@scope/pkg@1.2.3".into())),
+                "{query}"
+            );
+        }
+        for query in [
+            "github.com/a/b",
+            "github.com/a/b@v1.0.0",
+            "github.com__a__b",
+        ] {
+            assert_eq!(
+                update_source(&tools_dir, query)?,
+                Some(("go".into(), "github.com/a/b@v1.0.0".into())),
+                "{query}"
+            );
+        }
+
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let make_installer = || {
+            let seen = std::sync::Arc::clone(&seen);
+            move |manager: String, pkg: String, tool: String, _: PathBuf, _: PathBuf| {
+                let seen = std::sync::Arc::clone(&seen);
+                async move {
+                    seen.lock().unwrap().push((manager, pkg, tool));
+                    Ok(())
+                }
+            }
+        };
+
+        update_in_dirs("@scope/pkg", &tools_dir, &bin_dir, make_installer()).await?;
+        update_in_dirs("github.com/a/b", &tools_dir, &bin_dir, make_installer()).await?;
+        update_in_dirs("all", &tools_dir, &bin_dir, make_installer()).await?;
+
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![
+                (
+                    "npm".to_owned(),
+                    "@scope/pkg@1.2.3".to_owned(),
+                    "@scope__pkg".to_owned()
+                ),
+                (
+                    "go".to_owned(),
+                    "github.com/a/b@v1.0.0".to_owned(),
+                    "github.com__a__b".to_owned()
+                ),
+                (
+                    "npm".to_owned(),
+                    "@scope/pkg@1.2.3".to_owned(),
+                    "@scope__pkg".to_owned()
+                ),
+                (
+                    "go".to_owned(),
+                    "github.com/a/b@v1.0.0".to_owned(),
+                    "github.com__a__b".to_owned()
+                ),
+            ]
+        );
+        Ok(())
     }
 
     #[serial_test::serial]

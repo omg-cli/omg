@@ -695,7 +695,8 @@ pub(super) fn install_reviewed_with_downloader(
     runtime.verify()?;
     review.verify(source.as_ref())?;
     crate::cli::tool::relocate_venv_entry_points(staging, destination)?;
-    drop(owner);
+    crate::cli::tool::remove_dir_tree_writable(&owner.keep())?;
+    crate::cli::tool::remove_manager_home(staging)?;
     artifacts::InstalledReview::finish("pip", request, staging, runtime, review, source, &graph)
 }
 
@@ -933,6 +934,21 @@ mod tests {
         )
         .expect("install controlled complete bootstrap and wheel graph");
         capability.verify(&stage)?;
+        assert!(
+            !stage.join(".manager-home").exists(),
+            "pip staging must remove .manager-home before sealing"
+        );
+        assert!(
+            !fs::read_dir(&stage)?
+                .filter_map(std::result::Result::ok)
+                .any(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with(".pip-review-")
+                }),
+            "pip staging must remove review workdir before sealing"
+        );
         let distributions = installed_distributions(&stage)?;
         assert_eq!(distributions.len(), 3);
         assert_eq!(distributions.get("pip").map(String::as_str), Some("24.0"));

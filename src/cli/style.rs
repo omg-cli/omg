@@ -23,25 +23,45 @@ use supports_color::Stream;
 #[cfg(not(test))]
 static COLORS_ENABLED_CACHE: OnceLock<bool> = OnceLock::new();
 #[cfg(not(test))]
+static STDERR_COLORS_ENABLED_CACHE: OnceLock<bool> = OnceLock::new();
+#[cfg(not(test))]
 static USE_UNICODE_CACHE: OnceLock<bool> = OnceLock::new();
 
-/// Detect if colors should be enabled
+/// Detect if colors should be enabled for `stdout`.
 ///
 /// Follows the [NO_COLOR standard](https://no-color.org/) and detects TTY support.
 #[must_use]
 pub fn colors_enabled() -> bool {
     #[cfg(test)]
     {
-        detect_colors_enabled()
+        detect_colors_enabled_for(Stream::Stdout)
     }
 
     #[cfg(not(test))]
     {
-        *COLORS_ENABLED_CACHE.get_or_init(detect_colors_enabled)
+        *COLORS_ENABLED_CACHE.get_or_init(|| detect_colors_enabled_for(Stream::Stdout))
     }
 }
 
-fn detect_colors_enabled() -> bool {
+/// Detect if colors should be enabled for `stderr`.
+///
+/// Follows the [NO_COLOR standard](https://no-color.org/) and `OMG_COLORS`
+/// overrides, then probes `stderr` rather than `stdout` so redirecting
+/// `stderr` while `stdout` remains a TTY does not leak ANSI escapes.
+#[must_use]
+pub fn colors_enabled_for_stderr() -> bool {
+    #[cfg(test)]
+    {
+        detect_colors_enabled_for(Stream::Stderr)
+    }
+
+    #[cfg(not(test))]
+    {
+        *STDERR_COLORS_ENABLED_CACHE.get_or_init(|| detect_colors_enabled_for(Stream::Stderr))
+    }
+}
+
+fn detect_colors_enabled_for(stream: Stream) -> bool {
     if env::var_os("NO_COLOR").is_some_and(|value| !value.is_empty()) {
         return false;
     }
@@ -55,7 +75,7 @@ fn detect_colors_enabled() -> bool {
         }
     }
 
-    supports_color::on(Stream::Stdout).is_some_and(|level| level.has_basic)
+    supports_color::on(stream).is_some_and(|level| level.has_basic)
 }
 
 /// Check if unicode icons should be used
@@ -362,7 +382,7 @@ pub fn spinner(msg: &str) -> ProgressBar {
         "-\\|/"
     };
 
-    let template = if colors_enabled() {
+    let template = if colors_enabled_for_stderr() {
         "{spinner:.cyan} {msg}"
     } else {
         "{spinner} {msg}"
@@ -650,5 +670,120 @@ mod tests {
         let pb = spinner("Checking \x1b]0;pwn\x07pkg\u{202e}");
         assert_eq!(pb.message(), "Checking ]0;pwnpkg");
         pb.finish_and_clear();
+    }
+
+    #[test]
+    #[serial]
+    fn colors_enabled_for_stderr_respects_overrides_and_probes_stderr() {
+        temp_env::with_vars(
+            [("NO_COLOR", Some("1")), ("OMG_COLORS", None::<&str>)],
+            || {
+                assert!(!colors_enabled_for_stderr());
+            },
+        );
+        temp_env::with_vars(
+            [("NO_COLOR", Some("")), ("OMG_COLORS", Some("always"))],
+            || {
+                assert!(colors_enabled_for_stderr());
+            },
+        );
+        temp_env::with_vars(
+            [("NO_COLOR", None::<&str>), ("OMG_COLORS", Some("never"))],
+            || {
+                assert!(!colors_enabled_for_stderr());
+            },
+        );
+        temp_env::with_vars(
+            [
+                ("NO_COLOR", None::<&str>),
+                ("OMG_COLORS", None::<&str>),
+                ("CLICOLOR_FORCE", Some("1")),
+                ("FORCE_COLOR", None::<&str>),
+            ],
+            || {
+                assert!(colors_enabled());
+                assert!(colors_enabled_for_stderr());
+            },
+        );
+        temp_env::with_vars(
+            [
+                ("NO_COLOR", None::<&str>),
+                ("OMG_COLORS", None::<&str>),
+                ("CLICOLOR_FORCE", None::<&str>),
+                ("FORCE_COLOR", None::<&str>),
+            ],
+            || {
+                assert_eq!(
+                    colors_enabled_for_stderr(),
+                    supports_color::on(Stream::Stderr).is_some_and(|level| level.has_basic)
+                );
+            },
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stderr_color_probe_does_not_leak_when_stdout_is_tty_and_stderr_is_piped() {
+        use std::process::{Command, Stdio};
+
+        if std::env::var_os("OMG_STDERR_COLOR_PROBE_CHILD").is_some() {
+            assert!(colors_enabled(), "TTY stdout should enable stdout colors");
+            assert!(
+                !colors_enabled_for_stderr(),
+                "piped stderr must not inherit TTY stdout colors"
+            );
+            return;
+        }
+
+        let pty = nix::pty::openpty(None, None).expect("open PTY for stdout");
+        for descriptor in [&pty.master, &pty.slave] {
+            nix::fcntl::fcntl(
+                descriptor,
+                nix::fcntl::FcntlArg::F_SETFD(nix::fcntl::FdFlag::FD_CLOEXEC),
+            )
+            .expect("close PTY descriptors on exec");
+        }
+        let executable = std::env::current_exe().expect("current test executable");
+        let mut command = Command::new(executable);
+        command
+            .args([
+                "--exact",
+                "cli::style::tests::stderr_color_probe_does_not_leak_when_stdout_is_tty_and_stderr_is_piped",
+                "--nocapture",
+            ])
+            .env("OMG_STDERR_COLOR_PROBE_CHILD", "1")
+            .env("TERM", "xterm-256color")
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(pty.slave))
+            .stderr(Stdio::piped());
+        for var in [
+            "NO_COLOR",
+            "OMG_COLORS",
+            "FORCE_COLOR",
+            "CLICOLOR_FORCE",
+            "CLICOLOR",
+            "IGNORE_IS_TERMINAL",
+            "CI",
+            "GITHUB_ACTIONS",
+            "GITLAB_CI",
+            "CIRCLECI",
+            "TRAVIS",
+            "APPVEYOR",
+            "BUILDKITE",
+            "TF_BUILD",
+            "TEAMCITY_VERSION",
+            "CODEBUILD_BUILD_ID",
+            "GITEA_ACTIONS",
+        ] {
+            command.env_remove(var);
+        }
+        let child = command.spawn().expect("spawn color probe child");
+        drop(command);
+        let output = child
+            .wait_with_output()
+            .expect("wait for color probe child");
+        drop(pty.master);
+        let child_stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "child stderr: {child_stderr}");
     }
 }

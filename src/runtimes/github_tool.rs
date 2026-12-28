@@ -726,6 +726,7 @@ impl GenericToolManager {
         let link = bin_dir.join(self.spec.binary);
         if staging_link_exists(&link)? {
             require_regular_file(&link)?;
+            make_staged_executable(&link)?;
             return Ok(staging);
         }
         let target = pathdiff_relative(&bin_dir, &found)?;
@@ -749,17 +750,16 @@ impl GenericToolManager {
         let version = normalize_version(version);
         crate::core::security::validate_runtime_version(&version)?;
         let lease = super::common::try_lock_runtime_file(&self.versions_dir, ".mutation.lock")?;
+        let version_dir = self.versions_dir.join(&version);
         let expected = Path::new("bin").join(self.spec.binary);
-        super::common::require_internal_runtime_binary(
-            &self.versions_dir.join(&version),
-            &expected,
-        )?;
+        super::common::require_internal_runtime_binary(&version_dir, &expected)?;
         let admission = self.security.installed(
             self.spec.name,
-            &self.versions_dir.join(&version),
+            &version_dir,
             super::security::ReviewMode::FreshAttended,
         )?;
-        admission.verify(&self.versions_dir.join(&version))?;
+        admission.verify(&version_dir)?;
+        require_executable_binary(&version_dir.join(&expected))?;
         let vdir = &self.versions_dir;
         activate_version_with_linked_binary_with_lease(vdir, &version, &expected, &lease)?;
         print_using(
@@ -778,6 +778,24 @@ impl GenericToolManager {
 }
 
 super::common::impl_runtime_common!(GenericToolManager);
+
+#[cfg(unix)]
+fn require_executable_binary(path: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let metadata = fs::metadata(path)
+        .with_context(|| format!("Failed to inspect runtime binary: {}", path.display()))?;
+    anyhow::ensure!(
+        metadata.permissions().mode() & 0o111 != 0,
+        "Runtime binary is not executable: {}",
+        path.display()
+    );
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn require_executable_binary(_path: &Path) -> Result<()> {
+    Ok(())
+}
 
 fn staging_link_exists(link: &Path) -> Result<bool> {
     match fs::symlink_metadata(link) {
@@ -1668,11 +1686,29 @@ mod tests {
 
         let pre_staging = tempfile::tempdir_in(dir.path())?;
         fs::create_dir_all(pre_staging.path().join("bin"))?;
-        fs::write(pre_staging.path().join("bin/rg"), b"#!/bin/sh\n")?;
+        let existing_bin = pre_staging.path().join("bin/rg");
+        fs::write(&existing_bin, b"#!/bin/sh\n")?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(&existing_bin, fs::Permissions::from_mode(0o644))?;
+        }
         let staged_existing = manager
             .populate_staging(&zip_path, ArchiveKind::Zip, pre_staging)
             .await?;
         assert!(staged_existing.path().join("bin/rg").is_file());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = fs::metadata(staged_existing.path().join("bin/rg"))?
+                .permissions()
+                .mode();
+            assert_ne!(
+                mode & 0o111,
+                0,
+                "existing staged bin target must be made executable, got {mode:o}"
+            );
+        }
         Ok(())
     }
 
@@ -1997,6 +2033,56 @@ mod tests {
         assert_eq!(versions[0].version, "1.2.3");
         assert_eq!(versions[1].version, "1.2.2");
         assert_eq!(fixture.finish().await?.len(), 1);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn use_version_refuses_non_executable_0o644_binary_and_allows_0o755() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir()?;
+        let missing = dir.path().join("missing-bin");
+        let missing_err =
+            require_executable_binary(&missing).expect_err("missing binary must fail inspection");
+        assert!(
+            missing_err
+                .to_string()
+                .contains("Failed to inspect runtime binary"),
+            "{missing_err:#}"
+        );
+
+        let versions = dir.path().join("versions/node");
+        let bad_dir = versions.join("1.2.3");
+        fs::create_dir_all(bad_dir.join("bin"))?;
+        let bad_bin = bad_dir.join("bin/fixture-tool");
+        fs::write(&bad_bin, b"#!/bin/sh\nexit 0\n")?;
+        fs::set_permissions(&bad_bin, fs::Permissions::from_mode(0o644))?;
+        super::super::security::fixture_prepare("node", "1.2.3", &bad_dir, &bad_dir)?;
+
+        let manager = GenericToolManager {
+            security: super::super::security::RuntimeSecurity::fixture(),
+            spec: &INSTALL_FIXTURE,
+            versions_dir: versions.clone(),
+            client: download_client().clone(),
+        };
+        let err = manager
+            .use_version("1.2.3")
+            .expect_err("0o644 binary must not be activated");
+        assert!(err.to_string().contains("not executable"), "{err:#}");
+        assert!(!versions.join("current").exists());
+
+        let good_dir = versions.join("1.2.4");
+        fs::create_dir_all(good_dir.join("bin"))?;
+        let good_bin = good_dir.join("bin/fixture-tool");
+        fs::write(&good_bin, b"#!/bin/sh\nexit 0\n")?;
+        fs::set_permissions(&good_bin, fs::Permissions::from_mode(0o755))?;
+        super::super::security::fixture_prepare("node", "1.2.4", &good_dir, &good_dir)?;
+
+        manager
+            .use_version("1.2.4")
+            .expect("0o755 binary must activate cleanly");
+        assert!(versions.join("current").exists());
         Ok(())
     }
 }

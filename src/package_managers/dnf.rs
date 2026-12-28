@@ -264,17 +264,24 @@ impl RpmDatabaseIdentity {
                 // ctime without changing inventory. Keep inode, size and
                 // mtime checks; the observer also checks SQLite generation
                 // and package contents when that generation changes.
-                (
-                    current.device,
-                    current.inode,
-                    current.size,
-                    current.modified,
-                ) == (
-                    previous.device,
-                    previous.inode,
-                    previous.size,
-                    previous.modified,
-                )
+                #[cfg(unix)]
+                {
+                    (
+                        current.device,
+                        current.inode,
+                        current.size,
+                        current.modified,
+                    ) == (
+                        previous.device,
+                        previous.inode,
+                        previous.size,
+                        previous.modified,
+                    )
+                }
+                #[cfg(not(unix))]
+                {
+                    current == previous
+                }
             }
             _ => false,
         }
@@ -4648,6 +4655,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
     #[test]
     #[serial_test::serial]
     fn removal_preview_directory_ignores_caller_tmpdir() -> Result<()> {
@@ -4871,6 +4879,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
     #[test]
     fn rpm_configuration_selects_only_the_configured_sqlite_database() -> Result<()> {
         assert_eq!(
@@ -5052,6 +5061,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
     #[test]
     fn installed_catalog_observation_survives_readonly_wal_permission_reapplication() -> Result<()>
     {
@@ -5092,6 +5102,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
     #[test]
     fn installed_catalog_observation_rejects_wal_replacement() -> Result<()> {
         let directory = write_packages_db(&[]);
@@ -5270,6 +5281,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "requires live host rpm/dnf5"]
     async fn security_inventory_preserves_every_native_rpm_identity() {
         let mut reference = DnfPackageManager::rpm_query_command().unwrap();
         reference.args([
@@ -5350,6 +5362,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "requires live host rpm/dnf5"]
     async fn native_advisory_and_update_queries_refuse_unavailable_repository() {
         let fixture = tempfile::tempdir().unwrap();
         let root = fixture.path();
@@ -6751,6 +6764,7 @@ mod tests {
         assert_eq!(count, 1);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn native_history_query_is_noninteractive_and_bounded() {
         use std::io::{Seek, Write};
@@ -6787,6 +6801,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn native_command_does_not_wait_for_descendants_stderr() -> Result<()> {
         let fixture = tempfile::tempdir()?;
@@ -6820,6 +6835,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
     #[test]
     fn native_cache_cleanup_reports_partial_dnf_failures() -> Result<()> {
         let run = |script: &str, cache_cleanup| {
@@ -6853,6 +6869,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn native_command_async_runs_on_existing_tokio_runtime() -> Result<()> {
         let mut command = tokio::process::Command::new("/bin/sh");
@@ -6865,6 +6882,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn captured_query_drains_diagnostics_and_preserves_failure_reason() -> Result<()> {
         let mut verbose = tokio::process::Command::new("/bin/sh");
@@ -6984,6 +7002,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn stored_query_cancellation_reaps_child_before_removing_private_namespace() -> Result<()>
     {
@@ -7032,6 +7051,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn native_query_timeout_reaps_child_before_returning() -> Result<()> {
         let directory = tempfile::tempdir()?;
@@ -7055,6 +7075,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn stored_query_accepts_a_missing_manifest_only_for_native_noop() -> Result<()> {
         for (script, no_changes) in [
@@ -7092,6 +7113,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn stored_query_returns_owned_namespace_and_exact_manifest_after_child_exit() -> Result<()>
     {
@@ -7119,6 +7141,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn native_history_query_rejects_output_larger_than_64_mib() -> Result<()> {
         let mut command = tokio::process::Command::new("/usr/bin/head");
@@ -7531,6 +7554,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn installed_inventory_observes_replacement_with_preserved_mtime() -> Result<()> {
         let blob = include_bytes!("../../tests/data/fedora-publicsuffix.rpmhdr");

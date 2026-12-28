@@ -112,13 +112,21 @@ impl Style {
     }
 
     pub fn render<S: Display>(&self, text: S) -> String {
+        self.render_with_color(text, crate::cli::style::colors_enabled())
+    }
+
+    pub(crate) fn render_for_stderr<S: Display>(&self, text: S) -> String {
+        self.render_with_color(text, crate::cli::style::colors_enabled_for_stderr())
+    }
+
+    fn render_with_color<S: Display>(&self, text: S, colored: bool) -> String {
         let s = format!(
             "{}{}{}",
             " ".repeat(self.padding_left),
             text,
             " ".repeat(self.padding_right)
         );
-        if !crate::cli::style::colors_enabled() {
+        if !colored {
             return s;
         }
 
@@ -154,20 +162,24 @@ impl Style {
     }
 }
 
-/// A professional instructional tip to guide the user.
-pub fn print_tip(msg: &str) {
+fn format_tip(msg: &str) -> String {
+    let msg = crate::cli::style::sanitize_terminal_multiline(msg);
     let icon = Style::new()
         .foreground(Color::Accent)
         .bold(true)
         .render("✦");
     let label_style = Style::new().foreground(Color::Accent).bold(true);
     let body_style = Style::new().foreground(Color::Gray).italic(true);
-    println!(
-        "\n  {} {} {}",
-        icon,
+    format!(
+        "\n  {icon} {} {}",
         label_style.render("Tip:"),
-        body_style.render(msg)
-    );
+        body_style.render(&msg)
+    )
+}
+
+/// A professional instructional tip to guide the user.
+pub fn print_tip(msg: &str) {
+    println!("{}", format_tip(msg));
 }
 
 /// Print a blank line for "airy" spacing (consistent 1-line margin).
@@ -245,7 +257,11 @@ pub fn print_warning(msg: impl Display) {
     let text_style = Style::new().foreground(Color::Yellow);
     crate::cli::modern_ui::emit_or_defer_to(
         crate::cli::modern_ui::OutputStream::Stderr,
-        format!("  {} {}", icon_style.render("⚠"), text_style.render(&msg)),
+        format!(
+            "  {} {}",
+            icon_style.render_for_stderr("⚠"),
+            text_style.render_for_stderr(&msg)
+        ),
     );
 }
 
@@ -724,14 +740,19 @@ pub fn prompt_theme() -> dialoguer::theme::ColorfulTheme {
     }
 }
 
+fn render_card(title: &str, content: &[String]) -> String {
+    let title = crate::cli::style::sanitize_terminal_text(title);
+    let body = content
+        .iter()
+        .map(|row| crate::cli::style::sanitize_terminal_multiline(row))
+        .collect::<Vec<_>>()
+        .join("\n");
+    render_panel(BadgeTone::Neutral, "", &title, &body, None)
+}
+
 /// Wrap a block of text in a fast Lipgloss rounded bordered card.
 pub fn print_card(title: &str, content: &[String]) {
-    let title = crate::cli::style::sanitize_terminal_text(title);
-    let body = content.join("\n");
-    print!(
-        "{}",
-        render_panel(BadgeTone::Neutral, "", &title, &body, None)
-    );
+    print!("{}", render_card(title, content));
 }
 
 #[cfg(test)]
@@ -996,5 +1017,67 @@ mod tests {
             assert!(card.contains("line2 spoof"), "{card:?}");
             assert!(card.contains("Review ID: id[31m1"), "{card:?}");
         });
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn print_tip_and_card_sanitize_controls_and_preserve_newlines() {
+        temp_env::with_var("NO_COLOR", Some("1"), || {
+            let tip = format_tip("line1 \x1b]0;pwn\x07\nline2 \u{202e}spoof");
+            assert!(!tip.contains('\u{1b}'), "{tip:?}");
+            assert!(!tip.contains('\u{07}'), "{tip:?}");
+            assert!(!tip.contains('\u{202e}'), "{tip:?}");
+            assert!(tip.contains("line1 ]0;pwn\nline2 spoof"), "{tip:?}");
+
+            let card = render_card(
+                "Title\x1b[31m",
+                &["row1 \x1b]52;c;secret\x07\nrow2 \u{202e}evil".to_owned()],
+            );
+            assert!(!card.contains('\u{1b}'), "{card:?}");
+            assert!(!card.contains('\u{07}'), "{card:?}");
+            assert!(!card.contains('\u{202e}'), "{card:?}");
+            assert!(card.contains("Title[31m"), "{card:?}");
+            assert!(card.contains("row1 ]52;c;secret"), "{card:?}");
+            assert!(card.contains("row2 evil"), "{card:?}");
+        });
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn print_warning_uses_stderr_color_probe() {
+        use crate::cli::modern_ui::{self, OutputStream};
+
+        temp_env::with_vars(
+            [("NO_COLOR", None::<&str>), ("OMG_COLORS", Some("always"))],
+            || {
+                modern_ui::configure_output(0, false);
+                let guard = modern_ui::quiesce_terminal();
+                print_warning("colored warn");
+                let deferred = modern_ui::deferred_snapshot_for_test();
+                assert_eq!(deferred.len(), 1);
+                assert_eq!(deferred[0].0, OutputStream::Stderr);
+                assert!(deferred[0].1.contains('\u{1b}'), "{:?}", deferred[0].1);
+                assert_eq!(
+                    console::strip_ansi_codes(&deferred[0].1),
+                    "  ⚠ colored warn"
+                );
+                drop(guard);
+            },
+        );
+
+        temp_env::with_vars(
+            [("NO_COLOR", None::<&str>), ("OMG_COLORS", Some("never"))],
+            || {
+                modern_ui::configure_output(0, false);
+                let guard = modern_ui::quiesce_terminal();
+                print_warning("plain warn");
+                let deferred = modern_ui::deferred_snapshot_for_test();
+                assert_eq!(deferred.len(), 1);
+                assert_eq!(deferred[0].0, OutputStream::Stderr);
+                assert!(!deferred[0].1.contains('\u{1b}'), "{:?}", deferred[0].1);
+                assert_eq!(deferred[0].1, "  ⚠ plain warn");
+                drop(guard);
+            },
+        );
     }
 }

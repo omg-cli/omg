@@ -437,14 +437,14 @@ impl<R> BudgetedReader<R> {
 
 impl<R: Read> Read for BudgetedReader<R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let read = self.inner.read(buf)?;
-        let read = u64::try_from(read).map_err(|_| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "impossible read size while decompressing",
-            )
-        })?;
-        if read > self.remaining {
+        // Never ask the underlying decoder for more than `remaining + 1` bytes
+        // at once so `read_to_end`/`read_to_string` cannot over-decompress past
+        // the configured byte budget in a single oversized buffer.
+        let max_read = usize::try_from(self.remaining.saturating_add(1))
+            .map_or(buf.len(), |cap| cap.min(buf.len()));
+        let read = self.inner.read(&mut buf[..max_read])?;
+        let read_u64 = u64::try_from(read).unwrap_or(u64::MAX);
+        if read_u64 > self.remaining {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 format!(
@@ -453,8 +453,8 @@ impl<R: Read> Read for BudgetedReader<R> {
                 ),
             ));
         }
-        self.remaining -= read;
-        Ok(read as usize)
+        self.remaining -= read_u64;
+        Ok(read)
     }
 }
 
@@ -6575,6 +6575,90 @@ mod tests {
     }
 
     #[test]
+    fn budgeted_reader_caps_inner_reads_on_read_to_end_and_read_to_string() {
+        struct CountingReader {
+            byte: u8,
+            total: usize,
+            max_chunk: usize,
+            emitted: usize,
+        }
+
+        impl Read for CountingReader {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                let n = buf.len().min(self.max_chunk).min(self.total - self.emitted);
+                buf[..n].fill(self.byte);
+                self.emitted += n;
+                Ok(n)
+            }
+        }
+
+        let mut reader = BudgetedReader::new(
+            CountingReader {
+                byte: b'x',
+                total: 1024 * 1024,
+                max_chunk: usize::MAX,
+                emitted: 0,
+            },
+            100,
+        );
+        let mut bytes = Vec::with_capacity(65_536);
+        let err = reader
+            .read_to_end(&mut bytes)
+            .expect_err("read_to_end must reject excess output");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(bytes.len() <= 100);
+        assert_eq!(reader.inner.emitted, 101);
+
+        let mut chunked = BudgetedReader::new(
+            CountingReader {
+                byte: b'c',
+                total: 1024 * 1024,
+                max_chunk: 40,
+                emitted: 0,
+            },
+            100,
+        );
+        let mut chunked_bytes = Vec::with_capacity(65_536);
+        let err = chunked
+            .read_to_end(&mut chunked_bytes)
+            .expect_err("chunked read_to_end must reject excess output");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(chunked_bytes.len(), 80);
+        assert_eq!(chunked.inner.emitted, 101);
+
+        let mut string_reader = BudgetedReader::new(
+            CountingReader {
+                byte: b'a',
+                total: 1024 * 1024,
+                max_chunk: usize::MAX,
+                emitted: 0,
+            },
+            64,
+        );
+        let mut text = String::with_capacity(4096);
+        let err = string_reader
+            .read_to_string(&mut text)
+            .expect_err("read_to_string must reject excess output");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(text.len() <= 64);
+        assert_eq!(string_reader.inner.emitted, 65);
+
+        let mut exact_string = BudgetedReader::new(
+            CountingReader {
+                byte: b'z',
+                total: 64,
+                max_chunk: 25,
+                emitted: 0,
+            },
+            64,
+        );
+        let mut exact_text = String::with_capacity(4096);
+        assert_eq!(exact_string.read_to_string(&mut exact_text).unwrap(), 64);
+        assert_eq!(exact_text.len(), 64);
+        assert_eq!(exact_string.inner.emitted, 64);
+    }
+
+    #[test]
     fn file_gzip_budget_refuses_excess_and_preserves_exact_limit() -> anyhow::Result<()> {
         let owner = TempDir::new()?;
         let archive = owner.path().join("bounded.gz");
@@ -7071,6 +7155,7 @@ ID_LIKE=\"debian\"
     }
 
     #[test]
+    #[serial_test::serial]
     fn validate_pinned_https_url_enforces_origin_prefix_and_test_loopback() {
         let parsed = validate_pinned_https_url(
             "https://example.org/dist/tool.tar.gz",

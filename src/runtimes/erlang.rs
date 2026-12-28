@@ -127,13 +127,15 @@ fn ubuntu_release(arch: &str) -> Result<&'static str> {
         }
         _ => {}
     }
-    let content = crate::core::env::distro::read_os_release().unwrap_or_default();
-    ubuntu_release_from_os(&content, arch)
+    let fields = super::common::read_os_release_map().unwrap_or_default();
+    ubuntu_release_from_fields(&fields, arch)
 }
 
-fn ubuntu_release_from_os(content: &str, arch: &str) -> Result<&'static str> {
+fn ubuntu_release_from_fields(
+    fields: &std::collections::HashMap<String, String>,
+    arch: &str,
+) -> Result<&'static str> {
     let releases = compatible_ubuntu_builds(arch);
-    let fields = crate::core::env::distro::parse_os_release(content);
     let mapped = map_os_release(
         fields.get("ID").map_or("", String::as_str),
         fields.get("VERSION_ID").map_or("", String::as_str),
@@ -144,6 +146,12 @@ fn ubuntu_release_from_os(content: &str, arch: &str) -> Result<&'static str> {
         releases.join(", ")
     );
     Ok(mapped)
+}
+
+#[cfg(test)]
+fn ubuntu_release_from_os(content: &str, arch: &str) -> Result<&'static str> {
+    let fields = crate::core::env::distro::parse_os_release(content);
+    ubuntu_release_from_fields(&fields, arch)
 }
 
 /// Version index URL for this host using a pre-resolved Ubuntu release.
