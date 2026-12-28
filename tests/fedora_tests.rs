@@ -768,83 +768,15 @@ mod dnf_integration {
     }
 
     #[test]
+    #[serial_test::serial(daemon_socket)]
     fn full_status_accepts_a_live_fedora_daemon_reply_after_half_a_second() -> Result<()> {
         use omg_lib::daemon::protocol::{
             Request, Response, ResponseResult, StatusAdvisorySummary, StatusMetadata, encode_frame,
             read_frame, split_frame, write_frame,
         };
         use std::os::unix::{fs::PermissionsExt as _, net::UnixListener};
-        use std::path::PathBuf;
         use std::time::{Duration, Instant};
 
-        const CHILD_CLI: &str = "OMG_FEDORA_STATUS_CHILD_CLI";
-        if nix::unistd::geteuid().is_root() {
-            // Root processes intentionally ignore `OMG_SOCKET_PATH` and
-            // `XDG_RUNTIME_DIR` (`core::paths::env_path`). Drop privileges to
-            // an unprivileged user for both the fake daemon listener and the
-            // `omg` client so `SO_PEERCRED` matches and the test uses an
-            // isolated per-test `OMG_SOCKET_PATH` without touching or deleting
-            // the global root daemon socket.
-            anyhow::ensure!(
-                std::env::var_os(CHILD_CLI).is_none(),
-                "unprivileged Fedora status child must not run as root"
-            );
-            let account = nix::unistd::User::from_name("nobody")?.context("native test user")?;
-            anyhow::ensure!(
-                account.uid.as_raw() != 0,
-                "native test user must not be root"
-            );
-            let fixture = tempfile::Builder::new()
-                .permissions(std::fs::Permissions::from_mode(0o755))
-                .tempdir_in("/tmp")?;
-            let test_executable = fixture.path().join("fedora-tests");
-            std::fs::copy(std::env::current_exe()?, &test_executable)?;
-            std::fs::set_permissions(&test_executable, std::fs::Permissions::from_mode(0o755))?;
-            let cli_executable = fixture.path().join("omg");
-            std::fs::copy(assert_cmd::cargo::cargo_bin!("omg"), &cli_executable)?;
-            std::fs::set_permissions(&cli_executable, std::fs::Permissions::from_mode(0o755))?;
-            let child_home = fixture.path().join("home");
-            std::fs::create_dir(&child_home)?;
-            std::fs::set_permissions(&child_home, std::fs::Permissions::from_mode(0o700))?;
-            nix::unistd::chown(&child_home, Some(account.uid), Some(account.gid))?;
-            let output = std::process::Command::new("/usr/bin/setpriv")
-                .arg(format!("--reuid={}", account.uid.as_raw()))
-                .arg(format!("--regid={}", account.gid.as_raw()))
-                .args(["--clear-groups", "--no-new-privs"])
-                .arg(&test_executable)
-                .args([
-                    "--exact",
-                    "dnf_integration::full_status_accepts_a_live_fedora_daemon_reply_after_half_a_second",
-                    "--nocapture",
-                ])
-                .current_dir(&child_home)
-                .env(CHILD_CLI, &cli_executable)
-                .env("HOME", &child_home)
-                .env("TMPDIR", "/tmp")
-                .env("OMG_TEST_MODE", "0")
-                .env_remove("OMG_SOCKET_PATH")
-                .env_remove("XDG_RUNTIME_DIR")
-                .env_remove("OMG_DISABLE_DAEMON")
-                .env_remove("OMG_TEST_DISTRO")
-                .env_remove("OMG_TEST_BACKEND")
-                .output()?;
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            anyhow::ensure!(
-                output.status.success(),
-                "unprivileged Fedora status child failed:\n{stdout}\n{stderr}"
-            );
-            anyhow::ensure!(
-                stdout.contains("1 passed; 0 failed; 0 ignored"),
-                "unprivileged Fedora status child did not execute the status test:\n{stdout}\n{stderr}"
-            );
-            return Ok(());
-        }
-
-        let cli = std::env::var_os(CHILD_CLI).map_or_else(
-            || PathBuf::from(assert_cmd::cargo::cargo_bin!("omg")),
-            PathBuf::from,
-        );
         let rpm = std::process::Command::new("/usr/bin/rpm")
             .args(["-qa", "--queryformat", "%{NAME}\n"])
             .output()?;
@@ -869,23 +801,36 @@ mod dnf_integration {
             let home = tempfile::Builder::new()
                 .permissions(std::fs::Permissions::from_mode(0o700))
                 .tempdir_in("/tmp")?;
-            let socket_dir = tempfile::Builder::new()
-                .permissions(std::fs::Permissions::from_mode(0o700))
-                .tempdir_in("/tmp")?;
-            let socket = socket_dir.path().join("fedora-status.sock");
+            struct SocketCleanup(std::path::PathBuf);
+            impl Drop for SocketCleanup {
+                fn drop(&mut self) {
+                    let _ = std::fs::remove_file(&self.0);
+                }
+            }
+            let socket = if nix::unistd::geteuid().is_root() {
+                let path = omg_lib::core::paths::socket_path();
+                if let Some(parent) = path.parent() {
+                    std::fs::create_dir_all(parent)?;
+                    std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
+                }
+                let _ = std::fs::remove_file(&path);
+                path
+            } else {
+                home.path().join("omg.sock")
+            };
+            let _cleanup = SocketCleanup(socket.clone());
             let listener = UnixListener::bind(&socket)?;
             listener.set_nonblocking(true)?;
             let mut command = std::process::Command::new("/usr/bin/timeout");
             command
                 .args(["--kill-after=1s", "8s"])
-                .arg(&cli)
+                .arg(assert_cmd::cargo::cargo_bin!("omg"))
                 .args(args)
                 .current_dir(home.path())
                 .env_clear()
                 .env("PATH", "/usr/bin:/bin")
                 .env("HOME", home.path())
                 .env("XDG_RUNTIME_DIR", home.path())
-                .env("OMG_SOCKET_PATH", &socket)
                 .env("OMG_DISABLE_TELEMETRY", "1")
                 .env("NO_COLOR", "1");
             if args.contains(&"--json") {

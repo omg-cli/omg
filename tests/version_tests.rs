@@ -4,7 +4,8 @@
 //! Run:
 //!   cargo test --test version_tests --features arch
 
-use omg_lib::package_managers::{parse_version, parse_version_or_zero, zero_version};
+use omg_lib::package_managers::types::zero_version;
+use omg_lib::package_managers::{parse_version, parse_version_or_zero};
 
 mod parse_version_tests {
     use super::*;
