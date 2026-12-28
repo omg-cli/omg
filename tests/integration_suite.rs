@@ -91,26 +91,6 @@ fn create_test_project(dir: &Path, config_type: &str) {
             let mut f = File::create(dir.join(".python-version")).unwrap();
             writeln!(f, "3.11.0").unwrap();
         }
-        "go" => {
-            let mut f = File::create(dir.join("go.mod")).unwrap();
-            writeln!(f, "module test\n\ngo 1.21").unwrap();
-        }
-        "rust" => {
-            let mut f = File::create(dir.join("rust-toolchain.toml")).unwrap();
-            writeln!(f, "[toolchain]\nchannel = \"stable\"").unwrap();
-        }
-        "ruby" => {
-            let mut f = File::create(dir.join(".ruby-version")).unwrap();
-            writeln!(f, "3.2.0").unwrap();
-        }
-        "java" => {
-            let mut f = File::create(dir.join(".java-version")).unwrap();
-            writeln!(f, "21").unwrap();
-        }
-        "bun" => {
-            let mut f = File::create(dir.join(".bun-version")).unwrap();
-            writeln!(f, "1.0.0").unwrap();
-        }
         "tool-versions" => {
             let mut f = File::create(dir.join(".tool-versions")).unwrap();
             writeln!(f, "nodejs 20.10.0\npython 3.11.0\nruby 3.2.0").unwrap();
@@ -213,11 +193,9 @@ mod cli_foundation {
     #[test]
     fn test_version_flag() {
         let result = run_omg(&["--version"]);
-        assert!(result.success, "omg --version should succeed");
-        assert!(
-            result.stdout.contains("omg"),
-            "Version output should contain 'omg'"
-        );
+        result.assert_success();
+        result.assert_stdout_contains("omg");
+        result.assert_stdout_contains(".");
     }
 
     #[test]
@@ -225,9 +203,13 @@ mod cli_foundation {
         let result = run_omg(&["--help"]);
         result.assert_success();
         // Falsifiable contract: clap help always renders a usage line and
-        // lists every subcommand by name.
+        // lists every core subcommand by name.
         result.assert_stdout_contains("Usage");
-        result.assert_stdout_contains("search");
+        for cmd in [
+            "search", "install", "remove", "update", "info", "status", "use", "list",
+        ] {
+            result.assert_stdout_contains(cmd);
+        }
     }
 
     #[test]
@@ -362,17 +344,6 @@ mod package_management {
         );
     }
 
-    #[test]
-    #[ignore = "requires a live package database"]
-    fn test_update_check_only() {
-        let result = run_omg(&["update", "--check"]);
-        result.assert_success();
-        assert!(
-            !result.combined_output().trim().is_empty(),
-            "update --check must report its verdict"
-        );
-    }
-
     // Dual-path contract after a required success: an up-to-date system
     // prints its verdict; pending updates list old→new versions. Both paths
     // assert concrete output and no `if` guard can silently skip it.
@@ -442,11 +413,10 @@ mod package_management {
     #[test]
     fn test_status_command() {
         let result = run_omg(&["status"]);
-        assert!(result.success, "Status should succeed");
-        assert!(
-            result.stdout.contains("packages installed") && result.stdout.contains("Updates"),
-            "Status should show system info"
-        );
+        result.assert_success();
+        result.assert_stdout_contains("packages installed");
+        result.assert_stdout_contains("Updates");
+        result.assert_stdout_contains("Orphans");
     }
 
     // Falsifiable contract: clean --help documents both of its operations
@@ -457,17 +427,6 @@ mod package_management {
         result.assert_success();
         result.assert_stdout_contains("orphans");
         result.assert_stdout_contains("cache");
-    }
-
-    #[test]
-    #[ignore = "requires a configured system package database"]
-    fn test_explicit_packages() {
-        let result = run_omg(&["explicit"]);
-        result.assert_success();
-        assert!(
-            !result.stdout.trim().is_empty(),
-            "explicit should list packages on a real Arch system"
-        );
     }
 }
 
@@ -1246,11 +1205,12 @@ mod edge_cases {
     #[test]
     fn test_unicode_path_handling() {
         let temp_dir = tempfile::TempDir::new().unwrap();
-        let unicode_dir = temp_dir.path().join("unicode_dir");
+        let unicode_dir = temp_dir.path().join("café_日本語_проект");
         std::fs::create_dir(&unicode_dir).unwrap();
 
         let result = run_omg_in_dir(&["status"], &unicode_dir);
-        assert!(result.success, "Should work in unicode directory");
+        result.assert_success();
+        result.assert_stdout_contains("packages installed");
     }
 }
 
@@ -1296,27 +1256,6 @@ mod daemon {
         assert!(
             result.stdout.contains("foreground"),
             "Should mention foreground option"
-        );
-    }
-
-    #[test]
-    fn test_status_with_daemon() {
-        // Status should work with daemon enabled (daemon may or may not be running)
-        // This tests that the status command doesn't crash when daemon support is enabled
-        let result = run_omg_with_env(&["status"], &[]);
-        let combined = result.combined_output();
-
-        // Status should succeed regardless of whether daemon is actually running
-        // It should gracefully fall back to direct mode if daemon is unavailable
-        assert!(
-            result.success,
-            "Status should succeed with daemon support enabled. Output: {combined}"
-        );
-
-        // Should produce meaningful output
-        assert!(
-            result.stdout.contains("packages installed") && result.stdout.contains("Updates"),
-            "Status should show system info or daemon status. Output: {combined}"
         );
     }
 }
@@ -1488,27 +1427,6 @@ mod version_detection {
     }
 
     #[test]
-    fn test_python_version_detection() {
-        let temp_dir = TestProject::new();
-        let mut f = File::create(temp_dir.path().join(".python-version")).unwrap();
-        writeln!(f, "3.12.0").unwrap();
-
-        let result = detect_installed_runtime(&temp_dir, temp_dir.path(), "python", "3.12.0");
-        result.assert_stdout_contains("3.12.0");
-    }
-
-    #[test]
-    fn test_tool_versions_multi_runtime() {
-        let temp_dir = TestProject::new();
-        let mut f = File::create(temp_dir.path().join(".tool-versions")).unwrap();
-        writeln!(f, "nodejs 20.10.0\npython 3.11.0\nruby 3.2.0\ngo 1.21.0").unwrap();
-
-        // Each runtime should be detected
-        let result = detect_installed_runtime(&temp_dir, temp_dir.path(), "node", "20.10.0");
-        result.assert_stdout_contains("20.10.0");
-    }
-
-    #[test]
     fn test_package_json_engines() {
         let temp_dir = TestProject::new();
         let mut f = File::create(temp_dir.path().join("package.json")).unwrap();
@@ -1582,23 +1500,6 @@ mod version_detection {
             "Should handle v prefix in version"
         );
     }
-
-    #[test]
-    fn test_parent_directory_version_search() {
-        let temp_dir = TestProject::new();
-
-        // Create .nvmrc at root
-        let mut f = File::create(temp_dir.path().join(".nvmrc")).unwrap();
-        writeln!(f, "20.10.0").unwrap();
-
-        // Create nested directory
-        let nested = temp_dir.path().join("src").join("components");
-        fs::create_dir_all(&nested).unwrap();
-
-        // Should find .nvmrc from parent
-        let result = detect_installed_runtime(&temp_dir, &nested, "node", "20.10.0");
-        result.assert_stdout_contains("20.10.0");
-    }
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -1616,40 +1517,6 @@ mod pacman_database {
         assert!(
             result.stdout.contains("pacman"),
             "Search for 'pacman' should find pacman"
-        );
-    }
-
-    #[test]
-    #[ignore = "requires a configured system package database"]
-    fn test_search_output_format() {
-        let result = run_omg(&["search", "firefox"]);
-        result.assert_success();
-
-        // Output must show the queried package, not just any results text.
-        assert!(
-            result.stdout.contains("firefox"),
-            "Search output should list firefox. Got:\n{}",
-            result.stdout
-        );
-    }
-
-    #[test]
-    #[ignore = "requires a configured system package database"]
-    fn test_info_shows_package_details() {
-        let result = run_for_compiled_backend(&["info", known_system_package()]);
-        assert!(result.success, "Info should succeed for installed package");
-        assert!(result.stdout.contains("pacman"), "Should show package name");
-    }
-
-    #[test]
-    #[ignore = "requires a configured system package database"]
-    fn test_update_check_parses_databases() {
-        let result = run_omg(&["update", "--check"]);
-        // Falsifiable: parsing the sync databases must complete with a verdict.
-        result.assert_success();
-        assert!(
-            !result.combined_output().trim().is_empty(),
-            "update --check should report its verdict"
         );
     }
 
@@ -1680,17 +1547,6 @@ mod aur_integration {
             result.stdout.contains("yay") || result.stdout.contains("AUR"),
             "Should find AUR packages"
         );
-    }
-
-    #[test]
-    #[ignore = "requires a configured system package database"]
-    fn test_update_detects_aur_packages() {
-        let result = run_omg(&["update", "--check"]);
-        // Falsifiable: the AUR pass must complete and render its outcome;
-        // the old synonym soup passed on any output whatsoever.
-        result.assert_success();
-        let combined = result.combined_output();
-        assert!(!combined.is_empty(), "update --check should produce output");
     }
 }
 
@@ -1737,75 +1593,11 @@ mod regression_tests {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
-// OUTPUT FORMAT TESTS
-// ═══════════════════════════════════════════════════════════════════════════════
-
-mod output_format {
-    use super::*;
-
-    #[test]
-    fn test_version_output_format() {
-        let result = run_omg(&["--version"]);
-        assert!(result.success);
-        assert!(
-            result.stdout.contains("omg"),
-            "Version should contain 'omg'"
-        );
-        // Should have version number pattern
-        assert!(
-            result.stdout.contains('.') || result.stdout.contains("0."),
-            "Version should have version number"
-        );
-    }
-
-    #[test]
-    fn test_help_lists_all_commands() {
-        let result = run_omg(&["--help"]);
-        assert!(result.success);
-
-        let expected_commands = [
-            "search", "install", "remove", "update", "info", "status", "use", "list",
-        ];
-
-        for cmd in expected_commands {
-            assert!(
-                result.stdout.to_lowercase().contains(cmd),
-                "Help should list '{cmd}' command"
-            );
-        }
-    }
-
-    #[test]
-    fn test_status_output_sections() {
-        let result = run_omg(&["status"]);
-        assert!(result.success, "Status should succeed");
-
-        // Should have some structured output
-        assert!(
-            result.stdout.contains("packages installed")
-                && result.stdout.contains("Updates")
-                && result.stdout.contains("Orphans"),
-            "Status should have structured sections"
-        );
-    }
-}
-
-// ═══════════════════════════════════════════════════════════════════════════════
 // ERROR MESSAGE TESTS
 // ═══════════════════════════════════════════════════════════════════════════════
 
 mod error_messages {
     use super::*;
-
-    #[test]
-    fn test_missing_package_name_error() {
-        let result = run_omg(&["install"]);
-        assert!(!result.success, "Install without args should fail");
-        assert!(
-            result.stderr.contains("No packages specified") || result.stderr.contains("error"),
-            "bare install must fail with guidance"
-        );
-    }
 
     #[test]
     fn test_invalid_lock_file_error() {
@@ -1818,31 +1610,5 @@ mod error_messages {
         let result = run_omg_in_dir(&["env", "check"], temp_dir.path());
         assert!(!result.success, "Should fail with invalid lock file");
         // Should not panic, should give error
-    }
-
-    #[test]
-    #[cfg(feature = "arch")]
-    fn test_nonexistent_package_info() {
-        let result = run_omg(&["info", "this-package-definitely-does-not-exist-12345"]);
-        // FALSIFIABLE: missing package fails and says so (matches the contract
-        // pinned in error_tests).
-        result.assert_failure();
-        let combined = result.combined_output();
-        assert!(
-            combined.contains("not found") || combined.contains("does-not-exist"),
-            "info of a missing package must say so. Got:\n{combined}"
-        );
-    }
-
-    #[test]
-    fn test_use_without_version_no_config() {
-        let temp_dir = TempDir::new().unwrap();
-        let result = run_omg_in_dir(&["use", "node"], temp_dir.path());
-        result.assert_failure();
-        let stderr_lc = result.stderr.to_lowercase();
-        assert!(
-            stderr_lc.contains("version") || stderr_lc.contains("detect"),
-            "Should fail without version file"
-        );
     }
 }

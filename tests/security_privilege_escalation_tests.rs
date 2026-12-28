@@ -667,12 +667,7 @@ install_from_release
         let immutable = "--cache-control=\"public, max-age=31536000, immutable\"";
         let no_store = "--cache-control=\"no-store\"";
 
-        let Some(workflow) = read_checkout_file(".github/workflows/release.yml") else {
-            eprintln!(
-                "skipping release.yml cache-control assertions: .github is not present in this checkout"
-            );
-            return;
-        };
+        let workflow = require_checkout_file(".github/workflows/release.yml");
         let r2_job = workflow
             .split("  sync-r2:")
             .nth(1)
@@ -681,8 +676,7 @@ install_from_release
             .split_once("Upload latest-version marker")
             .expect("latest-version marker step must exist");
 
-        let upload = release_workflow_script("Upload release artifacts to R2")
-            .expect("archive and sidecar upload step");
+        let upload = release_workflow_script("Upload release artifacts to R2");
         assert!(upload.contains(r#"archives=(release/omg-v"$VERSION"-*.tar.gz)"#));
         assert!(upload.contains(r#"sync_object "$artifact" application/octet-stream &&"#));
         assert!(upload.contains(r#"sync_object "$artifact.sha256" text/plain"#));
@@ -707,9 +701,7 @@ install_from_release
             "the mutable latest-version marker must never be cached"
         );
 
-        let Some(rollback) = read_checkout_file("scripts/r2-rollback.sh") else {
-            panic!("R2 rollback script must exist");
-        };
+        let rollback = require_checkout_file("scripts/r2-rollback.sh");
         assert!(
             rollback.contains("omg-releases/latest-version") && rollback.contains(no_store),
             "the rollback marker publication must also be no-store"
@@ -724,10 +716,7 @@ install_from_release
 
     #[test]
     fn release_sync_requires_publication_permission_for_every_path() {
-        let Some(workflow) = read_checkout_file(".github/workflows/release.yml") else {
-            eprintln!("release workflow fixture is absent from this package");
-            return;
-        };
+        let workflow = require_checkout_file(".github/workflows/release.yml");
         let (_, job) = workflow.split_once("\n  sync-r2:\n").expect("R2 sync job");
         let (_, condition) = job.split_once("    if: >-\n").expect("job condition");
         let (condition, _) = condition.split_once("    steps:\n").expect("job steps");
@@ -742,32 +731,26 @@ install_from_release
         );
     }
 
-    fn release_workflow_script(step: &str) -> Option<String> {
-        let workflow = read_checkout_file(".github/workflows/release.yml")?;
+    fn release_workflow_script(step: &str) -> String {
+        let workflow = require_checkout_file(".github/workflows/release.yml");
         let heading = format!("      - name: {step}\n");
         let (_, step) = workflow.split_once(&heading).expect("release step exists");
         let (_, body) = step
             .split_once("        run: |\n")
             .expect("shell body exists");
-        Some(
-            body.lines()
-                .take_while(|line| line.is_empty() || line.starts_with("          "))
-                .map(|line| line.strip_prefix("          ").unwrap_or(line))
-                .collect::<Vec<_>>()
-                .join("\n"),
-        )
+        body.lines()
+            .take_while(|line| line.is_empty() || line.starts_with("          "))
+            .map(|line| line.strip_prefix("          ").unwrap_or(line))
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 
     #[test]
     #[cfg(unix)]
     fn release_dispatch_values_are_data_not_shell_code() {
         use std::os::unix::fs::PermissionsExt as _;
-        let Some(script) =
-            release_workflow_script("Require successful CI and benchmark runs for this commit")
-        else {
-            eprintln!("release workflow fixture is absent from this package");
-            return;
-        };
+        let script =
+            release_workflow_script("Require successful CI and benchmark runs for this commit");
         for value in ["true", "false", "$(touch injected)"] {
             let fixture = tempfile::tempdir().expect("gate fixture");
             let gate = fixture.path().join("python3");
@@ -817,8 +800,7 @@ install_from_release
             assert_eq!(calls.lines().collect::<Vec<_>>(), expected);
         }
         assert!(
-            read_checkout_file(".github/workflows/release.yml")
-                .unwrap()
+            require_checkout_file(".github/workflows/release.yml")
                 .contains("DRY_RUN: ${{ inputs.dry_run }}")
         );
         assert!(!script.contains("${{ inputs.dry_run }}"));
@@ -826,10 +808,7 @@ install_from_release
 
     #[test]
     fn release_remote_tag_check_accepts_annotated_and_lightweight_tags() {
-        let Some(script) = release_workflow_script("Verify remote release tag") else {
-            eprintln!("release workflow fixture is absent from this package");
-            return;
-        };
+        let script = release_workflow_script("Verify remote release tag");
         let fixture = tempfile::tempdir().expect("tag fixture");
         let run = |script: &str, tag: &str, expected: &str| {
             Command::new("bash")
@@ -882,59 +861,36 @@ install_from_release
         }
     }
 
-    fn read_checkout_file(relative: &str) -> Option<String> {
+    fn require_checkout_file(relative: &str) -> String {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(relative);
-        match std::fs::read_to_string(&path) {
-            Ok(content) => Some(content),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-            Err(error) => panic!("failed to read {}: {error}", path.display()),
-        }
+        std::fs::read_to_string(&path).unwrap_or_else(|error| {
+            panic!(
+                "required checkout file {} is missing or unreadable: {error}",
+                path.display()
+            )
+        })
     }
 
-    #[test]
-    fn dependency_and_workflow_updates_fail_closed() {
-        let deny = include_str!("../deny.toml");
-        assert!(
-            deny.contains("yanked = \"deny\""),
-            "yanked locked dependencies must fail cargo-deny"
-        );
-        let policy: toml::Value = toml::from_str(deny).expect("parse cargo-deny policy");
-        let global_licenses = policy["licenses"]["allow"]
-            .as_array()
-            .expect("global license allow list");
-        assert!(
-            global_licenses
-                .iter()
-                .filter_map(toml::Value::as_str)
-                .all(|license| !license.starts_with("AGPL-")),
-            "AGPL dependencies require a crate-specific license exception"
-        );
-
-        let Some(renovate_src) = read_checkout_file(".github/renovate.json") else {
-            eprintln!("skipping renovate.json assertions: .github is not present in this checkout");
-            return;
-        };
-        let renovate: serde_json::Value =
-            serde_json::from_str(&renovate_src).expect("Renovate configuration must be JSON");
-        let action_rule = renovate["packageRules"]
-            .as_array()
-            .expect("package rules")
-            .iter()
-            .find(|rule| {
-                rule["matchManagers"]
-                    .as_array()
-                    .is_some_and(|items| items.iter().any(|item| item == "github-actions"))
-            })
-            .expect("GitHub Actions update rule");
-        assert_eq!(action_rule["automerge"], false);
-        assert_eq!(action_rule["minimumReleaseAge"], "7 days");
-
-        let workflows = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(".github/workflows");
-        for entry in std::fs::read_dir(workflows).expect("workflow directory") {
+    fn assert_workflows_pinned_in(workflows: &std::path::Path) {
+        let entries = std::fs::read_dir(workflows).unwrap_or_else(|error| {
+            panic!(
+                "required workflows directory {} is missing or unreadable: {error}",
+                workflows.display()
+            )
+        });
+        let mut scanned_workflows = 0usize;
+        for entry in entries {
             let path = entry.expect("workflow entry").path();
-            if path.extension().and_then(std::ffi::OsStr::to_str) != Some("yml") {
+            let is_workflow = path
+                .extension()
+                .and_then(std::ffi::OsStr::to_str)
+                .is_some_and(|ext| {
+                    ext.eq_ignore_ascii_case("yml") || ext.eq_ignore_ascii_case("yaml")
+                });
+            if !is_workflow {
                 continue;
             }
+            scanned_workflows += 1;
             let source = std::fs::read_to_string(&path).expect("workflow source");
             for line in source.lines() {
                 let trimmed = line.trim();
@@ -964,11 +920,52 @@ install_from_release
                 );
             }
         }
+        assert!(
+            scanned_workflows > 0,
+            "expected at least one .yml/.yaml workflow in {}",
+            workflows.display()
+        );
+    }
 
-        let Some(audit) = read_checkout_file(".github/workflows/audit.yml") else {
-            eprintln!("skipping audit.yml assertions: .github is not present in this checkout");
-            return;
-        };
+    #[test]
+    fn dependency_and_workflow_updates_fail_closed() {
+        let deny = include_str!("../deny.toml");
+        assert!(
+            deny.contains("yanked = \"deny\""),
+            "yanked locked dependencies must fail cargo-deny"
+        );
+        let policy: toml::Value = toml::from_str(deny).expect("parse cargo-deny policy");
+        let global_licenses = policy["licenses"]["allow"]
+            .as_array()
+            .expect("global license allow list");
+        assert!(
+            global_licenses
+                .iter()
+                .filter_map(toml::Value::as_str)
+                .all(|license| !license.starts_with("AGPL-")),
+            "AGPL dependencies require a crate-specific license exception"
+        );
+
+        let renovate_src = require_checkout_file(".github/renovate.json");
+        let renovate: serde_json::Value =
+            serde_json::from_str(&renovate_src).expect("Renovate configuration must be JSON");
+        let action_rule = renovate["packageRules"]
+            .as_array()
+            .expect("package rules")
+            .iter()
+            .find(|rule| {
+                rule["matchManagers"]
+                    .as_array()
+                    .is_some_and(|items| items.iter().any(|item| item == "github-actions"))
+            })
+            .expect("GitHub Actions update rule");
+        assert_eq!(action_rule["automerge"], false);
+        assert_eq!(action_rule["minimumReleaseAge"], "7 days");
+
+        let workflows = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(".github/workflows");
+        assert_workflows_pinned_in(&workflows);
+
+        let audit = require_checkout_file(".github/workflows/audit.yml");
         assert!(
             audit.contains("cargo tree --locked --depth 3"),
             "dependency evidence must be generated from the reviewed lockfile"
@@ -976,11 +973,44 @@ install_from_release
     }
 
     #[test]
+    fn workflow_pinning_policy_checks_yaml_and_rejects_missing_or_mutable() {
+        let dir = tempfile::tempdir().expect("workflow pinning fixture");
+        let missing = dir.path().join("missing-workflows");
+        assert!(
+            std::panic::catch_unwind(|| assert_workflows_pinned_in(&missing)).is_err(),
+            "missing workflows directory must fail loudly"
+        );
+
+        let empty = dir.path().join("empty-workflows");
+        std::fs::create_dir(&empty).expect("create empty workflows dir");
+        assert!(
+            std::panic::catch_unwind(|| assert_workflows_pinned_in(&empty)).is_err(),
+            "empty workflows directory must fail loudly"
+        );
+
+        let pinned_sha = "a".repeat(40);
+        let pinned_yaml = empty.join("pinned.yaml");
+        std::fs::write(
+            &pinned_yaml,
+            format!(
+                "steps:\n  - uses: ./local-action\n  - uses: actions/checkout@{pinned_sha} # v7\n"
+            ),
+        )
+        .expect("write pinned .yaml workflow");
+        assert_workflows_pinned_in(&empty);
+
+        let mutable_yaml = empty.join("mutable.yaml");
+        std::fs::write(&mutable_yaml, "steps:\n  - uses: actions/checkout@v4\n")
+            .expect("write mutable .yaml workflow");
+        assert!(
+            std::panic::catch_unwind(|| assert_workflows_pinned_in(&empty)).is_err(),
+            ".yaml workflow with mutable action reference must be rejected"
+        );
+    }
+
+    #[test]
     fn benchmark_code_runs_without_repository_write_credentials() {
-        let Some(workflow) = read_checkout_file(".github/workflows/benchmark.yml") else {
-            eprintln!("skipping benchmark.yml assertions: .github is not present in this checkout");
-            return;
-        };
+        let workflow = require_checkout_file(".github/workflows/benchmark.yml");
         let (benchmark_job, review_job) = workflow
             .split_once("  commit-results:")
             .expect("benchmark history preparation must be isolated");
@@ -1013,10 +1043,7 @@ install_from_release
 
     #[test]
     fn release_archives_are_attested_before_approved_r2_promotion() {
-        let Some(workflow) = read_checkout_file(".github/workflows/release.yml") else {
-            eprintln!("skipping release.yml assertions: .github is not present in this checkout");
-            return;
-        };
+        let workflow = require_checkout_file(".github/workflows/release.yml");
         assert!(
             workflow.contains("actions/attest-build-provenance@")
                 && workflow.contains("release/*.tar.gz")
@@ -1055,8 +1082,7 @@ install_from_release
             archive_step < latest_marker,
             "clients must not discover an R2 release before its objects are verified"
         );
-        let upload = release_workflow_script("Upload release artifacts to R2")
-            .expect("archive and sidecar upload step");
+        let upload = release_workflow_script("Upload release artifacts to R2");
         let (_, uploaded) = upload.split_once("r2 object put").expect("upload archives");
         let (_, downloaded) = uploaded
             .split_once("r2 object get")
@@ -1084,9 +1110,7 @@ install_from_release
             "wrangler 4 R2 CLI defaults to local storage; production publishes must pass --remote"
         );
 
-        let Some(rollback) = read_checkout_file("scripts/r2-rollback.sh") else {
-            panic!("R2 rollback script must exist");
-        };
+        let rollback = require_checkout_file("scripts/r2-rollback.sh");
         let rollback_cli: Vec<&str> = rollback
             .lines()
             .filter(|line| line.contains("r2 object put") || line.contains("r2 object get"))

@@ -17,6 +17,7 @@ driver = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(driver)
 
 
+@unittest.skipUnless(os.name == "posix", "requires POSIX pty/termios")
 class RuntimeConsentTests(unittest.TestCase):
     def command(self, root, *, known=True, url=True, findings=1, hang=False, native=False):
         script = root / "fixture.py"

@@ -6,9 +6,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import pty
 import re
-import select
 import shutil
 import signal
 import subprocess
@@ -90,6 +88,9 @@ def run_install(command, runtime, version, timeout, root):
 
 
 def run_terminal(command, runtime, version, deadline, denied_exit_code=None, require_review=True):
+    import pty
+    import select
+
     pid, descriptor = pty.fork()
     if pid == 0:
         os.execv(command[0], command)

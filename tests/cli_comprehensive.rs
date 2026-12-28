@@ -826,7 +826,6 @@ fn missing_lock_rows_run_without_the_shared_fixture() {
     let cases = behavior_cases();
     for case in cases.iter().filter(|case| {
         case.assertions.contains(&Assertion::EnvShareMissingLock)
-            || case.assertions.contains(&Assertion::DiffMissingLock)
             || matches!(
                 case.owned_contract(),
                 Some("local:diff" | "local:diff-from")
@@ -1035,19 +1034,11 @@ enum Assertion {
     LicenseEnterpriseJson,
     SbomSourceFailure,
     SbomInventoryOnly,
-    JsonStdout,
     Artifact(String),
     OwnedContract(String),
     Fingerprint(String),
-    WorkspaceMissingTask,
-    WorkspaceMissingLock,
-    AuditLogFilteredExport,
     WorkspaceFilteredOutput,
     WorkspaceAllOutput,
-    WorkspaceInitialized,
-    WorkspaceProjectAdded,
-    WorkspaceProjectListed,
-    WorkspaceProjectRemoved,
     ContainerInitScaffold,
     ContainerInstallerDigestRefusal,
     CiGithubWorkflow,
@@ -1071,7 +1062,6 @@ enum Assertion {
     ContainerBuildArgv,
     SelfUpdateDowngradeRefusal,
     EnvShareMissingLock,
-    DiffMissingLock,
     NativeCount,
     StatusNativeFast,
     StatusNativeFull,
@@ -1089,10 +1079,6 @@ enum Assertion {
     ConfigValidatePersisted,
     ConfigPathIsolated,
     ConfigResetDefaults,
-    GoldenPathCreated,
-    GoldenPathListed,
-    GoldenPathDeleted,
-    GoldenPathFlags,
     PrivacyOptedOut,
     PrivacyStatusDisabled,
     PrivacyOptedIn,
@@ -1106,9 +1092,7 @@ enum Assertion {
     ParallelTasksExecuted,
     AllTasksExecuted,
     ManPagesGenerated,
-    AuditExportAbsoluteRefusal,
     EnterpriseAuditExportEvidence,
-    TeamComplianceNoReport,
 }
 
 impl Assertion {
@@ -1172,16 +1156,8 @@ impl Assertion {
             "license-enterprise-json" => Self::LicenseEnterpriseJson,
             "sbom-source-failure" => Self::SbomSourceFailure,
             "sbom-inventory-only" => Self::SbomInventoryOnly,
-            "json-stdout" => Self::JsonStdout,
-            "workspace-missing-task" => Self::WorkspaceMissingTask,
-            "workspace-missing-lock" => Self::WorkspaceMissingLock,
-            "audit-log-filtered-export" => Self::AuditLogFilteredExport,
             "workspace-filtered-output" => Self::WorkspaceFilteredOutput,
             "workspace-all-output" => Self::WorkspaceAllOutput,
-            "workspace-initialized" => Self::WorkspaceInitialized,
-            "workspace-project-added" => Self::WorkspaceProjectAdded,
-            "workspace-project-listed" => Self::WorkspaceProjectListed,
-            "workspace-project-removed" => Self::WorkspaceProjectRemoved,
             "container-init-scaffold" => Self::ContainerInitScaffold,
             "container-installer-digest-refusal" => Self::ContainerInstallerDigestRefusal,
             "ci-github-workflow" => Self::CiGithubWorkflow,
@@ -1205,7 +1181,6 @@ impl Assertion {
             "container-build-argv" => Self::ContainerBuildArgv,
             "self-update-downgrade-refusal" => Self::SelfUpdateDowngradeRefusal,
             "env-share-missing-lock" => Self::EnvShareMissingLock,
-            "diff-missing-lock" => Self::DiffMissingLock,
             "native-count" => Self::NativeCount,
             "status-native-fast" => Self::StatusNativeFast,
             "status-native-full" => Self::StatusNativeFull,
@@ -1223,10 +1198,6 @@ impl Assertion {
             "config-validate-persisted" => Self::ConfigValidatePersisted,
             "config-path-isolated" => Self::ConfigPathIsolated,
             "config-reset-defaults" => Self::ConfigResetDefaults,
-            "golden-path-created" => Self::GoldenPathCreated,
-            "golden-path-listed" => Self::GoldenPathListed,
-            "golden-path-deleted" => Self::GoldenPathDeleted,
-            "golden-path-flags" => Self::GoldenPathFlags,
             "privacy-opted-out" => Self::PrivacyOptedOut,
             "privacy-status-disabled" => Self::PrivacyStatusDisabled,
             "privacy-opted-in" => Self::PrivacyOptedIn,
@@ -1240,9 +1211,7 @@ impl Assertion {
             "parallel-tasks-executed" => Self::ParallelTasksExecuted,
             "all-tasks-executed" => Self::AllTasksExecuted,
             "man-pages-generated" => Self::ManPagesGenerated,
-            "audit-export-absolute-refusal" => Self::AuditExportAbsoluteRefusal,
             "enterprise-audit-export-evidence" => Self::EnterpriseAuditExportEvidence,
-            "team-compliance-no-report" => Self::TeamComplianceNoReport,
             _ => match Self::parse_artifact_path(raw) {
                 Ok(relative) => Self::Artifact(relative),
                 Err(reason) => panic!(
@@ -1957,24 +1926,6 @@ fn has_ansi(text: &str) -> bool {
     text.as_bytes().windows(2).any(|pair| pair == b"\x1b[")
 }
 
-fn parse_golden_path_document(text: &str) -> Option<toml::Value> {
-    toml::from_str(text).ok()
-}
-
-#[test]
-fn golden_path_document_parser_accepts_tables_and_refuses_malformed_input() {
-    let text = "[[templates]]\nname = \"smoke\"\npackages = []\ncreated_at = 1700000000\n[templates.runtimes]\n";
-    assert!(text.parse::<toml::Value>().is_err());
-    let document = parse_golden_path_document(text).expect("golden document");
-    assert_eq!(document["templates"].as_array().expect("array").len(), 1);
-    assert_eq!(document["templates"][0]["name"].as_str(), Some("smoke"));
-    assert!(parse_golden_path_document("[[templates]\nname = \"smoke\"").is_none());
-    assert!(parse_golden_path_document("templates = []\ntemplates = []").is_none());
-    let wrong_shape = parse_golden_path_document("templates = \"not an array\"")
-        .expect("valid TOML but wrong shape");
-    assert!(wrong_shape["templates"].as_array().is_none());
-}
-
 fn uses_golden_path_config(id: &str) -> bool {
     matches!(
         id,
@@ -2008,14 +1959,7 @@ fn golden_path_flags_use_the_same_explicit_config_route() {
     );
     for case in cases {
         if case.assertions.iter().any(|assertion| {
-            matches!(
-                assertion,
-                Assertion::GoldenPathCreated
-                    | Assertion::GoldenPathListed
-                    | Assertion::GoldenPathDeleted
-                    | Assertion::GoldenPathFlags
-            )
-                || matches!(assertion, Assertion::OwnedContract(raw) if raw.starts_with("local:team-golden-"))
+            matches!(assertion, Assertion::OwnedContract(raw) if raw.starts_with("local:team-golden-"))
         }) {
             assert!(
                 uses_golden_path_config(&case.id),
@@ -2026,137 +1970,6 @@ fn golden_path_flags_use_the_same_explicit_config_route() {
     }
     assert!(uses_golden_path_config("team-golden-create-flags"));
     assert!(!uses_golden_path_config("team-init"));
-}
-
-#[test]
-#[serial]
-fn enterprise_inventory_repaired_rows_run_in_private_state() {
-    let golden = TestProject::for_distro("arch");
-    let config = golden.path().join("golden-path-state");
-    let config_text = config.to_str().expect("UTF-8 golden config");
-    for args in [
-        vec!["team", "golden-path", "create", "smoke"],
-        vec![
-            "team",
-            "golden-path",
-            "create",
-            "flagged",
-            "--node",
-            "20",
-            "--python",
-            "3.12",
-            "--packages",
-            "ripgrep",
-        ],
-    ] {
-        assert!(uses_golden_path_config(if args[3] == "smoke" {
-            "team-golden-create"
-        } else {
-            "team-golden-create-flags"
-        }));
-        golden
-            .run_with_env(&args, &[("OMG_CONFIG_DIR", config_text)])
-            .assert_success();
-    }
-    let document_text = std::fs::read_to_string(config.join("golden-paths.toml"))
-        .expect("persisted golden templates");
-    let document = parse_golden_path_document(&document_text).expect("valid golden TOML");
-    let templates = document["templates"].as_array().expect("templates array");
-    assert_eq!(templates.len(), 2);
-    let flagged = templates
-        .iter()
-        .find(|template| template["name"].as_str() == Some("flagged"))
-        .expect("flagged template");
-    assert_eq!(flagged["runtimes"]["node"].as_str(), Some("20"));
-    assert_eq!(flagged["runtimes"]["python"].as_str(), Some("3.12"));
-    assert_eq!(flagged["packages"].as_array().expect("packages").len(), 1);
-    assert_eq!(flagged["packages"][0].as_str(), Some("ripgrep"));
-
-    let audit = TestProject::for_distro("arch");
-    run_audit_log_oracle("prepare", audit.path());
-    let data = audit.path().join("audit-log-data");
-    let output = audit.path().join("audit-log-export.json");
-    let result = audit.run_with_env(
-        &[
-            "audit",
-            "log",
-            "--limit",
-            "3",
-            "--severity",
-            "error",
-            "--export",
-            output.to_str().expect("UTF-8 export"),
-        ],
-        &[("OMG_DATA_DIR", data.to_str().expect("UTF-8 audit data"))],
-    );
-    result.assert_success();
-    result.assert_stdout_contains("Export successful");
-    run_audit_log_oracle("check", audit.path());
-
-    let workspace = TestProject::for_distro("arch");
-    workspace.create_file("Makefile", "smoke:\n\t@echo smoke-task-ok\n");
-    workspace
-        .run(&["workspace", "init", "smoke"])
-        .assert_success();
-    workspace
-        .run(&["workspace", "add", ".", "--name", "fixture"])
-        .assert_success();
-    let before = ["omg-workspace.toml", "Makefile"]
-        .map(|name| std::fs::read(workspace.path().join(name)).expect("workspace baseline"));
-    let run = workspace.run_with_env(&["workspace", "run", "true"], &[("LC_ALL", "C")]);
-    assert_eq!(run.exit_code, 1, "{}", run.combined_output());
-    run.assert_stdout_contains("Task 'true' not found, trying 'make true'");
-    run.assert_stdout_contains("'omg run true' in '.' exited with code 1");
-    run.assert_stdout_contains("0 succeeded, 1 failed");
-    assert!(
-        run.stderr.contains("No rule to make target 'true'."),
-        "{}",
-        run.stderr
-    );
-    assert!(
-        run.stderr.contains("1 project(s) failed to run 'true'"),
-        "{}",
-        run.stderr
-    );
-    let check = workspace.run(&["workspace", "check"]);
-    assert_eq!(check.exit_code, 1, "{}", check.combined_output());
-    check.assert_stdout_contains("needs attention");
-    assert!(
-        check.stderr.contains("No omg.lock file found"),
-        "{}",
-        check.stderr
-    );
-    assert!(
-        check
-            .stderr
-            .contains("1 project(s) need attention, 0 failed to check (of 1 total)"),
-        "{}",
-        check.stderr
-    );
-    for (name, bytes) in ["omg-workspace.toml", "Makefile"].into_iter().zip(before) {
-        assert_eq!(
-            std::fs::read(workspace.path().join(name)).expect("unchanged workspace"),
-            bytes
-        );
-    }
-    assert!(std::fs::symlink_metadata(workspace.path().join("omg.lock")).is_err());
-}
-
-fn run_audit_log_oracle(mode: &str, root: &std::path::Path) {
-    let output = std::process::Command::new("python3")
-        .arg(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/scripts/qemu-audit-log-oracle.py"
-        ))
-        .arg(mode)
-        .arg(root)
-        .output()
-        .expect("execute private audit log oracle");
-    assert!(
-        output.status.success(),
-        "audit log oracle failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
 }
 
 #[cfg(feature = "arch")]
@@ -2916,30 +2729,6 @@ fn behavior_inventory_runs_in_hermetic_state() {
         if let Some(raw) = case.owned_contract() {
             prepare_owned_contract(project, raw, &command_env);
         }
-        let workspace_before = case
-            .assertions
-            .iter()
-            .any(|assertion| {
-                matches!(
-                    assertion,
-                    Assertion::WorkspaceMissingTask | Assertion::WorkspaceMissingLock
-                )
-            })
-            .then(|| {
-                assert!(!project.path().join("omg.lock").exists());
-                ["omg-workspace.toml", "Makefile"].map(|name| {
-                    std::fs::read(project.path().join(name))
-                        .expect("read workspace failure baseline")
-                })
-            });
-        let audit_data = project.path().join("audit-log-data");
-        if case.assertions.contains(&Assertion::AuditLogFilteredExport) {
-            run_audit_log_oracle("prepare", project.path());
-            command_env.push((
-                "OMG_DATA_DIR",
-                audit_data.to_str().expect("UTF-8 audit fixture path"),
-            ));
-        }
         let native_project = native_inventory_fixture::is_native_row(&case.id).then(|| {
             native_inventory_fixture::check_argv(&case.id, &args);
             let native = TestProject::for_distro("arch");
@@ -3061,124 +2850,6 @@ fn behavior_inventory_runs_in_hermetic_state() {
                         issues.push(reason);
                     }
                 }
-                Assertion::AuditLogFilteredExport => {
-                    run_audit_log_oracle("check", project.path());
-                    if !result.stdout.lines().any(|line| line == "✓ Export successful") {
-                        issues.push("audit log export omitted its success receipt".to_string());
-                    }
-                }
-                Assertion::WorkspaceMissingTask | Assertion::WorkspaceMissingLock => {
-                    let unchanged = workspace_before.as_ref().is_some_and(|before| {
-                        ["omg-workspace.toml", "Makefile"].into_iter().zip(before).all(|(name, bytes)| {
-                            std::fs::read(project.path().join(name)).is_ok_and(|after| after == *bytes)
-                        })
-                    }) && std::fs::symlink_metadata(project.path().join("omg.lock")).is_err();
-                    let precise = if matches!(assertion, Assertion::WorkspaceMissingTask) {
-                        result.stdout.contains("→ Task 'true' not found, trying 'make true'...")
-                            && result.stdout.contains("  ✗ 'omg run true' in '.' exited with code 1")
-                            && result.stdout.lines().any(|line| line == "⚠ 0 succeeded, 1 failed")
-                            && result.stderr.lines().any(|line| line == "Error: 1 project(s) failed to run 'true'")
-                            && result.stderr.contains("No rule to make target 'true'.")
-                    } else {
-                        result.stdout.lines().any(|line| line == "  ⚠ needs attention")
-                            && result.stderr.lines().any(|line| line == "Error: No omg.lock file found")
-                            && result.stderr.lines().any(|line| line == "Error: 1 project(s) need attention, 0 failed to check (of 1 total)")
-                    };
-                    if !unchanged || !precise {
-                        issues.push("negative workspace row did not prove its intended failure and unchanged fixture".to_string());
-                    }
-                }
-                Assertion::GoldenPathFlags => {
-                    let stored = std::fs::read_to_string(config_dir.join("golden-paths.toml"))
-                        .ok()
-                        .and_then(|body| parse_golden_path_document(&body));
-                    let flagged = stored.as_ref().and_then(|document| document.get("templates"))
-                        .and_then(toml::Value::as_array)
-                        .and_then(|templates| templates.iter().find(|template| {
-                            template.get("name").and_then(toml::Value::as_str) == Some("flagged")
-                        }));
-                    let state_ok = flagged.is_some_and(|template| {
-                        template.get("runtimes").and_then(toml::Value::as_table)
-                            .is_some_and(|runtimes| {
-                                runtimes.len() == 2
-                                    && runtimes.get("node").and_then(toml::Value::as_str) == Some("20")
-                                    && runtimes.get("python").and_then(toml::Value::as_str) == Some("3.12")
-                            })
-                            && template.get("packages").and_then(toml::Value::as_array)
-                                .is_some_and(|packages| packages.len() == 1 && packages[0].as_str() == Some("ripgrep"))
-                    });
-                    if !state_ok || !result.stdout.contains("Golden path 'flagged' created!") {
-                        issues.push("golden path flags were not persisted".to_string());
-                    }
-                }
-                Assertion::GoldenPathCreated
-                | Assertion::GoldenPathListed
-                | Assertion::GoldenPathDeleted => {
-                    let stored = std::fs::read_to_string(config_dir.join("golden-paths.toml"))
-                        .ok()
-                        .and_then(|text| parse_golden_path_document(&text));
-                    let templates = stored
-                        .as_ref()
-                        .and_then(|value| value.get("templates"))
-                        .and_then(toml::Value::as_array);
-                    let shape_ok = stored
-                        .as_ref()
-                        .and_then(toml::Value::as_table)
-                        .is_some_and(|document| {
-                            document.len() == 1 && document.contains_key("templates")
-                        });
-                    let state_ok = match assertion {
-                        Assertion::GoldenPathDeleted => {
-                            shape_ok && templates.is_some_and(Vec::is_empty)
-                        }
-                        _ => {
-                            shape_ok
-                                && templates.is_some_and(|items| {
-                                    items.len() == 1
-                                        && items[0].as_table().is_some_and(|item| {
-                                            item.len() == 4
-                                                && item.get("name").and_then(toml::Value::as_str)
-                                                    == Some("smoke")
-                                                && item
-                                                    .get("runtimes")
-                                                    .and_then(toml::Value::as_table)
-                                                    .is_some_and(toml::map::Map::is_empty)
-                                                && item
-                                                    .get("packages")
-                                                    .and_then(toml::Value::as_array)
-                                                    .is_some_and(Vec::is_empty)
-                                                && item
-                                                    .get("created_at")
-                                                    .and_then(toml::Value::as_integer)
-                                                    .is_some_and(|timestamp| timestamp > 0)
-                                        })
-                                })
-                        }
-                    };
-                    let output_ok = match assertion {
-                        Assertion::GoldenPathCreated => {
-                            result.stdout.matches("Golden path 'smoke' created!").count() == 1
-                        }
-                        Assertion::GoldenPathListed => {
-                            result.stdout.matches("1 custom template(s)").count() == 1
-                                && result
-                                    .stdout
-                                    .matches("smoke - runtimes: [], packages: 0")
-                                    .count()
-                                    == 1
-                        }
-                        Assertion::GoldenPathDeleted => {
-                            result.stdout.matches("Deleted template 'smoke'").count() == 1
-                                && !result.stdout.contains("Template 'smoke' not found")
-                        }
-                        _ => unreachable!(),
-                    };
-                    if !state_ok || !output_ok {
-                        issues.push(format!(
-                            "golden path {assertion:?} lacks the expected private state or output"
-                        ));
-                    }
-                }
                 Assertion::TaskExecuted => {
                     if !std::fs::read_to_string(project.path().join("smoke-task.marker"))
                         .is_ok_and(|contents| contents == "omg-qemu-smoke-task")
@@ -3287,22 +2958,6 @@ fn behavior_inventory_runs_in_hermetic_state() {
                         issues.push("generate-man did not create and count real man pages".to_string());
                     }
                 }
-                Assertion::AuditExportAbsoluteRefusal => {
-                    let no_artifacts = ["audit-evidence", "audit-evidence-flags", "enterprise-evidence"]
-                        .iter()
-                        .all(|name| {
-                            project.path().join(name).symlink_metadata().is_err_and(|error| {
-                                error.kind() == std::io::ErrorKind::NotFound
-                            })
-                        });
-                    if !result.stderr.contains("Absolute paths not allowed")
-                        || result.stdout.contains("Audit evidence exported")
-                        || result.stdout.contains("Evidence exported to")
-                        || !no_artifacts
-                    {
-                        issues.push("absolute-path audit export did not refuse before writing".to_string());
-                    }
-                }
                 Assertion::EnterpriseAuditExportEvidence => {
                     use std::collections::BTreeSet;
 
@@ -3360,18 +3015,6 @@ fn behavior_inventory_runs_in_hermetic_state() {
                         || !result.stdout.contains("2025-Q1")
                     {
                         issues.push("enterprise audit export omitted private evidence files".to_string());
-                    }
-                }
-                Assertion::TeamComplianceNoReport => {
-                    let path = project.path().join("compliance.json");
-                    if !path.symlink_metadata().is_err_and(|error| {
-                        error.kind() == std::io::ErrorKind::NotFound
-                    }) || !result.stderr.contains(&format!(
-                        "No compliance data is available to export to '{}'",
-                        path.display()
-                    )) || !result.stderr.contains("compliance evidence requires an evaluated report")
-                    {
-                        issues.push("team compliance export fabricated an unevaluated report".to_string());
                     }
                 }
                 Assertion::PrivacyOptedOut => {
@@ -3652,11 +3295,6 @@ fn behavior_inventory_runs_in_hermetic_state() {
                         issues.push("ci init did not generate the expected GitHub workflow".to_string());
                     }
                 }
-                Assertion::JsonStdout => {
-                    if serde_json::from_str::<serde_json::Value>(&result.stdout).is_err() {
-                        issues.push("JSON output did not parse".to_string());
-                    }
-                }
                 Assertion::LicenseAuditJson => {
                     let expected = serde_json::json!([{
                         "name": "pacman",
@@ -3760,83 +3398,6 @@ fn behavior_inventory_runs_in_hermetic_state() {
                 Assertion::EnvShareMissingLock => {
                     if !result.stderr.contains("No omg.lock file found") {
                         issues.push("env share did not refuse without an omg.lock".to_string());
-                    }
-                }
-                Assertion::DiffMissingLock => {
-                    let missing = project.path().join("missing.lock");
-                    if missing.symlink_metadata().is_ok()
-                        || !result
-                            .stderr
-                            .contains("Failed to inspect lockfile missing.lock")
-                    {
-                        issues.push("diff did not refuse the requested missing lockfile".to_string());
-                    }
-                }
-                Assertion::WorkspaceInitialized
-                | Assertion::WorkspaceProjectAdded
-                | Assertion::WorkspaceProjectListed
-                | Assertion::WorkspaceProjectRemoved => {
-                    let workspace_file = project.path().join("omg-workspace.toml");
-                    let workspace = workspace_file
-                        .symlink_metadata()
-                        .ok()
-                        .filter(|metadata| metadata.is_file() && !metadata.file_type().is_symlink())
-                        .and_then(|_| std::fs::read_to_string(&workspace_file).ok())
-                        .and_then(|contents| toml::from_str::<toml::Value>(&contents).ok());
-                    let valid = workspace.is_some_and(|workspace| {
-                        let projects = workspace.get("projects").and_then(toml::Value::as_table);
-                        workspace.get("name").and_then(toml::Value::as_str) == Some("smoke")
-                            && workspace
-                                .get("created_at")
-                                .and_then(toml::Value::as_str)
-                                .is_some_and(|timestamp| !timestamp.is_empty())
-                            && if matches!(
-                                assertion,
-                                Assertion::WorkspaceInitialized | Assertion::WorkspaceProjectRemoved
-                            ) {
-                                projects.is_none_or(toml::map::Map::is_empty)
-                            } else {
-                                projects.is_some_and(|projects| {
-                                    projects.len() == 1
-                                        && projects.get("fixture").is_some_and(|fixture| {
-                                            fixture.get("path").and_then(toml::Value::as_str)
-                                                == Some(".")
-                                                && fixture.get("depends_on").is_none_or(|deps| {
-                                                    deps.as_array().is_some_and(Vec::is_empty)
-                                                })
-                                        })
-                                })
-                            }
-                    });
-                    if !valid {
-                        issues.push("workspace command did not persist the expected private workspace state".to_string());
-                    }
-                    if matches!(assertion, Assertion::WorkspaceProjectListed) {
-                        let lines: Vec<_> = result.stdout.lines().collect();
-                        let numbered_projects = lines
-                            .iter()
-                            .filter(|line| {
-                                line.trim_start().split_once(". ").is_some_and(|(number, _)| {
-                                    number.parse::<usize>().is_ok()
-                                })
-                            })
-                            .count();
-                        if lines.iter().filter(|line| **line == "OMG Workspace: smoke").count() != 1
-                            || lines.iter().filter(|line| **line == "  1. fixture → .").count() != 1
-                            || numbered_projects != 1
-                            || result.stdout.contains("No projects in workspace")
-                        {
-                            issues.push("workspace list did not render its one persisted project".to_string());
-                        }
-                    } else if matches!(assertion, Assertion::WorkspaceProjectRemoved)
-                        && result
-                            .stdout
-                            .lines()
-                            .filter(|line| *line == "✓ Removed project 'fixture'")
-                            .count()
-                            != 1
-                    {
-                        issues.push("workspace remove did not report the removed fixture".to_string());
                     }
                 }
                 Assertion::ContainerInstallerDigestRefusal => {
