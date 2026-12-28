@@ -4410,6 +4410,14 @@ esac
             .expect_err("activation failure with backup must restore previous version");
         assert!(err.to_string().contains("previous version restored"));
         assert!(tx_install.is_dir());
+
+        fs::remove_dir_all(&tx_install).expect("remove previous install");
+        fs::create_dir_all(&tx_staging).expect("recreate tx staging without backup");
+        fs::create_dir_all(&tx_bin).expect("create tx bin dir");
+        let mut guard3 = StagingDirGuard::new(tx_staging.clone());
+        let err = promote_and_activate_managed_tool(&tx, &mut guard3, &pb, fail_activate)
+            .expect_err("activation failure without backup must clean up and fail");
+        assert!(err.to_string().contains("Failed to activate managed tool"));
     }
 
     #[tokio::test]
@@ -4862,18 +4870,22 @@ esac
         assert!(fs::symlink_metadata(bin.join("looped")).is_ok());
         fs::remove_file(bin.join("looped"))?;
 
-        if nix::unistd::geteuid().as_raw() != 0 {
-            fs::set_permissions(&install_bin, fs::Permissions::from_mode(0o000))?;
-            let target_err = cleanup_broken_managed_links(&bin, &install);
-            fs::set_permissions(&install_bin, fs::Permissions::from_mode(0o755))?;
-            assert!(target_err.is_err());
-            assert!(fs::symlink_metadata(bin.join("live")).is_ok());
+        (nix::unistd::geteuid().as_raw() != 0)
+            .then(|| -> Result<()> {
+                fs::set_permissions(&install_bin, fs::Permissions::from_mode(0o000))?;
+                let target_err = cleanup_broken_managed_links(&bin, &install);
+                fs::set_permissions(&install_bin, fs::Permissions::from_mode(0o755))?;
+                assert!(target_err.is_err());
+                assert!(fs::symlink_metadata(bin.join("live")).is_ok());
 
-            fs::set_permissions(&bin, fs::Permissions::from_mode(0o000))?;
-            let dir_err = cleanup_broken_managed_links(&bin, &install);
-            fs::set_permissions(&bin, fs::Permissions::from_mode(0o755))?;
-            assert!(dir_err.is_err());
-        }
+                fs::set_permissions(&bin, fs::Permissions::from_mode(0o000))?;
+                let dir_err = cleanup_broken_managed_links(&bin, &install);
+                fs::set_permissions(&bin, fs::Permissions::from_mode(0o755))?;
+                assert!(dir_err.is_err());
+                Ok(())
+            })
+            .transpose()
+            .expect("unprivileged link cleanup checks");
         Ok(())
     }
 

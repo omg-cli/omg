@@ -1392,18 +1392,17 @@ pub(crate) mod tests {
         emit_or_defer_to(OutputStream::Stderr, "stderr-line".to_string());
         bar.finish_and_clear();
 
+        let writes = stderr_target.writes();
         assert!(
-            !stderr_target
-                .writes()
+            !writes
                 .iter()
                 .any(|line| line.contains("stdout-must-not-hit-stderr-target")),
-            "stdout lines must never be routed through MultiProgress::println onto stderr: {:?}",
-            stderr_target.writes()
+            "stdout lines must never be routed through MultiProgress::println onto stderr: {writes:?}"
         );
+        let events = stderr_target.events();
         assert!(
-            stderr_target.events().iter().any(|event| event == "clear"),
-            "interactive output must suspend live progress before writing: {:?}",
-            stderr_target.events()
+            events.iter().any(|event| event == "clear"),
+            "interactive output must suspend live progress before writing: {events:?}"
         );
     }
 

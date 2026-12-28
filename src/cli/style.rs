@@ -783,10 +783,7 @@ mod tests {
             .wait_with_output()
             .expect("wait for color probe child");
         drop(pty.master);
-        assert!(
-            output.status.success(),
-            "child stderr: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        let child_stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "child stderr: {child_stderr}");
     }
 }

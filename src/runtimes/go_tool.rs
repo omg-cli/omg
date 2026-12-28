@@ -232,10 +232,8 @@ impl ReviewWorkDir {
     }
 
     fn cleanup(mut self) -> Result<()> {
-        if let Some(path) = self.0.take() {
-            crate::cli::tool::remove_dir_tree_writable(&path)?;
-        }
-        Ok(())
+        let path = self.0.take().expect("active Go review directory");
+        crate::cli::tool::remove_dir_tree_writable(&path)
     }
 }
 
@@ -244,11 +242,7 @@ impl Drop for ReviewWorkDir {
         if let Some(path) = self.0.take()
             && let Err(error) = crate::cli::tool::remove_dir_tree_writable(&path)
         {
-            tracing::debug!(
-                path = %path.display(),
-                %error,
-                "Failed to clean up Go review directory"
-            );
+            tracing::debug!(path = %path.display(), %error, "Go review cleanup failed");
         }
     }
 }
